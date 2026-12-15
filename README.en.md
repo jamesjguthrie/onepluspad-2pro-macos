@@ -25,9 +25,9 @@ This fork is working towards running macOS on the Doogee T30 Pro (MediaTek Helio
 | :---: | --- | --- |
 | ✅ | [Hardware survey](docs/doogee-t30-pro/SURVEY.md) | Identify the components, partition layout, boot chain and framebuffer |
 | ✅ | Device access | Unlock the bootloader; read the boot and calibration partitions for backup |
-| 🟡 | Reference build | Build the unmodified OnePlus kernel to prove the toolchain |
-| ❌ | First code | Run a small test program from `boot_a` that draws on the bootloader's framebuffer and reports the exception level |
-| ❌ | Kernel | Boot XNU with the interrupt controller, timers and all eight cores |
+| ✅ | Reference build | Build the unmodified OnePlus kernel to prove the toolchain |
+| ✅ | First code | Run a small test program from `boot_a` that draws on the bootloader's framebuffer and reports the exception level |
+| 🟡 | Kernel | Boot XNU with the interrupt controller, timers and all eight cores |
 | ❌ | Storage and userland | Drive the UFS storage and USB, mount the macOS volumes and start `launchd` |
 | ❌ | Desktop | Reach the macOS desktop with software rendering and touch |
 | ❌ | Hardware support | GPU acceleration, native display control, Wi-Fi, Bluetooth, audio, battery and sleep |

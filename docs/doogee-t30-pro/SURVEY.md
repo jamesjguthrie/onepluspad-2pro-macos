@@ -79,10 +79,8 @@ Read-only, over adb as the unprivileged shell user, plus fastboot queries that r
 - fastbootd does not list nvram, nvdata, persist or proinfo
 
 ## Not determined
-- Whether the bootloader starts a custom image from slot `_a`
-- Exception level at kernel entry, confirmed by running code
-- The complete memory map handed to the kernel
-- Whether writing through the preloader port works
+- The full list of memory regions reserved by the firmware at kernel entry
+- Why returning from slot a to Android takes several restarts
 
 ## Stock firmware (Doogee download page, via MEGA)
 - `DOOGEE-T30Pro-NOEEA-Android13.0-20260303-user.zip`, 3,013,588,435 bytes, MEGA integrity check passed
@@ -109,12 +107,32 @@ Read-only, over adb as the unprivileged shell user, plus fastboot queries that r
 ## Low-level access (2026-12-15)
 - mtkclient f591dcf with `--stock --loader DA_BR.bin` works from the Mac through the preloader port (0e8d:2000)
 - Chip reports secure boot (SBC), SLA and DAA all disabled, no memory read/write auth
-- Only reads have been done. Writing through this route is untested
-- Backed up by reading: the GPT and everything before `super`, and both preloader copies. Such a backup contains device identifiers and calibration data; never publish it
+- Reads work reliably. Writing `boot_a` worked (verified after a restart), but mtkclient lost protocol sync afterwards and the tablet needed a manual power-button restart
+- Backed up by reading: the GPT and everything before `super`, both preloader copies, and `super`. Such a backup contains device identifiers and calibration data; never publish it
 - GPT matches the stock scatter layout. `boot_a` and `boot_b` are identical; `lk`, `tee`, `gz`, `vendor_boot`, `dtbo` differ between slots
 
 ## From the bootloader logs in `expdb`
-- Boot chain: preloader -> bl2_ext (0x62F00000) -> BL31 (TF-A v2.4, built 2023-08-02) -> LK at EL1 (0x50F00000), with GenieZone at EL2 and stage 2 enabled (hcr_el2 0x80080003). The kernel should therefore also start at EL1; not yet confirmed by running code
+- Boot chain: preloader -> bl2_ext (0x62F00000) -> BL31 (TF-A v2.4, built 2023-08-02) -> LK at EL1 (0x50F00000), with GenieZone at EL2 and stage 2 enabled (hcr_el2 0x80080003). Kernel entry at EL1 is confirmed below
 - Framebuffer: physical 0xfce2c000, reserved 0x30d4000 bytes, set up before the kernel starts
 - Reservations seen include BL31 0x48200000+0x200000, pstore 0x48090000+0xe0000, gz-log 0x7e600000, RKP 0xd0000000+0x200000, modem 0xdc000000+0x20000000
 - `expdb` keeps logs across restarts and can be read with mtkclient, so it can help debug failed boots
+
+## First code (2026-12-15)
+`tools/doogee-t30-pro/probe/` ran from `boot_a` on slot a, drew correctly on the whole screen, and the tablet then returned to Android on slot b by itself. Values read from a photo of the screen:
+
+| Item | Value |
+|---|---|
+| Exception level | 1, MMU off (SCTLR 0x30d00800, TCR 0) |
+| Load address | 0x40000000 |
+| Device tree (x0) | 0x47c80000 |
+| Boot CPU | MIDR 0x412fd050 (Cortex-A55), MPIDR 0x81000000 |
+| Counter frequency | 0xc65d40 (13 MHz) |
+| ID_AA64MMFR0 | 0x101122: 40-bit physical addresses; 4K, 16K and 64K pages supported |
+| ID_AA64ISAR1 | 0x100001: no pointer authentication |
+| Watchdog at entry | MODE 0x7d, LENGTH 0xf000 (running, 30 s) |
+| RAM in the device tree | 0x40000000, size 0x200000000 (8 GiB, one range) |
+
+- Framebuffer at 0xfce2c000: 1600x2560, stride 6400 bytes, 32-bit BGRA, scanned out continuously
+- Unlocked, the bootloader starts a `boot_a` whose kernel no longer matches its AVB hash (vbmeta and footer left in place)
+- One-attempt boot: in `misc` at 0x800, slot a priority 15, tries 1, successful 0; slot b priority 14, tries 1, successful 1; CRC-32 updated. The bootloader accepts `flash:misc`
+- A write of 0x1209 to 0x10007014 is the probe's reset; the timing fits it working
