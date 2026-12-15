@@ -17,6 +17,28 @@
 
 目前支持一加平板 2 Pro（OPD2413）256 GB 与 512 GB 版本（内存 12 GB 或 16 GB）。
 
+## Doogee T30 Pro 移植（进行中）
+
+本分叉正在尝试让 macOS 运行在 Doogee T30 Pro（联发科 Helio G99，MT6789）上。**目前还不能在该平板上启动 macOS，也没有可供安装的内容。** 本 README 的其余部分均针对一加平板 2 Pro，请勿将其映像刷入 Doogee。
+
+| 状态 | 阶段 | 目标 |
+| :---: | --- | --- |
+| ✅ | 硬件调查 | 确认硬件组成、分区布局、启动链与帧缓冲 |
+| ✅ | 设备访问 | 解锁 Bootloader；读取启动分区与校准分区用于备份 |
+| 🟡 | 参考构建 | 构建未修改的一加内核，验证工具链 |
+| ❌ | 首段代码 | 从 `boot_a` 运行小型测试程序，在引导程序的帧缓冲上绘图并报告异常级别 |
+| ❌ | 内核 | 启动 XNU，支持中断控制器、定时器与全部八个核心 |
+| ❌ | 存储与用户空间 | 驱动 UFS 存储与 USB，挂载 macOS 卷并启动 `launchd` |
+| ❌ | 桌面 | 以软件渲染和触控进入 macOS 桌面 |
+| ❌ | 硬件支持 | GPU 加速、原生显示控制、Wi-Fi、蓝牙、音频、电池与睡眠 |
+
+与一加平板 2 Pro 的主要差异：
+
+- **没有指针认证。** Cortex-A76 与 A55 核心为 ARMv8.2，Apple 的 arm64e 代码无法直接运行。计划从源码为这些核心构建 XNU，并转换 Apple 的内核扩展与用户空间代码，参照面向树莓派 5 中 Cortex-A76 的 [ProjectMalum](https://github.com/Cam396/ProjectMalum)。
+- **驱动不同。** 骁龙驱动不适用。联发科的存储、USB、电源、显示、触控、Wi-Fi 与音频都需要各自的驱动，参照 MT6789 的主线 Linux 移植与 [HelioDarwin](https://github.com/squeeeezy/HelioDarwin)。
+- **GPU 不同。** Mali-G57 需要用其他 Vulkan 驱动代替 Turnip，候选为 Mesa 的 PanVK，但需要为这一代 GPU 做额外工作。
+- **启动结构相近。** 引导程序在联发科虚拟机监控器之下的 EL1 运行，与一加在 Gunyah 之下的方式类似，因此 Stage 0 与 UEFI 的设计应可沿用。
+
 ## 亮点
 
 - **原生运行**：XNU 内核直接驱动硬件，不经过虚拟化层；八核 CPU 全部启用，性能与同机 Linux 相当。

@@ -17,6 +17,28 @@ The OnePlus Pad 2 Pro runs macOS directly, with touch, a pressure-sensitive styl
 
 Currently supports 256 GB and 512 GB OnePlus Pad 2 Pro (OPD2413) models with 12 GB or 16 GB of RAM.
 
+## Doogee T30 Pro port (in progress)
+
+This fork is working towards running macOS on the Doogee T30 Pro (MediaTek Helio G99, MT6789). **It does not boot macOS on that tablet yet, and there is nothing to install.** Everything else in this README describes the OnePlus Pad 2 Pro; do not flash its images to a Doogee.
+
+| Status | Stage | Goal |
+| :---: | --- | --- |
+| ✅ | Hardware survey | Identify the components, partition layout, boot chain and framebuffer |
+| ✅ | Device access | Unlock the bootloader; read the boot and calibration partitions for backup |
+| 🟡 | Reference build | Build the unmodified OnePlus kernel to prove the toolchain |
+| ❌ | First code | Run a small test program from `boot_a` that draws on the bootloader's framebuffer and reports the exception level |
+| ❌ | Kernel | Boot XNU with the interrupt controller, timers and all eight cores |
+| ❌ | Storage and userland | Drive the UFS storage and USB, mount the macOS volumes and start `launchd` |
+| ❌ | Desktop | Reach the macOS desktop with software rendering and touch |
+| ❌ | Hardware support | GPU acceleration, native display control, Wi-Fi, Bluetooth, audio, battery and sleep |
+
+Main differences from the OnePlus Pad 2 Pro:
+
+- **No pointer authentication.** The Cortex-A76 and A55 cores are ARMv8.2, so Apple's arm64e code cannot run unchanged. The plan is to build XNU from source for these cores and to translate Apple's kernel extensions and userland, following [ProjectMalum](https://github.com/Cam396/ProjectMalum), which targets the Cortex-A76 in the Raspberry Pi 5.
+- **Different drivers.** The Snapdragon drivers do not apply. MediaTek storage, USB, power, display, touch, Wi-Fi and audio need their own, with mainline Linux work on MT6789 and [HelioDarwin](https://github.com/squeeeezy/HelioDarwin) as references.
+- **Different GPU.** The Mali-G57 needs a Vulkan driver in place of Turnip. Mesa's PanVK is the candidate and needs extra work for this GPU generation.
+- **Similar boot arrangement.** The bootloader runs at EL1 below MediaTek's hypervisor, much as the OnePlus does below Gunyah, so the Stage 0 and UEFI design should carry over.
+
 ## Highlights
 
 - **Native execution**: the XNU kernel drives the hardware directly, with no virtualization layer; all eight CPU cores are enabled, with performance on par with Linux on the same device.
