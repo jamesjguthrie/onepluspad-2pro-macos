@@ -79,7 +79,6 @@ Read-only, over adb as the unprivileged shell user, plus fastboot queries that r
 - fastbootd does not list nvram, nvdata, persist or proinfo
 
 ## Not determined
-- The full list of memory regions reserved by the firmware at kernel entry
 - Why returning from slot a to Android takes several restarts
 
 ## Stock firmware (Doogee download page, via MEGA)
@@ -136,3 +135,34 @@ Read-only, over adb as the unprivileged shell user, plus fastboot queries that r
 - Unlocked, the bootloader starts a `boot_a` whose kernel no longer matches its AVB hash (vbmeta and footer left in place)
 - One-attempt boot: in `misc` at 0x800, slot a priority 15, tries 1, successful 0; slot b priority 14, tries 1, successful 1; CRC-32 updated. The bootloader accepts `flash:misc`
 - A write of 0x1209 to 0x10007014 is the probe's reset; the timing fits it working
+
+## Kernel and loader, in emulation (2026-12-15)
+
+How to build it: [BUILD.md](BUILD.md). The results on the tablet are in the two sections after this one.
+
+- The project's XNU 12377.121.6 tree builds as plain arm64, `-march=armv8.2-a`, with two changes (`tools/doogee-t30-pro/kernel/patches/`). The disassembly has no pointer-authentication instructions other than `xpaclri`, which is a hint and does nothing on these cores. `ArmDTPlatform` and `ArmCpu` build for arm64 unchanged
+- The collection layout of the reference build (segments spread to fit Apple's collection) fails XNU's start-up checks when the kernel boots on its own. A standalone kernel needs the default contiguous layout; `build-t30.py --collection` keeps the other one
+- `tools/doogee-t30-pro/loader/` starts like a Linux kernel, reads RAM and reservations from the bootloader's device tree, takes the largest free run above 4 GiB, copies the kernel there, and jumps. The 31 s watchdog stays armed, so a hang should return to Android
+- QEMU `virt` with 8 GB has the tablet's RAM range, so the same addresses work. The loader was also run with the stock device tree plus the main reservations from the boot log: it chose the 0x140000000 bank
+- Result on emulated Cortex-A55 and Cortex-A76: XNU brings up its page tables, VM, scheduler, threads, IOKit and NVRAM, draws its log on the framebuffer, then panics in `read_random`: no random number source is registered, because that comes from Apple's `corecrypto` extension. Going further needs a kernel collection
+- Boot arguments: `vm_compression_limit=1572864` is required (the default reserves 45 GB of address space). `vc-text=1` without a serial port prints everything twice; `-v` alone is right
+- Persistent log: the bootloader reports pstore at 0x48090000, size 0xe0000, console 0x40000, pmsg 0x10000. The console zone should start at 0x4811f000 if ftrace is 0x1000 (assumed). The bootloader copies the whole area to `expdb` after an abnormal restart
+- Not covered by emulation: GenieZone at EL2, the real GIC, the real caches and the watchdog
+
+## First XNU run on the tablet (2026-12-15)
+
+- `flash:boot_a` through the bootloader works for a 64 MiB image; read back byte for byte with mtkclient
+- The bootloader loaded slot a, unpacked the image (kernel part 0x6a3513) and jumped. BL31 then logged `watch dog timeout` at 38.3 s, and the tablet came back in Android on slot b about 100 s after the restart command. So the code hung until the watchdog fired; it did not reset early
+- Seen on screen: the loader's coloured text and addresses, only briefly. No photo. How far XNU got is unknown
+- The kernel log was not recoverable: `expdb` still holds a crash record from 2023, the bootloader restores that into the pstore area at each start and did not save a new one. Android's `dumpsys dropbox --print SYSTEM_LAST_KMSG` therefore shows the 2023 log too
+- XNU prints nothing on screen before it takes over the console late in start-up, and a panic before its serial set-up spins silently. `build-t30.py --trace` draws every step, exception, interrupt and early panic from the first instruction
+- With one CPU, its type must be `P`: XNU allocates one accounting slot, type `E` always uses slot 1, and the write lands outside the array (`recount_track_cpu_kind: element modified after free`, about 1 run in 4). 20 of 20 emulator runs end at the expected `read_random` panic with the fix. The first tablet run had this fault
+
+## XNU runs on the tablet (2026-12-15, second run, filmed)
+
+- The tracing kernel runs on the T30 Pro's boot CPU (A55): first instruction, MMU on, VM, zones, scheduler, threads, IOKit, NVRAM, then the expected panic in `read_random` (`pc 0`, `lr 0xfffffff007513310`). Same address as in the emulator: without `corecrypto` nothing provides random numbers. `PE_init_iokit` is reached at 0.349 s by XNU's clock (0.78 s in QEMU)
+- The text stayed on screen until the watchdog restarted the tablet.
+- The first run differed in three ways (no trace, CPU type `E`, no 5 s hold), so why its screen showed so little is not settled
+- Read from the loader's screen: RAM 0x40000000-0x240000000; XNU was given 0x140000000-0x23e000000 (about 4 GB), arguments at 0x1416cc000, entry 0x140541488. The reservations match the bootloader log, plus dramc pages at 0x13ffff000 and 0x23ffff000 and TEE areas at 0x23f200000-0x23fe20000
+- The bootloader's "Orange State" text overlays the framebuffer about two thirds of the way down and stays there (XNU and the loader do not draw it)
+- Not tested yet: the interrupt controller and timer under XNU (the panic comes before they are needed), the other seven CPUs, the A76 cores, memory below 4 GiB
