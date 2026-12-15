@@ -1,0 +1,49 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64: build the kernel without pointer authentication
+
+The Cortex-A55 and A76 are ARMv8.2 without pointer authentication.
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 488bc4b..b745f93 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -92,7 +92,7 @@ MACHINE_FLAGS_ARM64_T8122 = -DARM64_BOARD_CONFIG_T8122_T8130		-mcpu=apple-m3
+ MACHINE_FLAGS_ARM64_T8132 = -DARM64_BOARD_CONFIG_T8132			-mcpu=apple-m4
+ MACHINE_FLAGS_ARM64_T8142 = -DARM64_BOARD_CONFIG_T8142 			-mcpu=apple-m4+memtag+predres2
+ 
+-MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -march=armv8.5a+crypto
++MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -march=armv8.2-a+crypto
+ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a+sme2
+ 
+ 
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 3edd886..09e25df 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -184,7 +184,10 @@ virt_crash_log_thread(exception_type_t exception, mach_exception_data_t code, ma
+ 	if (!virt_crash_log || thread != current_thread() || task == kernel_task) {
+ 		return;
+ 	}
+-	switch (exception & ~(EXC_PTRAUTH_BIT | EXC_MAY_BE_UNRECOVERABLE_BIT)) {
++#if __has_feature(ptrauth_calls)
++	exception &= ~EXC_PTRAUTH_BIT;
++#endif
++	switch (exception & ~EXC_MAY_BE_UNRECOVERABLE_BIT) {
+ 	case EXC_BAD_ACCESS:
+ 	case EXC_BAD_INSTRUCTION:
+ 	case EXC_ARITHMETIC:
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 342d285..eaa7866 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -10,8 +10,8 @@
+ 
+ #define BCM2837
+ /* arm64e kernel (XNU_ARCH=arm64e): the 26.5 kexts are arm64e, so the kernel signs and authenticates pointers too */
+-#define CPU_HAS_APPLE_PAC 1
+ #if defined(__arm64e__)
++#define CPU_HAS_APPLE_PAC 1
+ #define HAS_APPLE_PAC 1
+ #endif
+ #define BCM2837_BRINGUP

@@ -1,0 +1,478 @@
+SPDX-License-Identifier: APSL-2.0
+
+console: draw start-up steps on the boot framebuffer (XNU_SCREEN_TRACE)
+
+Without a serial port nothing is visible until XNU takes over the console late in start-up, and a panic before its
+serial set-up is silent. XNU_SCREEN_TRACE draws each step, exception, interrupt and early panic. trace-stop=N stops
+after step N.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e6d92fd..4dfd0a0 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -795,6 +795,9 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 	uintptr_t saved_expected_fault_pc = 0;
+ #endif /* CONFIG_XNUPOST */
+ 
++	if (!PSR64_IS_USER(get_saved_state_cpsr(state))) {
++		boot_progress_fault(esr, far, get_saved_state_pc(state), get_saved_state_lr(state));
++	}
+ 	ASSERT_CONTEXT_SANITY(context);
+ 
+ 	task_vtimer_check(thread);
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index e099690..3a8267d 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -465,6 +465,29 @@ start_cpu:
+ 2:
+ .endmacro
+ 
++#define BA_VIDEO_BASE	#40
++#define BA_VIDEO_ROW	#56
++/* Draw a 32x32 block at the top left of the boot framebuffer, MMU off or V=P not needed: physical address. */
++.macro BOOT_BLOCK index, colour
++	ldr		x9, [x20, BA_VIDEO_BASE]
++	cbz		x9, 9f
++	ldr		x10, [x20, BA_VIDEO_ROW]
++	add		x9, x9, #(\index * 48 * 4)
++	movz	w11, #(\colour & 0xffff)
++	movk	w11, #(\colour >> 16), lsl #16
++	mov		w12, #32
++7:	mov		x13, #0
++8:	str		w11, [x9, x13]
++	add		x13, x13, #4
++	cmp		x13, #128
++	b.ne	8b
++	add		x9, x9, x10
++	subs	w12, w12, #1
++	b.ne	7b
++	dsb		sy
++9:
++.endm
++
+ /*
+  * _start_first_cpu
+  * Cold boot init routine.  Called from __start
+@@ -480,6 +503,7 @@ LEXT(start_first_cpu)
+ 
+ 	mov		x20, x0
+ 	mov		x21, #0
++	BOOT_BLOCK 0, 0xffff4040
+ 
+ 	// Set low reset vector before attempting any loads
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+@@ -646,7 +670,7 @@ Lbootstrap_tables_ready:
+ 
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+-
++	BOOT_BLOCK 1, 0xffffff40
+ 
+ 	b		common_start
+ 
+@@ -786,6 +810,9 @@ common_start:
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++	cbnz	x21, 1f
++	BOOT_BLOCK 2, 0xff40ff40
++1:
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 95f9d89..eed04ae 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -187,6 +187,7 @@ osfmk/kern/smr.c		standard
+ osfmk/kern/stack.c			standard
+ osfmk/kern/startup.c			standard
+ osfmk/kern/link_compat.c		standard
++osfmk/kern/boot_progress.c		standard
+ osfmk/kern/static_if_common.c	standard
+ osfmk/kern/sync_sema.c		standard
+ osfmk/kern/syscall_subr.c		standard
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 2ae0424..78e1f16 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1334,7 +1334,7 @@ vc_clear_screen(unsigned int xx, unsigned int yy, unsigned int scrreg_top,
+ 	int      linelongs, col;
+ 	int      rowline, rowlongs;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || boot_progress_active()) {
+ 		return;
+ 	}
+ 
+@@ -1738,7 +1738,7 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ {
+ 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || boot_progress_active()) {
+ 		return;
+ 	}
+ 
+@@ -1772,7 +1772,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ {
+ 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || boot_progress_active()) {
+ 		return;
+ 	}
+ 
+diff --git a/osfmk/kern/boot_progress.c b/osfmk/kern/boot_progress.c
+new file mode 100644
+index 0000000..b6ace06
+--- /dev/null
++++ b/osfmk/kern/boot_progress.c
+@@ -0,0 +1,254 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * Early boot trace drawn straight on the bootloader's framebuffer (the hooks are declared in kern/boot_progress.h).
++ *
++ * Before arm_vm_init the framebuffer is reached through the V=P bootstrap tables, with 2 MiB Normal non-cacheable
++ * blocks that cover only the framebuffer; afterwards through ml_io_map_wcomb. Characters are 16x32 pixels. When the
++ * screen is full, output continues at the top and the line below the current one is kept blank.
++ */
++#if XNU_SCREEN_TRACE
++#include <kern/boot_progress.h>
++#include <stdarg.h>
++#include <string.h>
++#include <arm/machine_routines.h>
++#include <arm64/proc_reg.h>
++#include <arm/pmap.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm64/boot.h>
++
++extern unsigned char iso_font[256 * 16];
++extern uint8_t bootstrap_pagetables[];
++#define SCALE 2
++#define TOP   64		/* rows kept for the blocks that start.s and the interrupt counter draw */
++
++static volatile uint32_t *fb;
++static uint64_t fb_phys;
++static unsigned fb_w, fb_h, fb_row, cols, rows, cx, cy;
++static uint32_t colour = 0xffffffff;
++static int vm_ready;
++static unsigned drawn;
++static uint8_t fb_l2[4096] __attribute__((aligned(4096)));
++
++static void
++clear_row(unsigned y)
++{
++	for (unsigned j = 0; j < 16 * SCALE; j++) {
++		volatile uint32_t *d = fb + (TOP + y * 16 * SCALE + j) * fb_row;
++		for (unsigned i = 0; i < fb_w; i++) {
++			d[i] = 0xff000000;
++		}
++	}
++}
++
++static void
++newline(void)
++{
++	cx = 0;
++	cy = (cy + 1) % rows;
++	clear_row(cy);
++	clear_row((cy + 1) % rows);
++}
++
++static void
++glyph(unsigned char c)
++{
++	const unsigned char *g = iso_font + c * 16;
++	volatile uint32_t *d = fb + (TOP + cy * 16 * SCALE) * fb_row + cx * 8 * SCALE;
++	for (unsigned j = 0; j < 16 * SCALE; j++, d += fb_row) {
++		for (unsigned i = 0; i < 8 * SCALE; i++) {
++			d[i] = g[j / SCALE] >> (i / SCALE) & 1 ? colour : 0xff000000;
++		}
++	}
++}
++
++int
++boot_progress_active(void)
++{
++	return fb != NULL;
++}
++
++unsigned
++boot_progress_drawn(void)
++{
++	return drawn;
++}
++
++void
++boot_progress_putc(char c)
++{
++	drawn++;
++	if (fb == NULL || c == '\r' || c == 0) {
++		return;
++	}
++	if (c == '\n') {
++		newline();
++		return;
++	}
++	if (cx == cols) {
++		newline();
++	}
++	glyph((unsigned char)(c == '\t' ? ' ' : c));
++	cx++;
++}
++
++static void
++put(const char *s)
++{
++	while (*s) {
++		boot_progress_putc(*s++);
++	}
++	__builtin_arm_dsb(0xf);
++}
++
++static void
++put_hex(const char *name, uint64_t v)
++{
++	put(name);
++	for (int i = 60; i >= 0; i -= 4) {
++		boot_progress_putc("0123456789abcdef"[v >> i & 15]);
++	}
++}
++
++void
++boot_progress_init(void)
++{
++	const boot_args *a = (const boot_args *)PE_state.bootArgs;
++	if (a == NULL || a->Video.v_baseAddr == 0 || a->Video.v_depth != 32) {
++		return;
++	}
++	fb_phys = a->Video.v_baseAddr;
++	fb_w = (unsigned)a->Video.v_width;
++	fb_h = (unsigned)a->Video.v_height;
++	fb_row = (unsigned)a->Video.v_rowBytes / 4;
++	cols = fb_w / (8 * SCALE);
++	rows = (fb_h - TOP) / (16 * SCALE);
++
++	uint64_t *l1 = (uint64_t *)(uintptr_t)bootstrap_pagetables, *l2 = (uint64_t *)(uintptr_t)fb_l2;
++	uint64_t i1 = fb_phys >> 30, first = fb_phys & ~0x1fffffULL, end = fb_phys + (uint64_t)fb_row * 4 * fb_h;
++	if (i1 >= 512 || l1[i1] != 0 || (end - 1) >> 30 != i1) {
++		return;
++	}
++	for (uint64_t p = first; p < end; p += 0x200000) {
++		l2[p >> 21 & 511] = p | ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX |
++		    ARM_TTE_BLOCK_NX | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
++	}
++	l1[i1] = ((uintptr_t)fb_l2 - a->virtBase + a->physBase) | ARM_TTE_BOOT_TABLE;
++	__asm__ volatile ("dsb ishst; tlbi vmalle1; dsb ish; isb");
++	fb = (volatile uint32_t *)fb_phys;
++	for (unsigned y = 0; y < rows; y++) {
++		clear_row(y);
++	}
++	boot_progress_stage("XNU trace: MMU on, arm_init running");
++}
++
++void
++boot_progress_stage(const char *s)
++{
++	if (fb_phys == 0 || s == NULL) {
++		return;
++	}
++	if (!vm_ready && strcmp(s, "arm_vm_init returned") == 0) {
++		/* arm_vm_init has replaced the V=P tables. */
++		vm_ready = 1;
++		fb = (volatile uint32_t *)ml_io_map_wcomb(fb_phys, (uint64_t)fb_row * 4 * fb_h);
++	}
++	if (fb == NULL) {
++		return;
++	}
++	if (cx) {
++		newline();
++	}
++	colour = 0xff60ff60;
++	put("> ");
++	put(s);
++	colour = 0xffffffff;
++	newline();
++	__builtin_arm_dsb(0xf);
++	/* trace-stop=N: stop after the Nth step, to check the early part of the trace in an emulator. */
++	static unsigned step, last;
++	if (step++ == 0) {
++		(void)PE_parse_boot_argn("trace-stop", &last, sizeof(last));
++	}
++	while (last && step == last) {
++		__builtin_arm_wfe();
++	}
++	if (strcmp(s, "arm_vm_init enter") == 0) {
++		put("(no text until arm_vm_init returns)");
++		newline();
++		__builtin_arm_dsb(0xf);
++		fb = NULL;
++	}
++}
++
++/* Kernel exceptions, before XNU decides what to do with them. Only the first few: later ones can be expected. */
++void
++boot_progress_fault(uint64_t esr, uint64_t far, uint64_t pc, uint64_t lr)
++{
++	static unsigned n;
++	if (fb == NULL || n++ >= 8) {
++		return;
++	}
++	if (cx) {
++		newline();
++	}
++	colour = 0xffff6060;
++	put_hex("EXCEPTION esr ", esr);
++	put_hex(" far ", far);
++	newline();
++	put_hex("  pc ", pc);
++	put_hex(" lr ", lr);
++	newline();
++	colour = 0xffffffff;
++	__builtin_arm_dsb(0xf);
++}
++
++void
++boot_progress_panic(const char *why)
++{
++	if (fb == NULL) {
++		return;
++	}
++	if (cx) {
++		newline();
++	}
++	colour = 0xffff6060;
++	put("EARLY PANIC: ");
++	put(why);
++	newline();
++	colour = 0xffffffff;
++}
++
++/* One small block per interrupt along the top edge: a storm fills the row at once. */
++void
++boot_progress_irq(uint64_t pc, uint64_t cpsr, uint64_t sp)
++{
++	static unsigned n;
++	(void)pc; (void)cpsr; (void)sp;
++	if (fb == NULL) {
++		return;
++	}
++	unsigned x = n % (fb_w / 8) * 8;
++	uint32_t c = (n / (fb_w / 8)) & 1 ? 0xffff40ff : 0xff40c0ff;
++	n++;
++	for (unsigned j = 40; j < 48; j++) {
++		for (unsigned i = 0; i < 6; i++) {
++			fb[j * fb_row + x + i] = c;
++		}
++	}
++}
++
++void boot_progress_start(void) {}
++void boot_progress_poll(void) {}
++void boot_progress_bind(uintptr_t a, unsigned b, unsigned c, unsigned d, unsigned e)
++{
++	(void)a; (void)b; (void)c; (void)d; (void)e;
++}
++void boot_progress_user_breakpoint(void *s, unsigned e) { (void)s; (void)e; }
++void boot_progress_user_abort(void *s, unsigned e, uint64_t a) { (void)s; (void)e; (void)a; }
++void boot_progress_critical_exit(int p, char *b, unsigned long n) { (void)p; (void)b; (void)n; }
++void boot_progress_process_stage(int p, const char *n, const char *s) { (void)p; (void)n; boot_progress_stage(s); }
++void boot_progress_exit(int p, const char *n, int rv, unsigned f, uint64_t r)
++{
++	(void)p; (void)n; (void)rv; (void)f; (void)r;
++}
++#endif /* XNU_SCREEN_TRACE */
+diff --git a/osfmk/kern/boot_progress.h b/osfmk/kern/boot_progress.h
+index 92f70b4..0e41668 100644
+--- a/osfmk/kern/boot_progress.h
++++ b/osfmk/kern/boot_progress.h
+@@ -2,13 +2,16 @@
+ #ifndef XNU_BOOT_PROGRESS_H
+ #define XNU_BOOT_PROGRESS_H
+ #include <stdint.h>
+-#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
++#if defined(XNU_SCREEN_TRACE) && XNU_SCREEN_TRACE
+ void boot_progress_init(void);
+ void boot_progress_start(void);
+ int boot_progress_active(void);
+ void boot_progress_bind(uintptr_t, unsigned, unsigned, unsigned, unsigned);
+ void boot_progress_putc(char);
+ void boot_progress_stage(const char *);
++void boot_progress_fault(uint64_t, uint64_t, uint64_t, uint64_t);
++void boot_progress_panic(const char *);
++unsigned boot_progress_drawn(void);
+ void boot_progress_irq(uint64_t, uint64_t, uint64_t);
+ void boot_progress_poll(void);
+ void boot_progress_user_breakpoint(void *, unsigned);
+@@ -23,6 +26,9 @@ void boot_progress_exit(int, const char *, int, unsigned, uint64_t);
+ #define boot_progress_bind(...) ((void)0)
+ static inline void boot_progress_putc(char c) { (void)c; }
+ #define boot_progress_stage(s) ((void)0)
++#define boot_progress_fault(...) ((void)0)
++#define boot_progress_panic(s) ((void)0)
++#define boot_progress_drawn() 0u
+ #define boot_progress_irq(...) ((void)0)
+ #define boot_progress_poll() ((void)0)
+ #define boot_progress_user_breakpoint(...) ((void)0)
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 7b2e6f0..3124346 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -54,6 +54,7 @@
+  * the rights to redistribute these changes.
+  */
+ 
++#include <kern/boot_progress.h>
+ #include <mach_assert.h>
+ #include <mach_kdp.h>
+ #include <kdp/kdp.h>
+@@ -1266,6 +1267,7 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 	if (PE_kputc == NULL) {
+ 		char buf[EARLY_PANIC_BUFLEN];
+ 		vsnprintf(buf, EARLY_PANIC_BUFLEN, panic_format_str, *panic_args);
++		boot_progress_panic(buf);
+ 		paniclog_append_noflush("panic: %s\n", buf);
+ 		paniclog_append_noflush("Kernel panicked very early before serial init, spinning forever...\n");
+ 		panic_spin_forever();
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index 2fc6931..7da9594 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -154,6 +154,7 @@
+  * output bases such as x, X, u, U, o, and O also work.
+  */
+ 
++#include <kern/boot_progress.h>
+ #include <debug.h>
+ #include <mach_kdp.h>
+ #include <mach/boolean.h>
+@@ -925,9 +926,13 @@ vprintf(const char *fmt, va_list ap)
+ void
+ consdebug_putc(char c)
+ {
++	unsigned drawn = boot_progress_drawn();
+ 	console_write_char(c);
+ 
+ 	debug_putc(c);
++	if (drawn != boot_progress_drawn()) {
++		return;         /* the console path already drew it */
++	}
+ 
+ 	/* Ignore `disable_serial_output` for early panic serial output from `sptm_serial_putc()`. */
+ 	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)) {
+@@ -941,9 +946,13 @@ consdebug_putc(char c)
+ void
+ consdebug_putc_unbuffered(char c)
+ {
++	unsigned drawn = boot_progress_drawn();
+ 	console_write_unbuffered(c);
+ 
+ 	debug_putc(c);
++	if (drawn != boot_progress_drawn()) {
++		return;         /* the console path already drew it */
++	}
+ 
+ 	/* Ignore `disable_serial_output` for early panic serial output from `sptm_serial_putc()`. */
+ 	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)) {
