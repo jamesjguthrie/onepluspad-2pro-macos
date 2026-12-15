@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// What XNU needs to know about the Doogee T30 Pro (MT6789), from the tablet's own device tree. QEMU_VIRT selects
+// QEMU's "virt" machine with the same memory map, so one kernel and loader run in both.
+/dts-v1/;
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	interrupt-parent = <&intc>;
+#ifdef QEMU_VIRT
+	compatible = "doogee,t30pro-qemu", "doogee,t30pro";
+	model = "Doogee T30 Pro (QEMU)";
+#else
+	compatible = "doogee,t30pro", "mediatek,mt6789";
+	model = "Doogee T30 Pro";
+#endif
+	memory@40000000 { device_type = "memory"; reg = <0 0x40000000 2 0x00000000>; };
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <13000000>;
+		// "P" although this is an A55: with a single CPU, XNU allocates one accounting slot, and only type P uses slot 0.
+		cpu@0 { device_type = "cpu"; compatible = "arm,cortex-a55", "ARM,v8"; reg = <0>; unixnu,cluster-type = "P"; };
+	};
+#ifdef QEMU_VIRT
+	psci { compatible = "arm,psci-1.0"; method = "hvc"; };
+#else
+	psci { compatible = "arm,psci-1.0"; method = "smc"; };
+#endif
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		compatible = "simple-bus";
+		ranges;
+#ifdef QEMU_VIRT
+		intc: interrupt-controller@8000000 {
+			compatible = "arm,gic-v3";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0 0x08000000 0 0x10000>, <0 0x080a0000 0 0xf60000>;
+			unixnu,adt-name = "intc";
+		};
+		serial@9000000 {
+			compatible = "arm,pl011";
+			reg = <0 0x09000000 0 0x1000>;
+			unixnu,adt-name = "uart0";
+		};
+#else
+		intc: interrupt-controller@c000000 {
+			compatible = "arm,gic-v3";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0 0x0c000000 0 0x40000>, <0 0x0c040000 0 0x200000>;
+			unixnu,adt-name = "intc";
+		};
+#endif
+	};
+};
