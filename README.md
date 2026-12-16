@@ -1,186 +1,119 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-<div align="center">
+# macOS on the Doogee T30 Pro
 
-# 一加平板 2 Pro 运行原生 macOS
+An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet with a MediaTek Helio G99 (MT6789).
 
-**你的下一台 Mac，何必是 Mac**
+> **There is nothing to install.** The tablet starts Apple's kernel and a few of Apple's command-line programs, then restarts into Android. There is no desktop, touch, storage, USB or network. Everything here is for development, has been tried on one tablet only, and can leave a tablet unable to start.
 
-一加平板 2 Pro 直接运行 macOS，支持触控、压感手写笔和磁吸键盘，骁龙 8 至尊版的 CPU 性能介于 Apple M2 与 M3 之间。
+**This is a fork of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)**, which runs macOS on the OnePlus Pad 2 Pro. That project did the groundwork this one stands on: the XNU patches for non-Apple hardware, the kernel build and the kernel collection linker. This fork branched off at its v0.10.3. Its own README is kept in [English](docs/oneplus-pad-2-pro/README.en.md) and [Chinese](docs/oneplus-pad-2-pro/README.md). **Never flash its images to a Doogee**, and please do not report Doogee problems to that project.
 
-[![release](https://img.shields.io/badge/release-v0.10.3_preview-orange)](CHANGELOG.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+[Status](#status) · [Milestones](#milestones) · [Known issues](#known-issues) · [How it works](#how-it-works) · [Building](#building) · [Licensing](#licensing)
 
-[亮点](#亮点) · [支持状态](#支持状态) · [安装](#安装) · [常见问题](#常见问题) · [工作原理](#工作原理) · [赞助](#赞助) · [English](README.en.md)
+## Status
 
-</div>
+As of 16 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 
-> **预览版**：部分功能仍在开发中。安装会清除平板上的全部数据，请提前备份，并阅读文末的[免责声明](#免责声明)。
+| What | In the emulator (QEMU) | On the tablet |
+| --- | --- | --- |
+| XNU starts, with Apple's own kernel extensions | ✅ 16 of 16 starts | ✅ Filmed |
+| Mounts an APFS memory disk and restarts cleanly into Android | ✅ 16 of 16 starts | ✅ Filmed, one run |
+| Apple's `echo`, `uname`, `ls`, `bash` and `sh` | ✅ 8 of 8 starts | ✅ Filmed, one run |
+| Apple's `launchd` starts a test service (restore mode) | ✅ 8 of 8 starts | ✅ Filmed, one run |
+| `launchd` finishes its normal start-up, with 19 optional tasks skipped | ✅ 8 of 8 starts | ❌ Not tried: disk image too large |
+| `syslogd` and `notifyd` | ✅ 8 of 8 starts | ❌ Not tried |
+| `logd`, read back with `log show` | ✅ 8 of 8 starts | ❌ Not tried |
+| Desktop, touch, internal storage, USB, network, sound | ❌ | ❌ |
 
-目前支持一加平板 2 Pro（OPD2413）256 GB 与 512 GB 版本（内存 12 GB 或 16 GB）。
+Emulator results are split evenly between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on.
 
-## Doogee T30 Pro 移植（进行中）
+**Not all of this is in the repository yet.** Published so far is what the first three milestones below need: the survey, the first test program, the loader and three kernel patches. You cannot reproduce the later results from this repository today.
 
-本分叉正在尝试让 macOS 运行在 Doogee T30 Pro（联发科 Helio G99，MT6789）上。**目前还不能在该平板上启动 macOS，也没有可供安装的内容。** 本 README 的其余部分均针对一加平板 2 Pro，请勿将其映像刷入 Doogee。
+## Milestones
 
-| 状态 | 阶段 | 目标 |
-| :---: | --- | --- |
-| ✅ | [硬件调查](docs/doogee-t30-pro/SURVEY.md) | 确认硬件组成、分区布局、启动链与帧缓冲 |
-| ✅ | 设备访问 | 解锁 Bootloader；读取启动分区与校准分区用于备份 |
-| ✅ | 参考构建 | 构建未修改的一加内核，验证工具链 |
-| ✅ | 首段代码 | 从 `boot_a` 运行小型测试程序，在引导程序的帧缓冲上绘图并报告异常级别 |
-| 🟡 | [内核](docs/doogee-t30-pro/BUILD.md) | 启动 XNU，支持中断控制器、定时器与全部八个核心。XNU 目前已能在单个核心上启动，并完成内存管理、调度器与 IOKit 的初始化，随后因尚未包含 Apple 的 `corecrypto` 而停止 |
-| ❌ | 存储与用户空间 | 驱动 UFS 存储与 USB，挂载 macOS 卷并启动 `launchd` |
-| ❌ | 桌面 | 以软件渲染和触控进入 macOS 桌面 |
-| ❌ | 硬件支持 | GPU 加速、原生显示控制、Wi-Fi、蓝牙、音频、电池与睡眠 |
+| | Milestone | Published here |
+| :---: | --- | :---: |
+| ✅ | **Survey and access**: identify the hardware, unlock the bootloader, read the partitions for backup ([survey](docs/doogee-t30-pro/SURVEY.md)) | Yes |
+| ✅ | **First code**: our own test program starts from `boot_a` and draws on the screen | Yes |
+| ✅ | **First XNU start**: Apple's kernel, built without pointer authentication, starts on the tablet ([build](docs/doogee-t30-pro/BUILD.md)) | Yes |
+| ✅ | **Kernel extensions**: Apple's extensions, rewritten for these cores, start and pass `corecrypto`'s self-tests | Not yet |
+| ✅ | **Root disk**: APFS memory disk, and a timed restart into Android | Not yet |
+| ✅ | **Apple's programs**: command-line tools with the shared cache, on the tablet | Not yet |
+| ✅ | **`launchd`**: starts services, on the tablet in restore mode and in the emulator in normal mode | Not yet |
+| ✅ | **First services**: `syslogd`, `notifyd` and `logd`, in the emulator | Not yet |
+| 🟡 | **Full start-up**: the programs of the 19 start-up tasks that are still skipped. **This is next** | |
+| ⬜ | **All eight cores**: one core is used today | |
+| ⬜ | **Internal storage**: a UFS driver, needed before the larger system can start on the tablet at all | |
+| ⬜ | **USB and touch** | |
+| ⬜ | **Desktop** with software rendering | |
+| ⬜ | **Remaining hardware**: graphics acceleration, display control, Wi-Fi, Bluetooth, sound, battery and sleep | |
 
-与一加平板 2 Pro 的主要差异：
+There are no dates: this is a spare-time experiment and any of the open steps may turn out not to work.
 
-- **没有指针认证。** Cortex-A76 与 A55 核心为 ARMv8.2，Apple 的 arm64e 代码无法直接运行。计划从源码为这些核心构建 XNU，并转换 Apple 的内核扩展与用户空间代码，参照面向树莓派 5 中 Cortex-A76 的 [ProjectMalum](https://github.com/Cam396/ProjectMalum)。
-- **驱动不同。** 骁龙驱动不适用。联发科的存储、USB、电源、显示、触控、Wi-Fi 与音频都需要各自的驱动，参照 MT6789 的主线 Linux 移植与 [HelioDarwin](https://github.com/squeeeezy/HelioDarwin)。
-- **GPU 不同。** Mali-G57 需要用其他 Vulkan 驱动代替 Turnip，候选为 Mesa 的 PanVK，但需要为这一代 GPU 做额外工作。
-- **启动结构相近。** 引导程序在联发科虚拟机监控器之下的 EL1 运行，与一加在 Gunyah 之下的方式类似，因此 Stage 0 与 UEFI 的设计应可沿用。
+## Known issues
 
-## 亮点
+**Blocking**
 
-- **原生运行**：XNU 内核直接驱动硬件，不经过虚拟化层；八核 CPU 全部启用，性能与同机 Linux 相当。
-- **旗舰性能**：骁龙 8 至尊版，CPU 性能介于 Apple M2 与 M3 之间；Adreno 830 GPU 提供硬件图形加速。
-- **触控 macOS**：13.2 英寸 3.4K 触控屏，120 Hz 刷新率。触控 Mac 目前仅见于 Apple 的高端 MacBook Pro。
-- **高性价比**：以一台平板的价格，获得支持触控与手写笔的 macOS 设备。
-- **移动生产力**：主动笔支持压感与倾斜；磁吸键盘盖集成触控板，作为原生触控板使用，支持三指、四指手势，可用于开发、写作与日常办公。
-- **三系统共存**：Android、Ubuntu 与 macOS 可安装在同一台设备上，通过开机统一菜单或系统内的 `boot-switch` 切换。
-- **完全开源**：内核补丁、驱动与工具链全部开源，外部依赖均锁定版本与校验值，可在本地从源码完整构建。
+- **The system no longer fits the boot partition.** The boot partition holds 64 MB. The emulator's disk image is 236 MB with `syslogd` and 646 MB with `logd`. Without a storage driver the tablet can only start what fits in the boot image.
+- **One core only.** The device tree describes a single core. Background work in XNU is meant for efficiency cores, so with none present it never ran and programs hung. This is fixed in our kernel, but real multi-core start-up is untested.
+- **The emulator is not the tablet.** QEMU has none of the MediaTek hardware. The newest results say nothing about how the tablet behaves.
 
-当前的功能限制见[支持状态](#支持状态)。
+**Open faults**
 
-技术细节见公众号文章[《安卓平板移植 macOS：你的下一台 Mac，何必是 Mac？》](https://mp.weixin.qq.com/s/4pZE2k48yLtNTpnrZCMwJA)。
+- **Restart loop.** After one test the tablet restarted every 25 seconds for about 13 minutes with a dark screen, then recovered by itself. The loop has not come back since restarts go through the MediaTek watchdog, but that is only a few runs.
+- **Early log messages can be unreadable.** If a short program logs while `logd_helper` is still starting, `log show` prints `<compose failure [UUID]>` until that program logs again. The cause is not known.
+- **`log stats` prints `(null)`** in place of its numbers. Not investigated.
+- **Slow cryptography.** `corecrypto` checks its own code, so its missing instructions are emulated one at a time. Its self-test takes about 13 seconds in the emulator.
+- **No crash log from the tablet.** The bootloader does not save one, so results are read from video of the screen.
 
-实机演示与开发进展发布在小红书 [yzddmr6](https://xhslink.cn/o/7ioJZ8wAado)，欢迎关注。
+**By design, for now**
 
-## 支持状态
+- **Less protection than on a Mac.** These cores have no pointer authentication, and the instructions for it are removed or ignored. Do not use this for anything that needs to be secure.
+- **`libignition`, an early start-up step, is switched off**, because the test disk does not have the volumes it expects.
+- **Graphics will need new work.** The Mali-G57 cannot use the OnePlus port's Adreno driver. Mesa's PanVK is the candidate and has not been tried.
 
-✅ 支持　🟡 部分支持　❌ 暂不支持
+## How it works
 
-| 状态 | 功能 | 说明 |
-| :---: | --- | --- |
-| ✅ | 系统 | macOS 27.3 开发者测试版，开机直接进入桌面；支持运行 arm64 应用，包括 ad-hoc 签名的应用 |
-| ✅ | 性能 | 八核 CPU 全部启用；16 GB 内存机型可用约 14.8 GiB |
-| ✅ | 存储 | 安装于设备内置存储，数据在重启后保留 |
-| ✅ | 显示与图形 | Adreno 830 硬件加速，120 Hz 刷新率，支持硬件光标与[五档 HiDPI 缩放](docs/hidpi.md) |
-| ✅ | 亮度与旋转 | 支持亮度调节、原生自动亮度与四个方向自动旋转，触控方向随之调整 |
-| ✅ | 触控屏 | 原生多点触控，支持手指直接操作、惯性滚动、双指缩放与多指手势；取下键盘盖且无外接键盘时自动显示屏幕键盘，接回时自动收起，锁屏和登录窗口也可用 |
-| ✅ | 手写笔 | 支持书写、压感与倾斜；暂不支持在 macOS 下为手写笔充电 |
-| ✅ | 键盘盖 | 键盘按 Mac 键位工作（空格两侧是 Command，外侧是 Option，放大镜键当 fn），媒体键、Caps Lock 指示灯与触控板 |
-| ✅ | 触控板 | 键盘盖触控板以原生触控板工作：轻点、拖移、辅助点按、惯性滚动、缩放；三指或四指切换桌面、打开调度中心；可在系统设置的“触控板”里调整 |
-| ✅ | Wi‑Fi | 通过系统 Wi‑Fi 菜单连接 5 GHz WPA2 网络 |
-| ✅ | 音频 | 六扬声器播放；内置双麦克风录音，48 kHz 双声道 |
-| ✅ | 电池与充电 | 显示电量，低电量时提示并在电量耗尽前自动进入睡眠；原装 67 W SUPERVOOC 充电器与支持 PPS 的 USB PD 充电器经两颗电荷泵直充，其他 USB PD 与 QC 充电器以 9 V 充电；充满后自动停止，充电电压与电流随电芯温度调整。电脑 USB 口供电不足，连接时电量仍会下降 |
-| 🟡 | 睡眠与唤醒 | 支持深度睡眠，睡眠时芯片核心电源域断电，屏幕和显示链路关闭；唤醒后 Wi‑Fi 自动重连；合上键盘盖时熄屏。睡眠时只能用电源键唤醒，系统安排的定时唤醒暂不生效 |
-| ✅ | 温度保护 | 读取硬件温度，过热时自动降频 |
-| 🟡 | 相机 | 通过 ErhaiCamera 应用拍照，前后摄均可用（固定焦点）；暂不支持录像，其他应用无法调用 |
-| ✅ | 手电筒 | 在终端运行 `erhai-torch on` 开启，`erhai-torch off` 关闭 |
-| ✅ | 多系统 | 可与 Ubuntu、Android 共存；通过 UniXNU 中英双语触控图形启动菜单、状态栏或 `boot-switch` 切换 |
-| ✅ | 状态栏 | 图标化顶栏；展开面板显示 CPU、内存、充电协议与功率及全量硬件参数；一键重启到 Ubuntu 或 Android；检查更新 |
-| 🟡 | USB-C 外设 | 支持外接 USB 设备与扩展坞（键盘、鼠标、U 盘等），支持 5 V OTG 供电与带独立供电的扩展坞；接入部分扩展坞或有线键鼠可能触发硬件复位 |
-| ✅ | 蓝牙 | 支持经典蓝牙与低功耗蓝牙，可配对键盘、鼠标与耳机，配对信息在重启后保留 |
-| ✅ | 视频播放 | H.264、HEVC（8 位、10 位）、VP9 与 AV1 硬件解码，含 4K，经 VideoToolbox 提供给应用；Safari 默认使用，Chrome 159 及以上的 H.264 视频也走硬件解码；Chrome 158 及更早版本使用软件解码 |
-| ✅ | 视频编码 | H.264（avc1）、HEVC 8 位（hvc1）与 HEVC 10 位 Main 10（P010）硬件编码，支持 640×480 至 4K，经 VideoToolbox 提供给系统与应用 |
-| ✅ | Apple 账户与 iCloud | 可登录 Apple 账户、App Store 与基础 iCloud 服务（推送、日历、查找、iCloud 云盘等）；暂不支持依赖 Apple 安全芯片的高级数据保护 |
-| ❌ | 外接显示器 | 暂不支持画面输出 |
-| ❌ | 系统在线更新、FileVault | 暂不支持 |
-| ❌ | x86 应用 | 仅支持 arm64 应用 |
+- **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches and a few more.
+- **Kernel extensions.** Apple's binaries are rewritten one instruction for one on the developer's own computer, following [ProjectMalum](https://github.com/Cam396/ProjectMalum), which targets the Cortex-A76 in the Raspberry Pi 5.
+- **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication instructions as it reaches them, using the OnePlus project's `arm64e-compat`.
+- **Start-up.** A small loader takes the place of the Linux kernel in the tablet's own boot image. Android stays in the other slot.
+- **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Storage, USB, power, display, touch, Wi-Fi and sound need MediaTek drivers.
 
-**后续计划**：定时唤醒；外接显示器、手写笔充电。
+## Building
 
-## 安装
+[BUILD.md](docs/doogee-t30-pro/BUILD.md) builds the first published kernel and runs it in QEMU. It stops in a panic early in start-up; that is expected for that version. The Doogee files are in [`tools/doogee-t30-pro/`](tools/doogee-t30-pro/) and [`docs/doogee-t30-pro/`](docs/doogee-t30-pro/). The rest of the repository comes from the OnePlus project.
 
-### 让 AI 助手引导安装或升级
+Unlocking the bootloader erases the tablet, and a wrong write can make it unusable. Keep a verified backup of every partition before writing anything.
 
-如果你习惯使用 AI 编程助手，可以直接把下面这行发给它（详情见 [AI Agent 安装、升级与恢复契约](docs/AGENT-INSTALL.md)）：
+## Licensing
 
-```text
-请先完整阅读 https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.10.3/docs/AGENT-INSTALL.md，逐项向我确认机型容量（256/512 GB、12/16 GB）、安装还是无损升级、目标系统布局与自定义分区大小，确认后再帮我在当前主机构建并刷入一加平板 2 Pro 原生 macOS。
-```
+This section is a summary, not legal advice. The SPDX identifier in each file decides, the full texts are in [LICENSES/](LICENSES/), and third-party sources are listed in [NOTICE](NOTICE).
 
-**准备**
+**Source code**
 
-- 一加平板 2 Pro（OPD2413）256 GB 或 512 GB 版本（内存 12 GB 或 16 GB），已解锁 Bootloader
-- x86_64 Linux 主机（Apple Silicon Mac 暂不能构建系统盘），已安装 Docker（至少分配 8 核 CPU），预留 75 GiB 构建空间，完整要求见[构建](docs/BUILD.md)
-- Apple 账户（免费账户即可），用于从 Apple 开发者网站下载 Xcode SDK 与内核调试套件（KDK），存放位置见[构建](docs/BUILD.md)
-- USB-C 数据线
-- 本仓库[最新 Release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) 的源码（`git clone --branch <版本标签>`）；`dev` 分支是开发中的版本，不用于安装
+| Part | Licence |
+| --- | --- |
+| Original code of the OnePlus project, © 2026 yzddmr6 and contributors, and the Doogee code added here | [BSD-2-Clause-Patent](LICENSE) |
+| Changes to XNU | [APSL-2.0](LICENSES/APSL-2.0.txt) |
+| Code taken from Linux and VoodooInput (OnePlus drivers and tools) | [GPL-2.0-only](LICENSES/GPL-2.0-only.txt) |
+| Some of the tools that make APFS disk images | [GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt) |
+| Mesa and Turnip patches | [MIT](LICENSES/MIT.txt) |
+| Smaller third-party parts (network headers, a font and others) | APSL-1.1, OFL-1.1, MIT and BSD, see [NOTICE](NOTICE) |
+| Photographs in `docs/images`, from the OnePlus project | [CC-BY-4.0](LICENSES/CC-BY-4.0.txt) |
+| OnePlus and Qualcomm firmware in `firmware/vendor/` | Belongs to its owners. The OnePlus entry records origin only and **grants no rights**. Not used for the Doogee |
 
-> 安装将**清除平板上的全部数据**（Android、Linux、macOS），请提前备份。
+If you reuse this code, keep the copyright notices and licence texts. The APSL also requires you to publish the source of changes to XNU that you distribute.
 
-将平板置于 fastboot 模式，并通过数据线连接主机。`DEVICE_SERIAL` 为 `fastboot devices` 显示的序列号。
+**Share source, not builds.** A finished kernel collection, boot image or disk image contains Apple's files, and a Doogee boot image also contains parts of the tablet's own firmware. The OnePlus build also links GPL-2.0-only code with APSL code and Apple's binaries. Nobody here can license such a combination to you, so build it yourself and do not pass it on.
 
-1. **构建安装包**：`--layout` 可选 `macos`（仅安装 macOS）、`android-macos`、`linux-macos` 或 `android-linux-macos`。
+**Apple's software is not included, and its licence is a real limit.** You obtain macOS from Apple yourself. Apple's macOS licence grants its use on Apple-branded computers, and this tablet is not one. Rewriting Apple's kernel extensions may also conflict with its terms. An open-source licence on this repository does not change that. Read Apple's [licence](https://www.apple.com/legal/sla/) and the law where you live, and decide for yourself.
 
-   ```sh
-   tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout macos --serial DEVICE_SERIAL
-   ```
+**No affiliation.** This project is not connected with or endorsed by Apple, Doogee, MediaTek, OnePlus, Qualcomm or the original project's authors. macOS is a trademark of Apple Inc.; other names belong to their owners.
 
-2. **安装**：不带 `--erase-android` 时仅预览操作，不写入；确认无误后加上该参数执行。安装器在写入前会将分区表与启动分区备份到主机。
+**No warranty.** Everything is provided as is. You alone carry the risk of data loss, a damaged tablet or a lost warranty.
 
-   ```sh
-   python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-macos \
-     --layout macos --work /path/to/private-install --erase-android
-   ```
+## Credits
 
-3. **首次启动**：开机默认进入 macOS（多系统布局显示 UniXNU 启动菜单，单系统布局可在开机时按住音量键打开菜单）。默认账户和密码见 [FAQ](docs/FAQ.md#默认账户和密码是什么)，首次登录后请及时修改。
-
-多系统安装、升级与恢复 Android，见[安装、升级与恢复](docs/INSTALL.md)。
-
-## 常见问题
-
-- [支持哪些机型](docs/FAQ.md#支持哪些机型)（支持 OPD2413 256 GB / 512 GB 与 12 GB / 16 GB 内存；支持自定义 Android / Linux 分区大小）
-- [会清空数据吗，能装回 Android 吗](docs/FAQ.md#会清空数据吗能装回-android-吗)（会清空全部用户数据，可用主机备份运行 `tools/install restore-android` 恢复）
-- [为什么要自己构建，不提供下载](docs/FAQ.md#为什么要自己构建不提供下载)（含 Apple 文件与 GPL/APSL 链接限制，构建产物不可分发）
-- [能用 App Store 和 iCloud 吗](docs/FAQ.md#能用-app-store-和-icloud-吗)（App Store 与基础 iCloud 服务均已支持；不支持依赖安全芯片的高级数据保护）
-- [如何升级到新版本](docs/INSTALL.md#升级)（构建新安装包后运行 `tools/install update`，保留用户文件与设置；`stage0` 或 UEFI 有更新时会自动无损重挂 `boot_a`）
-- [装坏了怎么救](docs/FAQ.md#装坏了怎么救)（原厂引导程序不变，随时可进 fastboot，并有自动回退与续跑恢复）
-
-完整问答见 [FAQ](docs/FAQ.md)。遇到问题请提交 [Issue](../../issues)；参与开发请阅读 [CONTRIBUTING](CONTRIBUTING.md)；安全问题请见 [SECURITY](SECURITY.md)。
-
-## 工作原理
-
-主机侧由 `tools/build` 在本地组装来自 Apple 官方的 macOS 系统、开源 XNU 内核补丁、原生驱动与项目映像，再由 `tools/install` 经 USB 写入专用 macOS 分区。平板原厂引导链（XBL → ABL，Gunyah 留在 EL2）保持不变；`boot_a` 的 Stage 0 启动内置 UEFI 与 `UniXNU.efi` 菜单，经 DarwinBoot 在 EL1 运行 XNU 与原生驱动并进入 macOS 桌面，同时支持与 Android、Ubuntu 共存。
-
-驱动参照本机型的主线 Linux 移植 [linux-sm8750](https://github.com/yzddmr6/linux-sm8750) 实现；完整启动流程、仓库分层与各子系统参照见[架构](docs/ARCHITECTURE.md)。
-
-## 赞助
-
-将 macOS 移植到全新的移动平台，需要从零实现内核补丁与设备驱动，并在真机上反复调试验证，难度和工作量都很大。本项目由作者独立开发与维护，如果它对你有帮助，欢迎通过捐赠为项目加速。完全自愿，感谢支持。
-
-感谢每一位捐赠者的支持，名单见[捐赠者名单](SPONSORS.md)。
-
-技术文章发布于公众号「熵减矩阵」。
-
-<div align="center">
-<table>
-<tr><th>微信赞赏</th><th>公众号：熵减矩阵</th></tr>
-<tr>
-<td align="center"><img src="docs/images/sponsor-wechat.png" height="260" alt="微信赞赏码"></td>
-<td align="center"><img src="docs/images/wechat-official-account.png" height="260" alt="公众号：熵减矩阵"></td>
-</tr>
-</table>
-</div>
-
-## 致谢
-
-本项目使用了以下项目的代码或设计：UniXNU、Leo Zhang 的 UniXNU-xiaomipad8pro、Droid-VM、Mesa（Turnip）、SunUEFI，以及多个 SM8750 设备的社区移植。完整来源与许可见 [NOTICE](NOTICE)。
-
-## 许可
-
-原创代码采用 BSD-2-Clause-Patent，XNU 补丁采用 APSL-2.0，取自 Linux 的代码采用 GPL-2.0-only，Mesa/Turnip 补丁采用 MIT，项目图片采用 CC-BY-4.0。以各文件的 SPDX 标识为准，全文见 [LICENSES/](LICENSES/)，第三方来源与随仓原厂固件的说明见 [NOTICE](NOTICE)。本仓库仅发布源码，构建产物不可分发，原因见 [FAQ](docs/FAQ.md)。
-
-## 免责声明
-
-<details>
-<summary>下载、构建、安装或使用本项目，即表示你已阅读并同意以下条款（点击展开）</summary>
-
-- 本项目是实验性的预览版，按“现状”提供，不附带任何明示或默示的担保，包括但不限于适销性、特定用途适用性和不侵权的担保。
-- 解锁 Bootloader、重新分区和安装第三方系统都有风险，可能导致数据全部丢失、平板无法启动、失去保修，或带来其他损失。你需要自己判断是否接受这些风险，并在安装前自行备份。
-- 无论在什么情况下，作者和贡献者都不对因安装或使用本项目而产生的任何直接或间接损失承担责任，也不提供售后支持。
-- 不同意这些条款，请不要安装。
-- 本项目与 Apple、Qualcomm、OnePlus 都没有关联，也没有得到它们的认可。macOS 是 Apple Inc. 的商标。本仓库不包含、也不分发 Apple 的二进制文件和 macOS 系统文件；系统文件由你在本地从 Apple 获取，使用时须遵守 Apple 的软件许可协议，是否符合由你自己确认。
-
-</details>
+- [yzddmr6 and contributors](https://github.com/yzddmr6/onepluspad-2pro-macos), for the OnePlus Pad 2 Pro project this is built on, and through it UniXNU, Leo Zhang's UniXNU-xiaomipad8pro, Droid-VM, Mesa and the others in [NOTICE](NOTICE)
+- [ProjectMalum](https://github.com/Cam396/ProjectMalum) by cam396 (MIT), for the method and most of the instruction table used to rewrite kernel extensions
+- [HelioDarwin](https://github.com/squeeeezy/HelioDarwin) and the mainline Linux work on MT6789, as references for MediaTek hardware

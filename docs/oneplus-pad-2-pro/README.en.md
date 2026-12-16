@@ -1,4 +1,6 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+> This is the README of the original project, [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos), at v0.10.3. It applies to the OnePlus Pad 2 Pro only, not to the Doogee T30 Pro. For this fork see the [front page](../../README.md).
+
 <div align="center">
 
 # Native macOS on the OnePlus Pad 2 Pro
@@ -7,7 +9,7 @@
 
 The OnePlus Pad 2 Pro runs macOS directly, with touch, a pressure-sensitive stylus and the magnetic keyboard; the CPU performance of its Snapdragon 8 Elite sits between Apple M2 and M3.
 
-[![release](https://img.shields.io/badge/release-v0.10.3_preview-orange)](CHANGELOG.en.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+[![release](https://img.shields.io/badge/release-v0.10.3_preview-orange)](../../CHANGELOG.en.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](../../LICENSES/)
 
 [Highlights](#highlights) · [Status](#status) · [Install](#install) · [FAQ](#faq) · [How it works](#how-it-works) · [Sponsor](#sponsor) · [中文](README.md)
 
@@ -16,28 +18,6 @@ The OnePlus Pad 2 Pro runs macOS directly, with touch, a pressure-sensitive styl
 > **Preview release**: some features are still in development. Installing erases all data on the tablet; back it up first and read the [disclaimer](#disclaimer) at the end.
 
 Currently supports 256 GB and 512 GB OnePlus Pad 2 Pro (OPD2413) models with 12 GB or 16 GB of RAM.
-
-## Doogee T30 Pro port (in progress)
-
-This fork is working towards running macOS on the Doogee T30 Pro (MediaTek Helio G99, MT6789). **It does not boot macOS on that tablet yet, and there is nothing to install.** Everything else in this README describes the OnePlus Pad 2 Pro; do not flash its images to a Doogee.
-
-| Status | Stage | Goal |
-| :---: | --- | --- |
-| ✅ | [Hardware survey](docs/doogee-t30-pro/SURVEY.md) | Identify the components, partition layout, boot chain and framebuffer |
-| ✅ | Device access | Unlock the bootloader; read the boot and calibration partitions for backup |
-| ✅ | Reference build | Build the unmodified OnePlus kernel to prove the toolchain |
-| ✅ | First code | Run a small test program from `boot_a` that draws on the bootloader's framebuffer and reports the exception level |
-| 🟡 | [Kernel](docs/doogee-t30-pro/BUILD.md) | Boot XNU with the interrupt controller, timers and all eight cores. XNU now starts on one core and brings up memory management, the scheduler and IOKit, then stops because Apple's `corecrypto` is not included yet |
-| ❌ | Storage and userland | Drive the UFS storage and USB, mount the macOS volumes and start `launchd` |
-| ❌ | Desktop | Reach the macOS desktop with software rendering and touch |
-| ❌ | Hardware support | GPU acceleration, native display control, Wi-Fi, Bluetooth, audio, battery and sleep |
-
-Main differences from the OnePlus Pad 2 Pro:
-
-- **No pointer authentication.** The Cortex-A76 and A55 cores are ARMv8.2, so Apple's arm64e code cannot run unchanged. The plan is to build XNU from source for these cores and to translate Apple's kernel extensions and userland, following [ProjectMalum](https://github.com/Cam396/ProjectMalum), which targets the Cortex-A76 in the Raspberry Pi 5.
-- **Different drivers.** The Snapdragon drivers do not apply. MediaTek storage, USB, power, display, touch, Wi-Fi and audio need their own, with mainline Linux work on MT6789 and [HelioDarwin](https://github.com/squeeeezy/HelioDarwin) as references.
-- **Different GPU.** The Mali-G57 needs a Vulkan driver in place of Turnip. Mesa's PanVK is the candidate and needs extra work for this GPU generation.
-- **Similar boot arrangement.** The bootloader runs at EL1 below MediaTek's hypervisor, much as the OnePlus does below Gunyah, so the Stage 0 and UEFI design should carry over.
 
 ## Highlights
 
@@ -64,7 +44,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | ✅ | System | macOS 27.3 developer beta, boots straight to the desktop; runs arm64 apps, including ad-hoc signed ones |
 | ✅ | Performance | All eight CPU cores enabled; about 14.8 GiB usable on the 16 GB model |
 | ✅ | Storage | Installed on the internal storage; data persists across restarts |
-| ✅ | Display and graphics | Adreno 830 hardware acceleration, 120 Hz refresh rate, hardware cursor and [five HiDPI scales](docs/hidpi.en.md) |
+| ✅ | Display and graphics | Adreno 830 hardware acceleration, 120 Hz refresh rate, hardware cursor and [five HiDPI scales](../hidpi.en.md) |
 | ✅ | Brightness and rotation | Brightness control, native auto-brightness and auto-rotation in all four orientations, with touch following |
 | ✅ | Touchscreen | Native multi-touch: direct finger operation, scrolling with momentum, pinch zoom and multi-finger gestures; shows the on-screen keyboard automatically when the keyboard cover is detached with no external keyboard connected, hides it when reattached, and works on the lock screen and at the login window |
 | ✅ | Stylus | Writing with pressure and tilt; charging the stylus under macOS is not yet supported |
@@ -94,7 +74,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 
 ### Install or upgrade with an AI agent
 
-If you work with an AI coding assistant, paste the prompt below (full Chinese contract in [AI agent install and upgrade guide](docs/AGENT-INSTALL.md)):
+If you work with an AI coding assistant, paste the prompt below (full Chinese contract in [AI agent install and upgrade guide](../AGENT-INSTALL.md)):
 
 ```text
 请先完整阅读 https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.10.3/docs/AGENT-INSTALL.md，逐项向我确认机型容量（256/512 GB、12/16 GB）、安装还是无损升级、目标系统布局与自定义分区大小，确认后再帮我在当前主机构建并刷入一加平板 2 Pro 原生 macOS。
@@ -103,8 +83,8 @@ If you work with an AI coding assistant, paste the prompt below (full Chinese co
 **Requirements**
 
 - A OnePlus Pad 2 Pro (OPD2413), 256 GB or 512 GB (12 GB or 16 GB of RAM), with an unlocked bootloader
-- An x86_64 Linux host (an Apple Silicon Mac cannot build the system disk yet) with Docker configured for at least 8 CPUs and 75 GiB of free working space; full requirements in [Build](docs/BUILD.en.md)
-- An Apple Account (a free one suffices) to download the Xcode SDKs and the Kernel Debug Kit (KDK) from Apple's developer site; where to place them is described in [Build](docs/BUILD.en.md)
+- An x86_64 Linux host (an Apple Silicon Mac cannot build the system disk yet) with Docker configured for at least 8 CPUs and 75 GiB of free working space; full requirements in [Build](../BUILD.en.md)
+- An Apple Account (a free one suffices) to download the Xcode SDKs and the Kernel Debug Kit (KDK) from Apple's developer site; where to place them is described in [Build](../BUILD.en.md)
 - A USB-C data cable
 - The source of this repository's [latest release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) (`git clone --branch <release tag>`); the `dev` branch is work in progress, not for installing
 
@@ -125,32 +105,32 @@ Put the tablet in fastboot mode and connect it to the host with the cable. `DEVI
      --layout macos --work /path/to/private-install --erase-android
    ```
 
-3. **First boot**: boots macOS by default (multi-boot layouts display the UniXNU menu; on `macos` only, hold a Volume key at power-on to open the menu). See the [FAQ](docs/FAQ.en.md#what-are-the-default-account-and-password) for the default account and password, and change it after first login.
+3. **First boot**: boots macOS by default (multi-boot layouts display the UniXNU menu; on `macos` only, hold a Volume key at power-on to open the menu). See the [FAQ](../FAQ.en.md#what-are-the-default-account-and-password) for the default account and password, and change it after first login.
 
-Multi-boot installation, upgrades and restoring Android are covered in [Install, upgrade and recovery](docs/INSTALL.en.md).
+Multi-boot installation, upgrades and restoring Android are covered in [Install, upgrade and recovery](../INSTALL.en.md).
 
 ## FAQ
 
-- [Which devices are supported](docs/FAQ.en.md#which-devices-are-supported) (OPD2413 256 GB / 512 GB with 12 GB or 16 GB RAM; supports custom Android / Linux partition sizes)
-- [Will it erase my data, and can I go back to Android](docs/FAQ.en.md#will-it-erase-my-data-and-can-i-go-back-to-android) (erases all user data; host backups restore stock Android via `tools/install restore-android`)
-- [Why do I have to build it myself instead of downloading it](docs/FAQ.en.md#why-do-i-have-to-build-it-myself-instead-of-downloading-it) (contains Apple files and GPL/APSL-linked code, so build outputs cannot be distributed)
-- [Can I use the App Store and iCloud](docs/FAQ.en.md#can-i-use-the-app-store-and-icloud) (App Store and core iCloud services work; Advanced Data Protection requiring Apple's security chip is unsupported)
-- [How to upgrade](docs/INSTALL.en.md#upgrade) (build a new bundle and run `tools/install update` while keeping user files and settings; `boot_a` is losslessly re-hooked automatically when Stage 0 or board UEFI changes)
-- [How do I rescue a broken installation](docs/FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact for fastboot, with automatic fallback and resume support)
+- [Which devices are supported](../FAQ.en.md#which-devices-are-supported) (OPD2413 256 GB / 512 GB with 12 GB or 16 GB RAM; supports custom Android / Linux partition sizes)
+- [Will it erase my data, and can I go back to Android](../FAQ.en.md#will-it-erase-my-data-and-can-i-go-back-to-android) (erases all user data; host backups restore stock Android via `tools/install restore-android`)
+- [Why do I have to build it myself instead of downloading it](../FAQ.en.md#why-do-i-have-to-build-it-myself-instead-of-downloading-it) (contains Apple files and GPL/APSL-linked code, so build outputs cannot be distributed)
+- [Can I use the App Store and iCloud](../FAQ.en.md#can-i-use-the-app-store-and-icloud) (App Store and core iCloud services work; Advanced Data Protection requiring Apple's security chip is unsupported)
+- [How to upgrade](../INSTALL.en.md#upgrade) (build a new bundle and run `tools/install update` while keeping user files and settings; `boot_a` is losslessly re-hooked automatically when Stage 0 or board UEFI changes)
+- [How do I rescue a broken installation](../FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact for fastboot, with automatic fallback and resume support)
 
-More answers are in the [FAQ](docs/FAQ.en.md). To report a problem, open an [issue](../../issues); to contribute, read [CONTRIBUTING](CONTRIBUTING.en.md); for security issues, see [SECURITY](SECURITY.en.md).
+More answers are in the [FAQ](../FAQ.en.md). To report a problem, open an [issue](../../../../issues); to contribute, read [CONTRIBUTING](../../CONTRIBUTING.en.md); for security issues, see [SECURITY](../../SECURITY.en.md).
 
 ## How it works
 
 On the host, `tools/build` locally assembles Apple's macOS system files with open-source XNU patches, native drivers and the project image, and `tools/install` writes the dedicated macOS partitions over USB. The stock boot chain (XBL → ABL, with Gunyah at EL2) stays untouched; Stage 0 in `boot_a` launches board UEFI and the `UniXNU.efi` menu, which hands off via DarwinBoot to EL1 XNU and native drivers on macOS while coexisting with Android and Ubuntu.
 
-The drivers follow this device's mainline Linux port, [linux-sm8750](https://github.com/yzddmr6/linux-sm8750); the full boot flow, repository layout and subsystem references are in [Architecture](docs/ARCHITECTURE.en.md).
+The drivers follow this device's mainline Linux port, [linux-sm8750](https://github.com/yzddmr6/linux-sm8750); the full boot flow, repository layout and subsystem references are in [Architecture](../ARCHITECTURE.en.md).
 
 ## Sponsor
 
 Porting macOS to a new mobile platform means implementing kernel patches and device drivers from scratch and debugging them repeatedly on real hardware, which takes substantial effort. This project is developed and maintained independently by its author. If it is useful to you, a donation helps accelerate its development. Entirely voluntary; thank you for your support.
 
-Thank you to everyone who has donated; see the [sponsor list](SPONSORS.md).
+Thank you to everyone who has donated; see the [sponsor list](../../SPONSORS.md).
 
 Technical articles are published on the WeChat official account 熵减矩阵.
 
@@ -158,19 +138,19 @@ Technical articles are published on the WeChat official account 熵减矩阵.
 <table>
 <tr><th>WeChat tip</th><th>WeChat official account: 熵减矩阵</th></tr>
 <tr>
-<td align="center"><img src="docs/images/sponsor-wechat.png" height="260" alt="WeChat tip code"></td>
-<td align="center"><img src="docs/images/wechat-official-account.png" height="260" alt="WeChat official account: 熵减矩阵"></td>
+<td align="center"><img src="../images/sponsor-wechat.png" height="260" alt="WeChat tip code"></td>
+<td align="center"><img src="../images/wechat-official-account.png" height="260" alt="WeChat official account: 熵减矩阵"></td>
 </tr>
 </table>
 </div>
 
 ## Acknowledgements
 
-This project uses code or designs from UniXNU, Leo Zhang's UniXNU-xiaomipad8pro, Droid-VM, Mesa (Turnip), SunUEFI and community ports to several SM8750 devices. Sources and licences in full are in [NOTICE](NOTICE).
+This project uses code or designs from UniXNU, Leo Zhang's UniXNU-xiaomipad8pro, Droid-VM, Mesa (Turnip), SunUEFI and community ports to several SM8750 devices. Sources and licences in full are in [NOTICE](../../NOTICE).
 
 ## License
 
-Original code is BSD-2-Clause-Patent, XNU patches APSL-2.0, code taken from Linux GPL-2.0-only, Mesa/Turnip patches MIT, project images CC-BY-4.0. The SPDX identifier in each file is authoritative; full texts are in [LICENSES/](LICENSES/), and third-party sources and the bundled stock firmware are described in [NOTICE](NOTICE). This repository publishes source only; build output must not be distributed, see the [FAQ](docs/FAQ.en.md) for why.
+Original code is BSD-2-Clause-Patent, XNU patches APSL-2.0, code taken from Linux GPL-2.0-only, Mesa/Turnip patches MIT, project images CC-BY-4.0. The SPDX identifier in each file is authoritative; full texts are in [LICENSES/](../../LICENSES/), and third-party sources and the bundled stock firmware are described in [NOTICE](../../NOTICE). This repository publishes source only; build output must not be distributed, see the [FAQ](../FAQ.en.md) for why.
 
 ## Disclaimer
 
