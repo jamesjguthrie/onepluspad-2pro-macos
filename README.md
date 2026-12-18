@@ -23,7 +23,7 @@ As of 18 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | Live kernel log and a root command line over USB | ✅ | ✅ |
 | Restart into the bootloader's fastboot from macOS | ✅ | ✅ |
 | Storage flushed at shutdown | ✅ | ✅ |
-| Storage chip powered down after that flush | ✅ | ❌ Not tried yet |
+| Storage chip powered down after that flush | ✅ | ✅ |
 | Desktop, touch, network, sound, battery, sleep | ❌ | ❌ |
 
 Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from one or two starts.
@@ -45,7 +45,7 @@ Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the tw
 | ✅ | **All eight cores**, after removing a race in the kernel's instruction rewriting | Yes |
 | ✅ | **Internal storage**: a UFS driver; macOS starts from `userdata` and is the tablet's default start | Yes |
 | ✅ | **USB**: a live log and a root command line, as USB serial ports | Yes |
-| 🟡 | **Storage safety**: flush at shutdown (done), power-down of the chip (emulator only), repair after link errors, behaviour after a panic. **This is next** | |
+| 🟡 | **Storage safety**: flush at shutdown and power-down of the chip (done), repair after link errors, behaviour after a panic. **This is next** | |
 | ⬜ | **Touch** and a USB keyboard | |
 | ⬜ | **Desktop** with software rendering | |
 | ⬜ | **Remaining hardware**: graphics acceleration, display control, Wi-Fi, Bluetooth, sound, battery and sleep | |

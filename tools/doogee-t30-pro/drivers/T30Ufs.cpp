@@ -490,6 +490,7 @@ void T30Ufs::close(const char *why)
   const IOReturn error = flush();
   note("T30Ufs: shutdown: flush %s, %u writes not flushed%s\n", error ? "FAILED" : "done", unflushed(), logBusy ? ", the log is still being saved" : "");
   if (!error && !logBusy && number("t30-ufs-stop", 1)) powerDown();
+  IOSleep(300);      // the restart follows at once: give the live log over USB time to carry these last lines
 }
 
 // After the last flush: no new commands, wait for those still running, then power condition 3 (PowerDown, JESD220 "Power Mode Control").
