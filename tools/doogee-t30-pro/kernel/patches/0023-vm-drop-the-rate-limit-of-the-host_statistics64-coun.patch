@@ -1,0 +1,38 @@
+SPDX-License-Identifier: APSL-2.0
+
+vm: drop the rate limit of the host_statistics64 count warning
+
+The original project replaced it (0.13.0) by host-vm-stats-newer-revision, which follows.
+
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index e91548b..891abed 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -829,17 +829,13 @@ vm_stats(void *info, unsigned int *count)
+ 	natural_t throttled_count = vm_page_throttled_count;
+ 
+ 	if (*count > HOST_VM_INFO64_COUNT) {
+-		static uint32_t vm_stats_bad_count_logs = 0;
+-		if (os_atomic_load(&vm_stats_bad_count_logs, relaxed) < 5 &&
+-		    os_atomic_inc_orig(&vm_stats_bad_count_logs, relaxed) < 5) {
+-			vm_log_error("host_statistics64() count is larger than expected "
+-			    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
+-			    "%s [%d] and is likely to result in memory corruption. The buffer count "
+-			    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
+-			    "used as shorthand.\n",
+-			    *count, HOST_VM_INFO64_COUNT,
+-			    task_best_name(current_task()), task_pid(current_task()));
+-		}
++		vm_log_error("host_statistics64() count is larger than expected "
++		    "(actual:%u > HOST_VM_INFO64_COUNT:%u). This is most likely a bug in "
++		    "%s [%d] and is likely to result in memory corruption. The buffer count "
++		    "must be passed in units of integer_t's. HOST_VM_INFO64_COUNT may be "
++		    "used as shorthand.\n",
++		    *count, HOST_VM_INFO64_COUNT,
++		    task_best_name(current_task()), task_pid(current_task()));
+ 		DTRACE_VM2(vm_stats_bad_count,
+ 		    uint, *count,
+ 		    uint, HOST_VM_INFO64_COUNT);
+-- 
+2.53.0
+

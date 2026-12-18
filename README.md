@@ -79,7 +79,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 
 ## How it works
 
-- **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches and 22 of our own ([`kernel/patches`](tools/doogee-t30-pro/kernel/patches/)).
+- **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches as of its 0.10.3 and 27 more ([`kernel/patches`](tools/doogee-t30-pro/kernel/patches/)): 23 of our own and 4 taken from its 0.13.0 (the CPU's AES, PMULL, SHA1, SHA256 and SSBS features reported to programs, Inner Shareable memory, newer memory statistics).
 - **Kernel extensions.** Apple's binaries are rewritten one instruction for one on the developer's own computer, following [ProjectMalum](https://github.com/Cam396/ProjectMalum). SHA-3 instructions, which have no single replacement, are moved into small stubs ([`collection/`](tools/doogee-t30-pro/collection/)).
 - **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication and SHA-3 instructions as it reaches them, using the OnePlus project's `arm64e-compat`. Only the pages of the shared cache that the tested programs use are on the disk ([`userland/`](tools/doogee-t30-pro/userland/)).
 - **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk.
