@@ -235,13 +235,16 @@ void T30Usb::load()
 void T30Usb::pretend()
 {
   static const char *const typed[] = {"id\n", "echo $((6*7)) `uname -m`\n", "tty; stty size\n", "cat\n", "\003", "echo after-ctrl-c\n", "i=0; while [ $i -lt 3000 ]; do echo line-$i; i=$((i+1)); done | tail -1\n",
-                                      "sleep 77 &\n", "jobs\n", "kill %1\n", "exit\n", "echo new-shell $$\n", "bash /usr/local/t30/shelltest.sh\n", "ioreg -r -l -w 0 -c com_apple_driver_FairPlayIOKit | head -20; echo fp-entries $(ioreg -r -c com_apple_driver_FairPlayIOKit | grep -c FairPlay)\n", "sysctl kern.t30_restart_into; sysctl -w kern.t30_restart_into=3; sysctl -w kern.t30_restart_into=0; sysctl -w kern.t30_restart_into=7\n", "until [ -e /var/run/t30logd.done ]; do sleep 1; done; echo t30shell-$((1+1))\n", "reboot\n"};      // the last one only with t30-usb-fake=2
+                                      "sleep 77 &\n", "jobs\n", "kill %1\n", "exit\n", "echo new-shell $$\n", "bash /usr/local/t30/shelltest.sh\n", "ioreg -r -l -w 0 -c com_apple_driver_FairPlayIOKit | head -20; echo fp-entries $(ioreg -r -c com_apple_driver_FairPlayIOKit | grep -c FairPlay)\n", "sysctl kern.t30_restart_into; sysctl -w kern.t30_restart_into=3; sysctl -w kern.t30_restart_into=0; sysctl -w kern.t30_restart_into=7\n", "until [ -e /var/run/t30logd.done ]; do sleep 1; done; echo t30shell-$((1+1))\n", "reboot\n"};      // the last one only with t30-usb-fake=2; =4 panics instead, while files are being written (test of the disk after a panic)
+  static const char panicking[] = "mkdir -p /var/db/t30panic; i=0; while [ $i -lt 300 ]; do echo t30-$i > /var/db/t30panic/f.$i; i=$((i+1)); done; "
+                                  "(n=0; while :; do cat /bin/bash > /var/db/t30panic/big.$((n%4)); sync; n=$((n+1)); done &); sleep 4; echo T30PANIC-NOW; sysctl -w debug.panic_test=4\n";
   for (bool there = false; !there; IOSleep(200)) { IOLockLock(pipeLock); there = pipeOpen; IOLockUnlock(pipeLock); }
   opened(1, true); if (number("t30-usb-fake", 0) == 3) { IOSleep(5000); load(); return; }
   IOSleep(15000);      // until the shell has started: Ctrl-C also drops what was typed before
   uint8_t out[512]; char line[200]; unsigned n = 0;
   for (const char *t : typed) {
     if (t[0] == 'r' && number("t30-usb-fake", 0) < 2) break;
+    if (t[0] == 'r' && number("t30-usb-fake", 0) == 4) t = panicking;
     received(1, reinterpret_cast<const uint8_t *>(t), static_cast<unsigned>(strlen(t)));
     bool result = t[0] != 'b' && t[0] != 'u';      // the long tests: wait for their last line, for at most 5 minutes without any output
     for (unsigned quiet = 0; quiet < (result ? 20u : 3000u);) {

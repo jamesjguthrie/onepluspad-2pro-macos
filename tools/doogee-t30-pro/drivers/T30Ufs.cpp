@@ -33,7 +33,9 @@
 // At an orderly shutdown or restart (systemWillShutdown, after the file systems are done) the saved log gets its last text, the chip's cache
 // is flushed, and then the chip is powered down (START STOP UNIT to the device's well-known unit, as Linux's ufshcd does at every shutdown,
 // Android's on this tablet included): from then on every command is refused and counted. If the power-down fails, later writes are written
-// through. A restart without the kernel's shutdown (watchdog, panic) gets none of that.
+// through. A restart without the kernel's shutdown (watchdog, panic) gets none of that, except one thing: at a panic (IOPlatformPanicAction)
+// the chip's cache is flushed, through a list entry kept for that alone, polling only (no lock may be taken and nothing may wait there).
+// t30-ufs-panic-flush=0 leaves that out.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -41,6 +43,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <libkern/crypto/sha2.h>
@@ -60,6 +63,7 @@ constexpr uint32_t kBlock = 4096, kMaxTransfer = 1 << 20, kMaxSegment = 256 << 1
 constexpr uint32_t kLogSlots = 8, kLogSlot = 256, kLogBlocks = kLogSlots * kLogSlot;      // the saved logs, 1 MiB each, at the end of the window
 constexpr uint32_t kPerChunk = 256;              // blocks in each 1 MiB of changes
 constexpr unsigned kSlots = 16, kStride = 2;    // see Slot::request
+constexpr unsigned kPanicSlot = kSlots - 1;     // only for the flush at a panic; the others share the rest
 constexpr uint32_t kResponseAt = 512, kSegmentsAt = 1024, kMaxSegments = (4096 - kSegmentsAt) / 16;
 constexpr uint8_t kDeviceUnit = 0xd0;
 constexpr uint32_t kMaxRepairs = 8;            // the UFS device well-known unit (SCSI 0xc150) as a UPIU unit number
@@ -147,6 +151,8 @@ class T30Ufs : public IOBlockStorageDevice {
   volatile uint32_t refused;                // commands refused after that
   void close(const char *why);
   void powerDown();
+  volatile bool panicked;
+  void panicFlush();
 
   uint32_t read(uint32_t at) { uint32_t v = *reinterpret_cast<volatile uint32_t *>(regs + at); __asm__ volatile("dmb oshld" ::: "memory"); return v; }
   void write(uint32_t at, uint32_t v) { barrier(); *reinterpret_cast<volatile uint32_t *>(regs + at) = v; }
@@ -190,6 +196,15 @@ public:
   bool start(IOService *provider) override;
   void systemWillShutdown(IOOptionBits specifier) override { close(specifier == kIOMessageSystemWillRestart ? "restart" : "power off"); IOBlockStorageDevice::systemWillShutdown(specifier); }
   IOReturn setPowerState(unsigned long, IOService *) override { return kIOPMAckImplied; }
+  IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override
+  {
+    if (name && name->isEqualTo("IOPlatformPanicAction")) {
+      const uintptr_t m = reinterpret_cast<uintptr_t>(p2);      // p1 is the priority, p2 the message
+      if (m == kPEPanicBegin || m == kPEPanicDiagnosticsDone || m == kPEPanicSync || m == kPEPanicRestartCPU) panicFlush();
+      return kIOReturnSuccess;
+    }
+    return IOBlockStorageDevice::callPlatformFunction(name, wait, p1, p2, p3, p4);
+  }
   IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
   IOReturn doFormatMedia(UInt64) override { return kIOReturnUnsupported; }
   UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
@@ -330,7 +345,7 @@ IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment
     if (OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&refused)) == 0) note("T30Ufs: command %#x/%#x after the power-down: refused\n", request[0], request[16]);
     return kIOReturnNotReady;
   }
-  while (busy == (1u << kSlots) - 1) IOLockSleep(slotLock, &busy, THREAD_UNINT);
+  while (busy == (1u << kPanicSlot) - 1) IOLockSleep(slotLock, &busy, THREAD_UNINT);
   while (busy >> slot & 1) slot++;
   busy |= 1u << slot;
   inFlight = inFlight + 1; if (inFlight > mostInFlight) mostInFlight = inFlight;
@@ -572,6 +587,33 @@ void T30Ufs::close(const char *why)
   note("T30Ufs: shutdown: flush %s, %u writes not flushed%s\n", error ? "FAILED" : "done", unflushed(), logBusy ? ", the log is still being saved" : "");
   if (!error && !logBusy && number("t30-ufs-stop", 1)) powerDown();
   IOSleep(300);      // the restart follows at once: give the live log over USB time to carry these last lines
+}
+
+// At a panic, once: SYNCHRONIZE CACHE through the panic slot, by polling. Other CPUs may have stopped anywhere, also holding our locks, so
+// none is taken; commands they left running finish on their own. Not when the controller is off, being repaired or powered down.
+void T30Ufs::panicFlush()
+{
+  if (!writable || !ready || __atomic_exchange_n(&panicked, true, __ATOMIC_ACQ_REL)) return;
+  if (dead || repairing || stopped || !(read(HCE) & 1) || !number("t30-ufs-panic-flush", 1)) { printf("T30Ufs: panic: no flush (controller not usable)\n"); return; }
+  const uint32_t entry = kPanicSlot * kStride, bit = 1u << entry, open = unflushed();
+  Request *rq = reinterpret_cast<Request *>(memory) + entry;
+  const uint64_t requestAt = memoryAt + entry * sizeof(Request), commandAt = memoryAt + kBlock * (1 + kPanicSlot);
+  uint8_t *c = memory + kBlock * (1 + kPanicSlot);
+  bzero(c, kSegmentsAt); c[0] = 1; c[2] = lun; c[3] = static_cast<uint8_t>(kPanicSlot); c[16] = 0x35;      // SCSI command UPIU, no data
+  bzero(rq, sizeof(*rq));
+  rq->control = 1u << 28; rq->status = 0xf;
+  rq->commandLow = static_cast<uint32_t>(commandAt); rq->commandHigh = static_cast<uint32_t>(commandAt >> 32);
+  rq->response = kResponseAt / 4 << 16 | 512 / 4;
+  flush_dcache64(commandAt, kBlock, TRUE); flush_dcache64(requestAt, kLine, TRUE);
+  if (read(UTRLDBR) & bit) { printf("T30Ufs: panic: no flush (its slot is busy)\n"); return; }
+  write(UTRLDBR, bit);
+  unsigned us = 0;
+  for (; us < 3000000 && (read(UTRLDBR) & bit) && !(read(IS) & IS_FATAL); us += 10) IODelay(10);
+  flush_dcache64(requestAt, kLine, TRUE); flush_dcache64(commandAt + kResponseAt, 512, TRUE);
+  const uint32_t status = reinterpret_cast<volatile Request *>(rq)->status & 0xff;
+  const uint8_t *answer = c + kResponseAt;
+  const bool good = !(read(UTRLDBR) & bit) && !status && (answer[0] & 0x3f) == 0x21 && !answer[7];
+  printf("T30Ufs: panic: flush %s after %u us (%u writes were not flushed)\n", good ? "done" : "FAILED", us, open);
 }
 
 // After the last flush: no new commands, wait for those still running, then power condition 3 (PowerDown, JESD220 "Power Mode Control").
@@ -951,6 +993,7 @@ void T30Ufs::publish()
     if (registerPowerDriver(this, states, 2) != kIOReturnSuccess) note("T30Ufs: no power management: no flush at shutdown\n");
   }
   if (!writeTest()) return;
+  if (writable) if (OSNumber *priority = OSNumber::withNumber(1000ULL, 32)) { setProperty("IOPlatformPanicAction", priority); priority->release(); }
   if (writable) if (OSDictionary *features = OSDictionary::withCapacity(1)) {      // attributes->options is obeyed
     features->setObject(kIOStorageFeatureForceUnitAccess, kOSBooleanTrue); setProperty(kIOStorageFeaturesKey, features); features->release();
   }

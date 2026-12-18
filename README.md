@@ -46,7 +46,7 @@ Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the tw
 | ✅ | **All eight cores**, after removing a race in the kernel's instruction rewriting | Yes |
 | ✅ | **Internal storage**: a UFS driver; macOS starts from `userdata` and is the tablet's default start | Yes |
 | ✅ | **USB**: a live log and a root command line, as USB serial ports | Yes |
-| 🟡 | **Storage safety**: flush at shutdown, power-down of the chip and recovery from storage errors (done), behaviour after a panic. **This is next** | |
+| 🟡 | **Storage safety**: flush at shutdown, power-down of the chip and recovery from storage errors (done), flush at a panic (done in QEMU). **Next: the panic on the tablet** | |
 | ⬜ | **Touch** and a USB keyboard | |
 | ⬜ | **Desktop** with software rendering | |
 | ⬜ | **Remaining hardware**: graphics acceleration, display control, Wi-Fi, Bluetooth, sound, battery and sleep | |
@@ -64,7 +64,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 **Open faults**
 
 - **Storage errors are repaired, but a repair may lose recent writes.** After a fatal error the driver restarts the controller and the chip (about 0.1 s on the tablet) and repeats the commands that were running. Writes that the chip still held in its own cache may be lost in that reset; the log says how many. After 8 repairs in one start the disk is given up. Real errors have not been seen yet: the tests inject them. The driver polls instead of using the interrupt.
-- **A panic or watchdog restart does not flush the storage.** APFS should go back to its last checkpoint; this has not been tested.
+- **At a panic the driver asks the chip to flush its cache** (in QEMU; not yet tried on the tablet). After a forced panic during writes, the disk checks clean and the next start passes every test, also with everything after the last flush thrown away. A watchdog restart without a panic does not flush.
 - **Restart loop.** After a watchdog restart the tablet can restart every 25 seconds for about 13 minutes with a dark screen, then recover by itself. Orderly restarts go through PSCI and have not done this.
 - **A panic's text is only on the screen.** The saved log (the last 8 MiB of the disk) does not catch it.
 - **The hardware UUID is a placeholder**, the same for every tablet.
