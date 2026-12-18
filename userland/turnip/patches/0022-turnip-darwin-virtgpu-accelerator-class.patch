@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd patches/mesa-macos/0002-turnip-darwin-virtgpu-accelerator-class.patch
 Authors: lateautumn233, 2026-11-02
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 The darwin virtio GPU backend's accelerator on macOS: TU_DARWIN_SERVICE, as the KGSL-style backend's open (tu_knl_darwin.cc), instead
 of the iOS class IOAcceleratorES only. The macOS accelerator is DroidVMGpu's AGXAccelerator, an IOAccelerator, which the Metal plugin

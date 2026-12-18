@@ -1,10 +1,10 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-rotated-copy.patch
 Authors: HuJK, 2026-10-27 to 2026-10-29
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
-index 6fb7649..2587276 100644
+index 0ffb15a..6760db3 100644
 --- a/src/freedreno/vulkan/tu_clear_blit.cc
 +++ b/src/freedreno/vulkan/tu_clear_blit.cc
 @@ -2943,12 +2943,37 @@ copy_compressed(VkFormat format,

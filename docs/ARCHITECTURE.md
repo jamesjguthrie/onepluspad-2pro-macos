@@ -3,139 +3,205 @@
 
 [English](ARCHITECTURE.en.md)
 
+本页讲原理：平板怎样从原厂引导程序走到 macOS 桌面，电脑上的构建和安装为什么这样做，以及代码放在哪里。操作步骤见[安装、升级与恢复](INSTALL.md)和[构建](BUILD.md)。
+
 ```text
-Linux 主机
-│  输入：从 Apple 官方获取的 macOS 系统、SDK、KDK，以及本仓源码
+电脑（x86_64 Linux）
+│  输入：Apple 服务器上 macOS 27.3（26C62）恢复镜像的成员；
+│        预构建模式下加 Release 的预构建包，源码构建时加 SDK、KDK 和本仓源码
 │
-├─▶ tools/build    构建安装包（仅供自用，不可分发）
-└─▶ tools/install  经 USB 写入 macOS 分区
+├─▶ tools/build    在本地组装安装包（只供自用，不可分发）
+└─▶ tools/install  经 USB 写入平板
                        │
                        ▼
-一加平板 2 Pro 启动
-│  原厂引导程序（XBL → ABL，已解锁，不作修改）；原厂 Gunyah 虚拟化层保留在 EL2
+一加平板 2 Pro
+│  原厂引导程序 XBL → ABL（已解锁，不修改）；原厂 Gunyah 虚拟化层留在 EL2
 │
-└─▶ boot_a 第 0 段（Stage 0）
-     ├─▶ 原厂 Android 内核（仅含 Android 布局，按请求或充电/recovery 模式进入）
-     └─▶ 板级 UEFI → macos_esp 上的 UniXNU 启动菜单（UniXNU.efi）
-          ├─▶ Ubuntu：经 Ext4Dxe 从 linux_rootfs 读取内核并移植设备树
-          └─▶ macOS：DarwinBoot 从 ESP 分区读取 BOOT.BIN
-               └─▶ XNU 内核：Apple 开源内核与本项目补丁，运行于 EL1
-                    └─▶ 原生驱动：显示、GPU、存储、触控、手写笔、键盘、Wi‑Fi、音频、传感器、电源、相机
-                         └─▶ macOS 桌面
-
-存储分区：Android（16 GiB）│ Linux（可选）│ macOS：ESP · NVRAM · 系统盘
+└─▶ boot_a：Stage 0
+     ├─▶ 原厂 Android 内核（含 Android 的布局：充电、recovery，或选了 Android）
+     └─▶ 板级 UEFI → macos_esp 上的 UniXNU 启动菜单
+          ├─▶ Ubuntu：Ext4Dxe 从 linux_rootfs 读 /boot/erhai
+          └─▶ macOS：DarwinLoader 读 EFI/DARWIN/BOOT.BIN，算出内存表，交出 Apple 设备树
+               └─▶ XNU（EL1，4 KiB 页）+ 保留的 Apple 内核扩展 + 本项目驱动
+                    └─▶ macOS 桌面（系统盘在 macos 分区上）
 ```
 
-## 仓库布局与改动位置
+## 启动链
 
-原厂引导链（XBL / TZ / Gunyah → 已解锁的 ABL）保持不变；Gunyah 留在 EL2，因此本系统在 EL1 运行从公开源码构建的 4 KiB 页 XNU 内核。各层代码与改动的归属如下：
+Mac 上，iBoot 负责把内核、设备树、内存信息和信任缓存交给 XNU。这台平板上没有 iBoot，原厂引导程序也不能改，所以启动链分成几段，每段只做它那一层必须做的事。
 
-| 层 / 改动类型 | 位置 | 边界与说明 |
-| --- | --- | --- |
-| 板级 UEFI 与启动菜单 | `firmware/` | 板级 UEFI 补丁与 `UniXNU.efi` 启动管理器；原厂 XBL/TZ/Gunyah/ABL 不改动 |
-| 引导与设备树 | `boot/` | Stage 0、DarwinBoot 与由板级参数生成 Apple 设备树的代码 |
-| 板级参数 | `boards/<板>/board.toml` | 固定地址、GPIO、总线、电压、时序等板级事实的唯一出处，不写成共用代码里的常量 |
-| XNU 内核（EL1，4 KiB 页） | `kernel/patches/<xnu 版本>/` | 每个改动放一个按主题命名的补丁，顺序只看 `series` |
-| 芯片通用驱动与共用设施 | `drivers/soc/`、`drivers/common/` | `drivers/soc/` 只依赖 SM8750 芯片；跨驱动共用基础设施在 `drivers/common/` |
-| 板级器件驱动 | `drivers/board/<板>/` | 只在单块板子上出现的器件驱动 |
-| macOS 用户态与项目映像 | `userland/`、`image/` | 用户态工具、图形栈补丁与启动时只读叠加的项目映像 |
-| 外部输入与主机工具 | `pins/`、`tools/` | 新增外部输入在 `pins/` 写明 URL、版本与 SHA-256；构建、安装与检查工具在 `tools/` |
+### Stage 0
 
-硬件地址、时序与上电顺序以本机型的主线 Linux 驱动和设备树为可读说明，不继承厂商或 Android 的人为限制。
+原厂 ABL 只会从 `boot_a` 启动一个 Android 启动镜像。Stage 0 是一小段放在这个镜像里的代码，ABL 把它当作内核启动，它再决定往哪里走：
 
-## 五平面模块化架构
+- 含 Android 的布局：安装器用 `tools/boot-hook.py --android` 把 Stage 0 和板级 UEFI 挂在原厂 Android v4 内核上，原厂内核原样保留在后面。设备树里的启动模式是充电或 recovery 时，Stage 0 直接跳回原厂内核；
+- 不含 Android 的布局：`tools/boot-hook.py --no-android` 生成只有 Stage 0 和板级 UEFI 的镜像；
+- 其他情况下，Stage 0 读 PMIC SDAM2 里跨复位保留的一次性启动请求和启动守卫计数，读音量键，把结果写进一块保留内存交给 UEFI，然后启动板级 UEFI。选了 Android 的请求由 Stage 0 跳回原厂内核。
 
-整机内核、驱动与用户态集成划分为五个单向依赖、边界清晰的模块化架构平面：
+镜像按 `boot_a` 的大小封上 AVB 尾部。这台平板的 ABL 在 `boot_a` 没有 AVB 尾部时拒绝 `fastboot boot`，所以 `boot_a` 不能擦空。Stage 0 的板级地址都由 `tools/boot-hook.py` 从 `boards/erhai/board.toml` 填进它的参数块，代码里不写死。
 
-| 平面 | 职责边界 | 核心契约与不变量 |
-| --- | --- | --- |
-| 平面 1：板级契约与引导交接（Board Contract & Boot Handoff） | `boards/<板>/board.toml`、`boot/`、`firmware/` | `board.toml` 是物理地址、GPIO、总线、电压与时序的唯一真源；Stage 0、PMIC SDAM2 跨复位信箱、板级 UEFI / `UniXNU.efi` 与 `DarwinBoot` 生成 Apple 设备树并完成 EL1 交接，不修改原厂 XBL/TZ/Gunyah/ABL |
-| 平面 2：内核核心与 Darwin 26 ABI 边界（Kernel Core & Darwin 26 ABI Boundary） | `kernel/patches/<xnu 版本>/` | EL1 4 KiB 页 XNU 内核补丁序列（严格与 `series` 一一对应）；对齐 Darwin 26 / macOS 27.3 系统调用、描述符语义与 IOKit KPI/vtable 边界；调用者鉴权只走 UID 或 entitlement，绝不按进程名或全局沙盒豁免放行 |
-| 平面 3：SoC 互连、电源、温控与调度闭环平面（SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane） | `drivers/common/`、`drivers/soc/{thermal,power,adsp}/`、`kernel/` | 统一 RPMh 活跃/睡眠 TCS 缓存、PDC 唤醒路由、LLCC 与 Stage-1 SMMU 隔离；基于就绪队列与 QoS 的 CPU/GMU 协同调频、结温/壳温闭环温控与系统热通知桥接、SUPERVOOC/PPS 双泵快充低延迟保持及 `s2idle` 电源轨塌缩 |
-| 平面 4：统一图形、显示与多媒体管线（Unified Graphics, Display & Media Pipeline） | `drivers/soc/{gpu,display,dp,video,camera}/`、`userland/{turnip,metal}/` | 围绕四项显式原语协同工作：`FenceTimeline`（单调 64 位栅栏序列、只读共享 memstore 与硬件中断唤醒，禁止驱动无超时 `assert_wait`）、`SwapChain`（硬件 VSync、多管线 DPU 扫描与 HiDPI 缩放）、`GpuVm`（一致性 Stage-1 SMMU 虚拟地址空间与确定性容量回收）、`ZeroCopySurface`（跨 Adreno 830 / Turnip / Metal、DPU 与 Iris VPU 3.5 VideoToolbox 的零拷贝 `IOSurface` 共享） |
-| 平面 5：原版用户态集成与零修改策略（Stock Userland Integration & Zero-Modification Policy） | `image/`、`userland/` | `macos` 分区上系统盘里的 Apple 系统卷保持原样只读（只写入卷组字段）；本项目所有框架、守护进程、固件与签名工具统一装入 `BOOT.BIN` 的只读项目映像与信任缓存叠加挂载，通过标准 macOS 服务与属性契约接入原版桌面栈 |
+### 板级 UEFI 和启动菜单
 
-### 去补丁栈化规则
+板级 UEFI 给后面的启动菜单和 DarwinLoader 一个标准的环境：读 UFS、读写 FAT、显示、按键。它按 GPT 类型和名字找到 `macos_esp`，启动其中的 `EFI/UniXNU/UniXNU.efi`，失败时改用上一版的 `UniXNU.prev.efi`。
 
-`drivers/` 下全部驱动均为仓内直管 C/C++ 源码，不再以 `.patch` 补丁栈挂载外部驱动仓库；内核集合链接器脚本也已内置于 `tools/build-support/kc/`。保留的少量上游整树导入目录（如 `drivers/common/crypto/`、`image/apfs-tools/`、`userland/metal/NativeMetal/` 与 `userland/metal/macOS-DroidVM/`）在树根通过 `ORIGIN.toml` 写明来源提交，后续直接在源码树内迭代并用 `tools/upstream-diff` 核对上游变动。大型第三方项目 `metal2vulkan` 与 `Mesa` 不收进仓内，本项目对它们的改动分别以 `userland/metal/patches/` 与 `userland/turnip/patches/` 下的补丁序列维护，顺序只看 `series`。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
+UniXNU 是触控和按键都能用的中英双语启动菜单，读 `EFI/UniXNU/unixnu.toml` 里的系统、默认项和倒计时：
 
-## 启动方式
+- macOS：交给 DarwinLoader，载荷是 `EFI/DARWIN/BOOT.BIN`；
+- Ubuntu：用 `Ext4Dxe.efi` 从 `linux_rootfs` 读 `/boot/erhai/` 里的内核、initrd、设备树和命令行，把 ABL 实时设备树里的校准数据和内存信息移植过去，按 EFI stub 启动；
+- Android：写一次性请求后复位，由 Stage 0 进原厂内核。
 
-| 方式 | 入口 | 用途 |
-| --- | --- | --- |
-| 临时启动 | 电脑执行 `fastboot boot` | 开发和测试，不写启动分区 |
-| 单系统（`macos`） | `boot_a` 写入 `tools/boot-hook.py --no-android` 生成的 Stage 0 + UEFI 入口 | 默认启动 macOS，开机按住音量键打开 UniXNU 菜单 |
-| 多系统（`android-macos`、`linux-macos`、`android-linux-macos`） | `boot_a` 写入 `tools/boot-hook.py` 合成的 Stage 0 入口，ESP 运行 `UniXNU.efi` | 统一菜单按默认项、`boot-switch next` 或按键在已装系统间切换 |
+系统里的 `boot-switch next` 也是写这个一次性请求，所以日常切换不写 `boot_a`。
 
-需要已解锁 Bootloader、专用 macOS 分区及本地构建的载荷；仅有小型启动镜像还不够。[构建说明](BUILD.md)包含完整依赖和系统卷入口，首次安装从[安装说明](INSTALL.md)开始。
+### DarwinLoader
 
-### 临时启动
+DarwinLoader 做 iBoot 在 Mac 上做的事：
 
-平板进入 fastboot 后，在电脑执行：
+1. 从 ESP 读 `BOOT.BIN`（内核集合、Apple 设备树、系统盘的空种子、项目映像和信任缓存）；
+2. 按 ABL 交来的实时设备树算出内存表，见[开机时生成内存表](#开机时生成内存表)；
+3. 从 ESP 读本机身份 `EFI/DARWIN/IDENTITY.BIN`（安装时随机生成的 ECID、序列号、MLB、Wi‑Fi 地址），填进 Apple 设备树和 NVRAM；
+4. 把启动参数、设备树和内存信息交给 EL1 的 XNU。
 
-```sh
-fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
-```
+Apple 设备树的主体在构建时由 `boot/adt/` 从板级参数生成，随 `BOOT.BIN` 发布；DarwinLoader 只填开机时才知道的部分。
 
-默认开发配置五分钟后自动复位，回到已装的系统。`--persistent-data` 从 `macos` 分区上的存储读写整块系统盘。`--esp` 配置从 `macos_esp` 的 `EFI/DARWIN/BOOT.BIN` 读取载荷。
+### XNU
 
-### Stage 0 与统一启动菜单
-
-安装器在主机上用 `tools/boot-hook.py` 生成 `boot_a`（含 Android 的布局用 `--android` 原地保留原厂 Android v4 GKI 内核，不含 Android 的布局用 `--no-android`），先经 `fastboot boot` 临时启动验证默认系统健康，再一次性写入 `boot_a`。日常切换和升级都不再改写 `boot_a`。
-
-开机时 ABL 进入 Stage 0（`boot/stage0/`）：充电和 recovery 模式在含 Android 时直接跳回原厂内核，其余情况检查 PMIC SDAM2 里跨复位保留的一次性请求（`0x50..0x57`）与 SPMI 音量键，默认进入内置 UEFI 和 `macos_esp` 上的 `EFI/UniXNU/UniXNU.efi`。`UniXNU.efi` 读取 `EFI/UniXNU/unixnu.toml`：macOS 由 `EFI/DARWIN/BOOT.BIN` 启动，Linux 由 `Ext4Dxe.efi` 读取 `linux_rootfs` 的 `/boot/erhai/` 并从 ABL 实时设备树移植校准与授权内存，Android 由 Stage 0 在下次复位时直进原厂内核。在系统内通过 `boot-switch next` 设置一次性启动目标，在 Ubuntu 内还可用 `boot-switch list` 与 `boot-switch default` 查看和修改默认项（macOS 内 `macos_esp` 只读，只提供 `next` 与 `clear-attempts`）。
+原厂的 Gunyah 虚拟化层占着 EL2，替换不了，XNU 只能跑在 EL1。Gunyah 下的 CPU 在 EL1 不提供 16 KiB 页（`TGran16` 为 0），而 Apple 发布的内核是 16 KiB 页的，所以内核是从 Apple 公开的 XNU 源码自编的 4 KiB 页 arm64e 内核，补丁在 `kernel/patches/`。用户态的地址分配仍按 16 KiB 对齐，原版的 macOS 程序照常运行。
 
 ### 启动守卫与回退
 
-常驻系统用 `--reset-after 0` 构建，由内核启动守卫与 Stage 0 计数共同看护：开机 180 秒内 WindowServer 未执行则复位；桌面就绪后 `org.erhai.boot-healthy` 调用 `boot-switch clear-attempts` 清零尝试计数。连续失败时 `UniXNU.efi` 自动优先尝试 `BOOT.PREV.BIN` 与 `UniXNU.prev.efi`，并在菜单停住等待选择。不带 `--reset-after 0` 的构建默认 300 秒后复位。
+安装包里的系统用 `--reset-after 0` 构建，打开启动守卫：
 
-## 存储
+- 开机时内核让 Gunyah 看门狗一直上膛，180 秒内没有启动 WindowServer 就复位，回到 Stage 0；
+- 桌面就绪后，`org.erhai.boot-healthy` 运行 `boot-switch clear-attempts`，清零 PMIC SDAM2 里的尝试计数；
+- UniXNU 和 DarwinLoader 按计数回退：`BOOT.BIN` 连续两次没有清零就改用 `BOOT.PREV.BIN`（上一个版本），仍然失败就暂停自动启动，停在菜单。
 
-内部存储使用专门建立的三个分区：
+安装器的试启动也用这套计数：新的启动镜像只有在计数被清零（默认系统确实到了桌面）后才写进 `boot_a`。
+
+## 开机时生成内存表
+
+12 GB 和 16 GB 机型的内存大小和保留区域不同，这些信息都在 ABL 交给内核的实时设备树里。板级 UEFI 的早期阶段和 DarwinLoader 每次开机用同一套规则（`boot/darwin/ErhaiMemoryFdt.c`）解析这棵设备树，生成 UEFI 的内存映射和 Apple 设备树 `/chosen` 里的内存属性。所以同一个安装包适用于两种内存，构建时不需要连接平板。
+
+电脑上的 `tools/erhai-memory.py` 实现同一套规则。安装器写盘之前，从 RAM 安装环境下载平板的 `/sys/firmware/fdt`，按这套规则算一遍，算不出来就拒绝安装，什么都不写。
+
+## 内核集合
+
+macOS 的内核和内核扩展装在一个内核集合（kernel collection）里。这里的内核集合以 Apple 26C62 的 `kernelcache.release.mac17j` 为底本：
+
+- 保留 APFS、AMFI、sandbox、IOHIDFamily、IOUSBHostFamily 等闭源的 Apple 内核扩展，原样留在原来的位置，清单在 `kernel/config/desktop-kc-keep.txt`；
+- Apple 的内核换成自编的 XNU，底本里的其余部分丢掉；
+- 本项目的驱动由 `tools/build-support/kc/` 的链接器在主机上链接进去，模块清单在 `tools/build-support/collection.py` 的 `MODULES`。
+
+链接必须在用户自己的电脑上做：结果里既有 Apple 的文件，又有 GPL-2.0-only 的驱动和 APSL-2.0 的 XNU 链接在一起，不能分发，见[常见问题](FAQ.md#为什么要自己构建不提供下载)。预构建包只带未链接的目标文件。
+
+## 系统盘
+
+macOS 要一块像 Mac 内置磁盘那样的系统盘。`image/system_disk.py` 这样组装它：
+
+- GPT 里有两个 APFS 容器：iBoot 系统容器（xART、Hardware 卷，launchd 的挂载阶段要在单独的容器里找它们），和主容器；
+- 主容器就是 Apple 恢复镜像里的 OS 映像，原地扩到分区大小，再加上 Data、Preboot、VM 卷，Data 卷和 Apple 的 System 卷组成卷组。System 卷只改了卷组标识，和从恢复镜像还原时一样；
+- OS 和 App 两个 cryptex 放进 Preboot 卷的 `Cryptexes/`，System 卷里的 `/System/Cryptexes` 链接指向那里；
+- 内核把构建时记下的 System 卷作为根卷挂载。
+
+电脑不能直接写 APFS，卷内的文件由构建在一个一次性的 Linux 辅助虚拟机（QEMU/KVM）里写；容器的布局、扩容和加卷由 `image/system_disk.py` 直接改映像文件。
+
+系统盘不是原样写进 `macos` 分区，而是写成一个“存储”：
+
+- 块 0 是头块，然后是一张位图，系统盘的每一页（4 KiB）一位，再后面是各页；
+- 位图里没置位的页读出来是全零，所以安装只写头块、位图和有数据的页，几百 GiB 的系统盘只写几十 GiB；
+- 安装分两次写：第一次写位图和各页，头块清零；第二次只写头块。中途停下的安装没有有效的头块，驱动不会打开它；
+- `BOOT.BIN` 里带一个同样大小的空种子，只说明系统盘多大。驱动只接受 GPT 类型为 Apple APFS、名为 `macos` 的分区，空种子只配它自己大小的存储，驱动从不新建或重置存储。
+
+分区：
 
 | 分区 | 类型 | 内容 |
 | --- | --- | --- |
-| `macos_esp` | EFI System，FAT32，1 GiB | `EFI/DARWIN/BOOT.BIN`、`VERSION`，以及其他固件和本机校准文件 |
-| `macos_nvram` | 项目自定固定 GUID，8 MiB | 预留 NVRAM 分区；安装时清零，当前运行时尚无读写方 |
-| `macos` | Apple APFS 类型 | 系统盘的存储，至少 64 GiB（`boards/erhai/board.toml` 的 `macos_gib`）。系统盘按 Apple 的布局：GPT 里一个 ISC 容器（xART、Hardware），一个主容器（System、Data、Preboot、VM，System 和 Data 同在一个卷组）。安装器分两次写入：先写头块清零后的存储（位图和有数据的页），最后单独写头块，中途停下的安装不留下有效的存储；`BOOT.BIN` 只带同样大小的空种子 |
+| `macos_esp` | EFI System，FAT32，1 GiB | `EFI/DARWIN/BOOT.BIN`、`VERSION`、本机身份、传感器校准包，`EFI/UniXNU/` 下的启动菜单和配置 |
+| `macos_nvram` | 本项目自定的固定类型 GUID，8 MiB | 预留给 NVRAM，安装时清零 |
+| `macos` | Apple APFS 类型，至少 64 GiB | 系统盘的存储 |
 
-`BOOT.BIN` 包含内核集合、Apple 设备树、系统盘的空种子、项目映像和信任缓存。项目映像装着项目自己的组件，启动时只读叠在项目专属的目录上，所以升级换 `BOOT.BIN` 时它们一起更换，见[构建](BUILD.md#完整桌面构建)。UEFI 按 GPT 类型和 `macos_esp` 名称识别只读窗口，从中读取 `BOOT.BIN`。
+写盘的安全边界见[参与贡献：来源、数据与存储](../CONTRIBUTING.md#来源数据与存储)。
 
-写盘安全边界见[参与贡献：来源、数据与存储](../CONTRIBUTING.md#来源数据与存储)，四布局分区分配与不动分区的完整清单见[安装说明](INSTALL.md#准备)。构建产物包含本地取得的 Apple 和原厂组件，不随源码分发。
+## 信任缓存
+
+macOS 的 AMFI 按信任缓存认定哪些程序属于系统。Mac 上，信任缓存经 Apple 签名的启动链交给内核；这里没有那条签名链，启动载荷自带信任缓存，由 DarwinLoader 交给内核：
+
+- `apple.trustcache`：Apple 随恢复镜像发布的静态信任缓存；
+- `graphics.trustcache`：构建时只读扫描系统盘的 System、Preboot、Data 卷和项目映像里的全部 Mach-O，按 XNU 的 CodeDirectory 算法生成。
+
+打包时逐项核对启动载荷里的信任缓存覆盖了扫描到的每个程序，缺一项构建就失败；没有签名的 arm64 用户程序也让构建失败。系统盘里的程序换了，信任缓存要跟着重新生成。
+
+## 项目映像
+
+本项目自己的组件（驱动的用户态部分、图形插件、Wi‑Fi 和蓝牙服务、相机应用、命令行工具、外设固件、开机脚本）打成一个只读的项目映像，放在 `BOOT.BIN` 里。开机时它只读地叠在本项目专属的目录上，例如 `/opt/erhai`、`/Library/Application Support/onepluspad-2pro-macos` 和几个固件目录，清单是 `tools/build-support/desktop.py` 的 `PROJECT_MOUNTS`。`/usr/local/bin`、“应用程序”等共用目录照常可写，里面只放指向 `/opt/erhai` 的链接，每次开机核对一遍。
+
+这样做的原因：`update` 只换 ESP 上的文件，不写系统盘；组件都在 `BOOT.BIN` 里，换 `BOOT.BIN` 就把它们连同对应的信任缓存一起换了，系统盘上的用户数据不受影响。
+
+## 预构建包
+
+构建里能分发的部分和不能分发的部分在这里分开：凡是只用本项目源码和公开工具链就能做出来的（启动固件、XNU 内核、驱动的未链接目标文件、用户态组件、APFS 工具），在 Release 里作为预构建包提供；凡是要用到 Apple 文件或要把 Apple 的内核扩展和 GPL 代码链接起来的（内核集合、系统盘、信任缓存、`BOOT.BIN`、安装包），始终在用户电脑上做。
+
+预构建包里每个组件都带一个版本标识，是从对应的源码算出来的。使用前，构建从本地源码重新算一遍，必须逐项一致；所以预构建包等于同一份源码在本地编出来的结果，版本、源码对不上就拒绝。文件清单、校验方式和信任前提见[构建：预构建包](BUILD.md#预构建包)。
+
+## 安装器的安全设计
+
+安装器假定任何一步都可能中断，所以每一步之后平板都停在一个能回来的状态。
+
+**RAM 安装环境**：用 `fastboot boot` 临时启动，不写进平板（中途保护 `boot_a` 时除外）。它是锁定版本的一加 Ubuntu 内核加 BusyBox，和电脑之间走 USB ACM 串口，命令和回应按编号配对。启动后先把磁盘设为只读，要写时才临时打开；默认不挂载任何文件系统。电脑 900 秒没有发来命令，或一条命令运行满 900 秒，它就回到 fastboot；Gunyah 看门狗一直在喂，内核卡死也会复位。
+
+**写之前核对**：型号、项目号、序列号；前 14 个原厂分区和 `userdata` 起点与已知布局完全一致；设备树能算出内存表；安装包的每个文件按 `install.json` 核对 SHA-256。
+
+**先备份**：分区表和 A 槽的三个启动分区下载到电脑，按平板上算出的 SHA-256 核对后才继续。原厂 Android 的启动分区另存一份，取自原厂布局、Ubuntu 切换器的存档或用户给的文件；`boot_a` 已经被改过（RAM 安装环境、Linux 或 Stage 0）时不当作原厂。
+
+**改分区表之前保护 `boot_a`**：把 RAM 安装环境写进 `boot_a` 并读回核对。之后任何复位都进入只读的 RAM 安装环境，旧系统不会在已经改了位置的分区上启动。`boot_a` 从不被擦空。
+
+**写系统盘**：用 `fastboot flash` 写 sparse 镜像，存储的头块最后写。
+
+**写 `boot_a` 之前试启动**：用 `fastboot boot` 临时启动最终的启动镜像，平板进默认系统，最长 180 秒后自动复位回到 `boot_a` 里的 RAM 安装环境。安装器读 PMIC SDAM2 的启动守卫计数，只有计数被清零，说明默认系统确实到了桌面，才写入 `boot_a`，然后整分区读回核对。
+
+**可以续跑**：做完的每一步记在 `--work/install-state.json`。`resume` 要求平板的分区表和保存的计划完全一致，只做没做完的步骤。
+
+**升级**：ESP 上的文件先写成 `.NEW`、同步，再改名替换；旧的 `BOOT.BIN` 和 `UniXNU.efi` 留作 `.PREV`。要换 `boot_a` 时同样先试启动，失败就还原原来的 `boot_a` 和 ESP 文件。
+
+## 仓库布局与改动位置
+
+| 层 / 改动类型 | 位置 | 边界与说明 |
+| --- | --- | --- |
+| 板级 UEFI 与启动菜单 | `firmware/` | 板级 UEFI 补丁与 `UniXNU.efi` 启动菜单；原厂 XBL、TZ、Gunyah、ABL 不改 |
+| 引导与设备树 | `boot/` | Stage 0、DarwinLoader、Apple 设备树生成、启动菜单配置和 RAM 安装环境 |
+| 板级参数 | `boards/<板>/board.toml` | 固定地址、GPIO、总线、电压、时序等板级事实的唯一出处，不写成共用代码里的常量 |
+| XNU 内核（EL1，4 KiB 页） | `kernel/patches/<xnu 版本>/` | 每个改动一个按主题命名的补丁，顺序只看 `series` |
+| 芯片通用驱动与共用设施 | `drivers/soc/`、`drivers/common/` | `drivers/soc/` 只依赖 SM8750 芯片；跨驱动共用的基础设施在 `drivers/common/` |
+| 板级器件驱动 | `drivers/board/<板>/` | 只在这块板子上出现的器件驱动 |
+| macOS 用户态与系统盘 | `userland/`、`image/` | 用户态工具、图形栈补丁、系统盘组装和项目映像 |
+| 外部输入与主机工具 | `pins/`、`tools/` | 外部输入在 `pins/` 写明 URL、版本与 SHA-256；构建、安装与检查工具在 `tools/` |
+
+驱动都是仓内直接维护的源码。从上游整树导入的目录在树根用 `ORIGIN.toml` 写明来源提交，可以用 `tools/upstream-diff` 对比上游的变化；metal2vulkan 和 Mesa 不收进仓库，本项目对它们的改动是 `userland/metal/patches/` 和 `userland/turnip/patches/` 下的补丁序列。硬件地址、时序与上电顺序以本机型的主线 Linux 驱动和设备树为参照。
 
 ## 各子系统的实现
 
 | 子系统 | 参照 | 实现 | 代码所在 |
 | --- | --- | --- | --- |
-| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB（内存图在构建前从本机读出）；Sm8750Thermal 读取硬件温度并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
+| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；可用内存按开机时算出的内存表，16 GB 机型约 14.8 GiB（见[开机时生成内存表](#开机时生成内存表)）；Sm8750Thermal 读取硬件温度并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
 | 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
-| 显示与图形 | macOS: Metal；Linux: `drm/msm`、Turnip | Adreno 830 GPU 渲染（Turnip，含持久化 `ir3` 磁盘着色器缓存与预编译内置着色器包），原生四路混合 DPU 零拷贝翻转、`DMA4+DMA5` 硬件光标平面与中性色彩矩阵（PCC）；面板扫描实测约 119.876 Hz（不代表应用帧率） | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/turnip/`、`userland/metal/` |
+| 显示与图形 | macOS: Metal；Linux: `drm/msm`、Turnip | Adreno 830 GPU 渲染（Turnip，跟随上游 Mesa，提交见 `pins/kernel-build.lock.toml` 的 `[mesa]`；含持久化 `ir3` 磁盘着色器缓存与预编译内置着色器包），原生四路混合 DPU 零拷贝翻转、`DMA4+DMA5` 硬件光标平面与中性色彩矩阵（PCC）；面板扫描频率实测约 119.876 Hz | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/turnip/`、`userland/metal/` |
 | 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用 | `kernel/`、`image/` |
 | 触屏 | macOS: `IOHIDDevice`；Linux: `nt36536` | 控制器初始化、固件通信、原生多点触控 HID 输入及 `erhai-osk` 自动屏幕键盘 | `drivers/board/erhai/touch/`、`userland/osk/` |
 | 主动笔 | macOS: `IOHIDDevice`；Linux: `nt36536` | HID 笔输入、压感、倾斜与扫描开关 | `drivers/board/erhai/touch/`、`userland/stylus/` |
 | 键盘盖 | macOS: `IOHIDDevice`；Linux: `oneplus-pogo-keyboard`、`hid-magicmouse` | 键盘、媒体键、Caps 状态同步、睡眠停机；每次控制会话打开盖子 MCU 的触控板开关；独立 HID 子设备以 MT2 USB 格式发送五槽绝对触点和机械点击，经 AppleMultitouchTrackpadHIDEventDriver 和 AppleMultitouchDevice 交给 WindowServer 识别手势 | `drivers/board/erhai/keyboard/` |
-| Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
+| Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz 开放、WPA2、WPA3 和企业（802.1X）网络，经系统接口关联，DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
 | 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
 | 声音 | macOS: CoreAudio；Linux: `qdsp6`、`aw88261`、`wcd939x` | 系统原生音频输出、六路 AW88261 功放；ADSP 固件从原厂 `modem_a` 分区只读加载；WCD9390 双麦 48 kHz 双声道录音 | `drivers/soc/adsp/`、`drivers/soc/audio/`、`drivers/soc/audio-output/`、`drivers/soc/audio-input/` |
-| 电池与充电 | macOS: `IOPMPowerSource`；Linux: `qcom_battmgr`、`sc8547a` | 系统电量、电源接入与净充放电状态；按来源选择充电通路：原装 SUPERVOOC 与 PPS 经两颗 SC8547A 电荷泵直充，标准 PD 与 QC 固定 9 V，失败时回到 5 V 并退避重试；电芯监督：判满与再充、按温度调整充电电压与电流、过压停充；充电期间保持唤醒 | `drivers/soc/power/`、`drivers/soc/adsp/` |
+| 电池与充电 | macOS: `IOPMPowerSource`；Linux: `qcom_battmgr`、`sc8547a` | 系统电量、电源接入与净充放电状态；按来源选择充电通路：原装 SUPERVOOC 与 PPS 经两颗 SC8547A 电荷泵直充，标准 PD 与 QC 固定 9 V，失败时回到 5 V 并退避重试；电芯监督：判满与再充、按温度调整充电电压与电流、过压停充；系统设置的充电上限经 `ErhaiPower` 内的 AppleSMC 端点（只服务 `CHLS` 键）生效：到上限停充、由电源供电，低于上限 5% 后恢复；充电期间保持唤醒 | `drivers/soc/power/`、`drivers/soc/adsp/` |
 | 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8868 双背光同步与显示熄屏/唤醒 | `drivers/board/erhai/backlight/` |
 | 传感器（自动亮度与自动旋屏） | macOS: `IOHIDEventService` | 环境光传感器作为原生 HID 事件服务交给 CoreBrightness 自动调节亮度；加速度计驱动四方向自动旋转与触控坐标同步映射 | `drivers/soc/sensors/`、`drivers/soc/adsp/` |
+| 低电量模式 | macOS: 低电量模式；Linux: 同机 Ubuntu 的 power-saver 档 | 系统设置里打开低电量模式后，Sm8750Policy 切到省电档：Sm8750Thermal 把两个 CPU 簇限到约 2.4 GHz（超大核按频点取约 2.25 GHz），Sm8750Gpu 把 GPU 限到 342 MHz，与同机 Ubuntu 的 power-saver 档相同 | `drivers/common/policy/`、`drivers/soc/thermal/`、`drivers/soc/gpu/` |
 | 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统深度睡眠（核心电源域断电），电源键唤醒、合上键盘盖熄屏、唤醒后 Wi‑Fi 自动重连；系统安排的定时唤醒暂不生效 | `kernel/`、`drivers/board/erhai/input/`、`drivers/soc/power/` |
 | USB-C | macOS: `IOUSBHostFamily`；Linux: `ucsi_glink`、`dwc3` | Type-C UCSI 角色感知与 xHCI 主机控制器借还切换；默认含 CDC-NCM 网络与内核日志，USB 调试 shell、输入注入与 `erhai-bt-probe` 仅 `--development` 启用，见[安全说明](../SECURITY.md) | `drivers/soc/usb/`、`drivers/soc/power/`、`userland/usb-shell/` |
-| 视频编解码 | macOS: VideoToolbox；Linux: `qcom/iris` | Iris VPU 3.5 驱动默认接入 VideoToolbox，支持 H.264、HEVC（8/10 位）、VP9、AV1 硬件解码与 H.264、HEVC（8/10 位）硬件编码；Chrome 158 及更早版本由软件解码；`sm8750-video-vt=0` 改回全部软件解码 | `drivers/soc/video/` |
+| 视频编解码 | macOS: VideoToolbox；Linux: `qcom/iris` | Iris VPU 3.5 驱动默认接入 VideoToolbox，支持 H.264、HEVC（8/10 位）、VP9、AV1 硬件解码与 H.264、HEVC（8/10 位）硬件编码；Chrome 158 及更早版本由软件解码 | `drivers/soc/video/`, `userland/video-service/` |
 | 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | 已接入 USB-C 端口状态；尚无实际 DP 链路训练和外屏输出 | `drivers/soc/dp/` |
-| 相机 | macOS: AVFoundation；Linux: `qcom/camss`、`sc1300cs`、`sc820cs` | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；不含自动对焦、录像或系统通用摄像头接口 | `drivers/soc/camera/`、`userland/camera/` |
+| 相机 | macOS: CoreMediaIO、AVFoundation；Linux: `qcom/camss`、`sc1300cs`、`sc820cs` | 前摄以 CoreMediaIO 扩展（`ErhaiCameraExtension`）注册为系统摄像头，任何应用可用，30 fps，抗 50/60 Hz 频闪；`ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；后摄不进系统，不含自动对焦 | `drivers/soc/camera/`、`userland/camera/`、`userland/camera-extension/` |
 | 手电筒 | Linux: `leds-qcom-flash` | 后置闪光灯第一组 LED 以额定的 500 mA 常亮（本机第二组 LED 硬件开路），开灯时按模块温度降额；`erhai-torch` 命令行控制 | `drivers/soc/torch/`、`userland/torch/` |
 
-## 名字的来历
+## 名字
 
-一加平板 2 Pro 的代号是 `erhai`，SM8750 / Adreno 830 芯片通用驱动统一用 `Sm8750` / `sm8750-`（或 `Adreno830`）前缀；本机专属板级模块、固件加载器与用户态工具统一用 `Erhai` / `erhai-`（或 `Ufs*`）前缀。
-
-早期版本中部分驱动借鉴了同为 SM8750 平台的小米平板 8 Pro 移植 [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)（代号 `piano`）。随着全部驱动转为仓内直管源码，全仓内核扩展、启动参数、sysctl、USB 调试标识与 Metal 缓存路径已统一收敛为 `Sm8750*`/`Erhai*`，历史 `Piano*` 代码前缀已清理；外部来源与许可统一记录在 [NOTICE](../NOTICE)。
-
-### 分层命名规范
-
-- **SoC 通用代码**：所有 SM8750 / Adreno 830 芯片级目录、类、Bundle、sysctl 与启动参数统一采用 `Sm8750*` / `Adreno830*`（或 `sm8750_*` / `adreno830_*`、`sm8750-*`）命名。
-- **板级与用户态**：所有一加平板 2 Pro 专属板级驱动、固件加载器与命令行/图形工具统一采用 `Erhai*` / `erhai-*` / `Ufs*` 命名。
-- **macOS 原生接口**：原版 macOS 组件按名称匹配的 IOKit personality、服务属性或系统类名（如 `AppleSmartBattery`）按系统契约保持不变。
-- **禁止残留旧前缀**：全仓源码、内核补丁、启动参数与构建脚本中禁止引入或残留 `Piano*` / `piano-*` 代码标识。
+一加平板 2 Pro 的代号是 `erhai`。SM8750 / Adreno 830 芯片通用的代码用 `Sm8750` / `sm8750-`（或 `Adreno830`）前缀，这台平板专属的模块和工具用 `Erhai` / `erhai-` 前缀，完整规则见[分层命名规范](../CONTRIBUTING.md#分层命名规范)。部分驱动最早来自同为 SM8750 平台的小米平板 8 Pro 移植 [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)（代号 `piano`），来源与许可见 [NOTICE](../NOTICE)。

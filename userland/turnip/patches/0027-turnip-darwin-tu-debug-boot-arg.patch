@@ -1,18 +1,18 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0005-turnip-darwin-tu-debug-boot-arg.patch
 Authors: Leo Zhang, 2026-11-11
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
-turnip: darwin, TU_DEBUG from the boot argument piano-tu-debug before the Data seed's file
+turnip: darwin, TU_DEBUG from the boot argument sm8750-tu-debug before the Data seed's file
 
-piano-tu-debug=<flags> on the kernel's boot line (read through kern.bootargs) stands in for TU_DEBUG when the environment has none, and
-wins over /private/var/ngpu/debug/tu-debug (0002); piano-tu-debug=none means no TU_DEBUG at all, the file unread. So sysmem against GMEM
+sm8750-tu-debug=<flags> on the kernel's boot line (read through kern.bootargs) stands in for TU_DEBUG when the environment has none, and
+wins over /private/var/ngpu/debug/tu-debug (0002); sm8750-tu-debug=none means no TU_DEBUG at all, the file unread. So sysmem against GMEM
 rendering is an A/B of two boot lines over one Data seed (one seed identity: data-persist=2's store survives the switch). WindowServer
-says once which it got: "TU: info: TU_DEBUG=sysmem from /private/var/ngpu/debug/tu-debug", "... from boot argument piano-tu-debug".
+says once which it got: "TU: info: TU_DEBUG=sysmem from /private/var/ngpu/debug/tu-debug", "... from boot argument sm8750-tu-debug".
 Against the tree after 0001-0004. MIT, as the file.
 
 diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
-index 389e1f7..e217520 100644
+index 064db80..53ca1f2 100644
 --- a/src/freedreno/vulkan/tu_util.cc
 +++ b/src/freedreno/vulkan/tu_util.cc
 @@ -10,6 +10,9 @@
@@ -35,14 +35,14 @@ index 389e1f7..e217520 100644
 -            line[strcspn(line, "\r\n")] = 0;
 -            if (line[0])
 -               setenv("TU_DEBUG", line, 0);
-+      /* piano-tu-debug=<flags> on the kernel's boot line (kern.bootargs) wins over the file, so an A/B of TU_DEBUG (sysmem against
-+       * GMEM rendering) is two boot lines over one Data seed; piano-tu-debug=none means no TU_DEBUG at all, the file unread. */
++      /* sm8750-tu-debug=<flags> on the kernel's boot line (kern.bootargs) wins over the file, so an A/B of TU_DEBUG (sysmem against
++       * GMEM rendering) is two boot lines over one Data seed; sm8750-tu-debug=none means no TU_DEBUG at all, the file unread. */
 +      const char *source = "the default";
 +      char args[1024] = {};
 +      size_t size = sizeof(args) - 1;
 +      bool from_boot = false;
 +      if (!sysctlbyname("kern.bootargs", args, &size, NULL, 0)) {
-+         static const char key[] = "piano-tu-debug=";
++         static const char key[] = "sm8750-tu-debug=";
 +         for (char *at = args; (at = strstr(at, key)); at += sizeof(key) - 1) {
 +            if (at != args && at[-1] != ' ')
 +               continue;
@@ -50,7 +50,7 @@ index 389e1f7..e217520 100644
 +            const size_t n = strcspn(at + sizeof(key) - 1, " ");
 +            memcpy(value, at + sizeof(key) - 1, n < sizeof(value) - 1 ? n : sizeof(value) - 1);
 +            from_boot = true;
-+            source = "boot argument piano-tu-debug";
++            source = "boot argument sm8750-tu-debug";
 +            if (value[0] && strcmp(value, "none"))
 +               setenv("TU_DEBUG", value, 0);
 +            break;

@@ -1,10 +1,10 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-darwin-va-exhausted-note.patch
 Authors: HuJK, 2026-11-01
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 4b82e1e..51542b8 100644
+index 6b498fe..8d498ce 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -515,7 +515,13 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,

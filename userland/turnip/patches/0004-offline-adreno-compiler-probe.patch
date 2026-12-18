@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/offline-adreno-compiler-probe.patch
 Authors: bluseliu50, HuJK, 2026-10-19 to 2026-10-23
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: context only (the ir3 tests are under with_tests).
 
 diff --git a/meson.options b/meson.options
 index f3b9e88..04db3a1 100644
@@ -20,13 +20,13 @@ index f3b9e88..04db3a1 100644
 +option('offline-air-nir-llvm-config', type : 'string', value : '',
 +       description : 'Explicit LLVM config executable for the offline AIR frontend')
 diff --git a/src/freedreno/ir3/meson.build b/src/freedreno/ir3/meson.build
-index 6e94d2c..e6b321c 100644
+index f87d270..e8cb74f 100644
 --- a/src/freedreno/ir3/meson.build
 +++ b/src/freedreno/ir3/meson.build
-@@ -174,3 +174,31 @@ test('ir3_delay_test',
-   ),
-   suite: ['freedreno'],
- )
+@@ -176,3 +176,31 @@ if with_tests
+     suite: ['freedreno'],
+   )
+ endif
 +
 +if get_option('offline-adreno-probe') != ''
 +  executable(

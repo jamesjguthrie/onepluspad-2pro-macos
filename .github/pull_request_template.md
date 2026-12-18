@@ -35,8 +35,8 @@ Fill in every section per CONTRIBUTING.en.md; write "N/A (one-line reason)" wher
 
 ## AI 协助 / AI assistance
 
-<!-- 使用的 AI 工具、模型名称及具体协助范围（须与 git commit 中的 Co-Authored-By 尾注严格一致）；未使用写“无 / None”。
-     AI tools/models used and scope, matching commit `Co-Authored-By:` trailers; or "None". -->
+<!-- 如实写出参与的每个 AI 工具和模型：完整名称和版本以工具自己显示的为准（如 Claude Sonnet 4.5、GPT-5.2、Gemini 3 Pro），并写明各自做了什么（代码、测试、描述、自审）。用过就要写，只用于 T1–T6 自审或写描述的也算；只写厂商或产品名（“ChatGPT”“Claude”“AI”）不算。须与提交的 Co-Authored-By 尾注一致。完全没用才写“无 / None”。tools/pr-check 会核对。
+     Name every AI tool and model that took part, with the full name and version the tool reports (for example Claude Sonnet 4.5, GPT-5.2, Gemini 3 Pro), and what each did (code, tests, description, self-review). Any use counts, including a model that only ran the T1–T6 self-review or drafted this description; a vendor or product name alone ("ChatGPT", "Claude", "AI") is not enough. It must agree with the commits' Co-Authored-By trailers. Write "无 / None" only if no AI was used at all; tools/pr-check checks this. -->
 
 ## 来源与许可 / Sources and licensing
 

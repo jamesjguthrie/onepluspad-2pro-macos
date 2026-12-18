@@ -1,14 +1,14 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd patches/mesa-macos/0001-turnip-darwin-log-allocation-failures.patch
 Authors: lateautumn233, 2026-10-31 to 2026-11-02
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: context only (upstream C++ casts).
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: context only (upstream C++ casts).
 
 Bring-up logging: WindowServer's command stream allocation failed with nothing logged, then wrote through its null pointer
 (tu_cs_reserve_space's callers ignore its result). Logs a failed BO array or BO allocation or map in tu_cs_add_bo (a GPU address
 the backend could not find is logged by upstream's turnip-darwin-va-exhausted-note.patch).
 
 diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
-index e0d4546..ffe2a90 100644
+index 1651e14..d9cafb7 100644
 --- a/src/freedreno/vulkan/tu_cs.cc
 +++ b/src/freedreno/vulkan/tu_cs.cc
 @@ -173,8 +173,10 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)

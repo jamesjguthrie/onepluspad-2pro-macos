@@ -64,7 +64,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firmware", type=Path)
     parser.add_argument("--board-config", type=Path, default=repo / "boards/erhai/board.toml")
-    parser.add_argument("--memory-map", type=Path, required=True)
     parser.add_argument("--esp-name", required=True, help="GPT name of the ESP that holds UniXNU.efi")
     args = parser.parse_args()
     if not re.fullmatch("[A-Za-z0-9_-]{1,35}", args.esp_name):
@@ -72,10 +71,6 @@ def main():
 
     firmware = args.firmware
     board_cfg = tomllib.loads(args.board_config.read_text())
-    board_memory = runpy.run_path(str(repo / "tools/fw-prepare-diagnostic.py"))["board_memory"]
-    mem = runpy.run_path(str(repo / "tools/erhai-memory.py"))
-    layout = mem["load"](args.memory_map)
-    board_memory(board_cfg, layout)
 
     def replace_exact(text, old, new, label):
         if text.count(old) != 1:
@@ -109,12 +104,14 @@ def main():
         "(((U32 (Data + Header + 8) ^ U32 (Data + 8)) & 0x00ffffff) != 0)",
         "DarwinBoot header",
     )
-    readers = replace_exact(readers, "!DarwinWindowSizeValid (*WindowSize)", "*WindowSize != MAIN_SPAN", "DarwinBoot window")
+    readers = replace_exact(readers, "!DarwinWindowSizeValid (*WindowSize)", "*WindowSize != mExpectedWindowSize", "DarwinBoot window")
     (driver / "DarwinReaders.inc").write_text("// SPDX-License-Identifier: BSD-2-Clause-Patent\n" + readers)
 
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
-                 "DarwinBundle.h"):
+                 "DarwinBundle.h", "ErhaiMemoryFdt.h", "ErhaiMemoryFdt.c"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
+    shutil.copyfile(firmware / "Platforms/OnePlus/erhaiPkg/Library/MemoryMapLib/ErhaiBoardReserved.h",
+                    driver / "ErhaiBoardReserved.h")
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", driver / "Checkpoint.h")
 
     bm_src = repo / "firmware/boot-manager"
@@ -224,20 +221,7 @@ def main():
     fdf.write_text(replace_exact(s, "  INF " + old, "\n".join("  INF " + m for m in [*mods, app]), "erhai.fdf INF"))
 
     memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
-    mapped, eligible = mem["fd_map"](layout, memory.read_text())
-    memory.write_text(mapped)
-    check_mailbox_mapping(mapped, board_cfg.get("boot", {}).get("stage0", {}).get("mailbox_base", 0))
-    (driver / "ErhaiMemory.h").write_text(mem["c_header"](layout, eligible))
-
-    sec = firmware / "Silicon/Qualcomm/PakalaPkg/Library/PlatformSecLib/PlatformSec.c"
-    sec.write_text(
-        replace_exact(
-            sec.read_text(),
-            "  if (!MapDiagnosticMailbox",
-            '  checkpoint(box, "SEC enter\\n");\n  if (!MapDiagnosticMailbox',
-            "PlatformSec.c",
-        )
-    )
+    check_mailbox_mapping(memory.read_text(), board_cfg.get("boot", {}).get("stage0", {}).get("mailbox_base", 0))
 
 
 if __name__ == "__main__":

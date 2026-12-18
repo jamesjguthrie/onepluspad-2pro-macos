@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-darwin-virtgpu.patch
 Authors: HuJK, 2026-10-25 to 2026-10-29
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
 index a5f3d2b..b8eab6e 100644
@@ -17,10 +17,10 @@ index a5f3d2b..b8eab6e 100644
    if get_option('tu-builtin-pack-header') != ''
      tu_flags += '-DTU_BUILTIN_PACK_HEADER="' + get_option('tu-builtin-pack-header') + '"'
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index 25e32ac..ecbc6c0 100644
+index 21304d5..30f349b 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -3975,8 +3975,9 @@ tu_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
+@@ -3957,8 +3957,9 @@ tu_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
         !device->physical_device->has_host_import || ((uintptr_t) pHostPointer & 4095))
        return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
     /* Imported pages keep the owner's CPU mapping; they are offered as the plain (host-coherent) type. On Darwin the importer cleans
@@ -33,7 +33,7 @@ index 25e32ac..ecbc6c0 100644
  }
  
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 5d629cc..80edd55 100644
+index 747c0e1..e9072c9 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -17,6 +17,7 @@

@@ -31,8 +31,12 @@ def main():
     with subprocess.Popen(['git', '-C', os.environ['MESA_SOURCE'], 'archive', pin], stdout=subprocess.PIPE) as src:
         subprocess.run(['tar', '-x', '-C', mesa], stdin=src.stdout, check=True)
         assert src.wait() == 0
-    for patch in sorted((REPO / 'userland/turnip/patches').glob('*.patch')):
-        subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', mesa, '-i', patch],
+    patch_dir = REPO / 'userland/turnip/patches'
+    for line in (patch_dir / 'series').read_text().splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith('#'):
+            continue
+        subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', mesa, '-i', patch_dir / entry],
                        check=True)
 
     # Use the production function bodies with a minimal stand-in for Vulkan device state.

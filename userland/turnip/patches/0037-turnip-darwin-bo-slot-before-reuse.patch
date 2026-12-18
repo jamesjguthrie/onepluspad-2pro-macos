@@ -1,14 +1,14 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 8789b8d36e85a3fe543446b911ef338598319ebf patches/mesa/turnip-darwin-bo-slot-before-reuse.patch
 Authors: HuJK, 2026-11-06
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 and this series: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 and this series: applies unchanged.
 
 A freed BO's slot is zeroed before its handle can go back. darwin_bo_finish zeroed the entry after releasing the
 retire lock, while the sweep under that lock may already have cached or freed the handle; another thread's allocation
 could then take the handle and its entry, and the late memset zeroed that new, live BO.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index aa5159f..268caa6 100644
+index 8c62397..e05b5a5 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -1629,6 +1629,15 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)

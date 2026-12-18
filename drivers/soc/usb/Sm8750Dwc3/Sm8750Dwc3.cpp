@@ -62,7 +62,10 @@
 #include <LogLine.h>
 #include "Sm8750UsbHw.h"
 #include "Dwc3Gadget.h"
-#include "SmmuStream.h"
+#include "Sm8750SmmuStream.h"
+using sm8750smmu::SmmuPlan;
+using sm8750smmu::applySmmuStream;
+using sm8750smmu::planSmmuStream;
 #include <Sm8750SmmuLock.h>
 #include "HidInput.h"
 #include "UsbHidDescriptors.h"   // package/ErhaiKeyboard: the keyboard (+ consumer) and pointer report descriptors, shared

@@ -8,10 +8,10 @@ no global cooldown lockout or heap retries, use wait-free CAS for heap budget
 admission, and fix failure pointer and lazy initialization atomicity races.
 
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index 0ed576e..da93a39 100644
+index 915878d..da2ece1 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -3620,27 +3620,48 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+@@ -3605,27 +3605,48 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
  /* iPadOS has no Khronos loader: a consumer that opens a loader by path (the metal2vulkan runtime behind the native Metal device) opens this
   * library and looks up the loader's name. Turnip is the only driver there, so the loader's entry is the driver's own. */
  PUBLIC
@@ -62,7 +62,7 @@ index 0ed576e..da93a39 100644
  _tu_init_memory(struct tu_device *device,
                  struct tu_device_memory *mem,
                  VkMemoryPropertyFlags mem_property,
-@@ -3694,23 +3715,24 @@ tu_create_memory(struct tu_device *device,
+@@ -3679,23 +3700,24 @@ tu_create_memory(struct tu_device *device,
     VkResult result = _tu_init_memory(device, mem, mem_property, alloc_flags,
                                       size, 0, 0, name);
  
@@ -90,7 +90,7 @@ index 0ed576e..da93a39 100644
  }
  
  static struct tu_device_memory *
-@@ -3903,21 +3925,24 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3885,21 +3907,24 @@ tu_AllocateMemory(VkDevice _device,
           device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
  
        result = _tu_init_memory(device, mem, mem_property, alloc_flags,
@@ -116,7 +116,7 @@ index 0ed576e..da93a39 100644
  
     const VkMemoryDedicatedAllocateInfo *dedicate_info =
        vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
-@@ -3985,49 +4010,49 @@ tu_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
+@@ -3967,49 +3992,49 @@ tu_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
     pMemoryHostPointerProperties->memoryTypeBits = device->physical_device->has_cached_coherent_memory ? 3u : 1u;
     return VK_SUCCESS;
  }
@@ -170,7 +170,7 @@ index 0ed576e..da93a39 100644
  
     return result;
  }
-@@ -4131,21 +4156,22 @@ tu_InvalidateMappedMemoryRanges(VkDevice _device,
+@@ -4113,21 +4138,22 @@ tu_InvalidateMappedMemoryRanges(VkDevice _device,
     return sync_cache(_device, TU_MEM_SYNC_CACHE_FROM_GPU, memoryRangeCount,
                       pMemoryRanges);
  }
@@ -195,10 +195,10 @@ index 0ed576e..da93a39 100644
        depth ? &dev->msrtss_depth_temporary : &dev->msrtss_color_temporary;
  
 diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
-index 28556cc..7effc0e 100644
+index adfe6fc..c9c8af7 100644
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
-@@ -318,6 +318,12 @@ tu_drm_device_init(struct tu_device *dev);
+@@ -325,6 +325,12 @@ tu_drm_device_init(struct tu_device *dev);
  void
  tu_drm_device_finish(struct tu_device *dev);
  
@@ -212,7 +212,7 @@ index 28556cc..7effc0e 100644
  tu_device_get_gpu_timestamp(struct tu_device *dev,
                              uint64_t *ts);
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 2bef446..ccc0737 100644
+index 116a0c4..cbb8e10 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -862,7 +862,7 @@ darwin_cache_log(struct darwin_retire_state *retire)
@@ -669,7 +669,7 @@ index 2bef446..ccc0737 100644
     }
  
     uint32_t gem_handle = (uint32_t)reply.handle;
-@@ -2605,10 +2837,19 @@ darwin_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
+@@ -2584,10 +2816,19 @@ darwin_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
     out_vma->flags = flags;
     out_vma->msm.size = size;
     out_vma->msm.backs_lazy_bo = false;

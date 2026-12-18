@@ -7,7 +7,7 @@ AppKit 窗口提供前后摄切换、实时帧预览和保存 PNG 到 `~/Picture
 
 客户端依赖 Sm8750CameraUserClient ABI 2。取景采用相机提交帧的速度，不用界面定时器制造重复帧；30 fps 需要内核接收链与传感器达到该帧率。
 
-Linux 构建环境须提供 `CC`（Clang）、`LD`（支持 Mach-O 的链接器）、`SDK`（macOS SDK 路径）和 `SIGNER`（rcodesign）。编译和链接均使用 arm64e，通过项目现有 Apple linker socket 支持认证重定位。
+Linux 构建环境须提供 `CC`（Clang）、`LD`（容器内原生 `ld64-957.1` Mach-O 链接器）、`SDK`（macOS SDK 路径）和 `SIGNER`（rcodesign）。编译和链接均使用 arm64e。
 
 ```sh
 python3 build.py /path/to/output

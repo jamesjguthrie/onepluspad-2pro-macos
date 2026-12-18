@@ -4,7 +4,7 @@
 // 10 ms rate, and its reset after a wake), and HidReports.h's buttons descriptor (parsed item by item: the bits it declares are
 // the bits the driver sends).
 //   tests/host-tests.toml "input-buttons"
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
 #include "PowerKey.h"
@@ -13,6 +13,7 @@
 #include <vector>
 
 using namespace erhaibuttons;
+using namespace sm8750spmi;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 

@@ -1,5 +1,5 @@
 SPDX-License-Identifier: MIT
-Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+Against Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 with the patches before it in this series.
 
 tu_autotune::get_optimal_mode() unconditionally forces render passes with
 drawcall_count < 5 to SYSMEM via ignore_small_rp unless TU_AUTOTUNE_FLAGS=
@@ -18,9 +18,11 @@ stencil DDR amplification enter bandwidth_algo so measured sample coverage
 selects GMEM when it saves DDR bandwidth and SYSMEM when draws are tiny or
 disjoint.
 
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index b493dc5..39df58e 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -1890,7 +1890,20 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1917,7 +1917,20 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
      *
      * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
      */

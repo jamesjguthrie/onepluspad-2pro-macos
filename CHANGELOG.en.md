@@ -3,6 +3,133 @@
 
 [中文](CHANGELOG.md)
 
+## 0.13.0
+
+2026-12-19
+
+This is a major release: the system moves to the macOS 27.3 release build (26C62); releases now carry prebuilt archives, so building your install bundle no longer needs an Apple Developer account, Xcode, a KDK or Docker; one bundle fits both the 12 GB and 16 GB models; and macOS Low Power Mode now lowers the clocks. The system disk changed, so upgrading from `0.12.x` or earlier means reinstalling macOS only or installing from scratch, as `tools/install update` refuses; see [Upgrading to 0.13.0 from 0.12.x or earlier](docs/INSTALL.en.md#upgrading-to-0130-from-012x-or-earlier).
+
+- **macOS 27.3 release (26C62)**: replaces the 27.3 beta (26C5035r). The release build's launch constraints read three more fields, which the kernel now provides; the private structures used by Wi‑Fi, the trackpad, crypto, the keychain, diagnostics and Metal were each checked against the new build and only their addresses moved.
+- **No Apple Developer account or Docker for building**: each release carries four prebuilt archives (boot firmware, user space, kernel, host tools). `tools/build bundle --prebuilt auto` downloads them, fetches only the system files from Apple's public servers, and links the kernel collection and assembles the system disk locally. The toolchain is now ld64 running natively on Linux instead of Darling and the Xcode command line tools; source builds use an ordinary unprivileged Docker container.
+- **Memory map computed at boot**: the boot firmware works out the memory layout from the device tree the bootloader passes in, so building no longer reads anything from the tablet and one bundle fits both the 12 GB and 16 GB models.
+- **Low Power Mode**: when you turn it on in System Settings → Battery or Control Center, both CPU clusters run at up to about 2.4 GHz (the prime cores at about 2.25 GHz) and the GPU at up to 342 MHz; turning it off restores the clocks at once. On the same tablet, an 8-thread benchmark ran with the hottest core at 56 °C instead of 104 °C, at about two thirds of the performance.
+- **Graphics**: Turnip follows upstream Mesa, with better fragment shader occupancy on Adreno 8xx and several shader compiler and rendering fixes; local patches that upstream replaced are gone.
+- **Boot screen**: no green bar at the top of the screen before macOS starts.
+- **Documentation**: the install, build and architecture documents are rewritten. The install guide runs from preparation through building, installing, first boot, upgrading and recovery, and lists the error messages the tools print with what to do about each; the install procedure for AI assistants now has an English version.
+
+## 0.12.3
+
+2026-12-18
+
+This is a fix and optimisation release: it fixes stutter and heat that could come with auto-brightness, and covers an Adreno 830 drawing case that faults the GPU; the tablet also wakes less when idle and keeps about 44 MiB less memory resident. You can upgrade directly from `0.8.2`, `0.9.x`, `0.10.x`, `0.11.x` or `0.12.x` with `tools/install update`.
+
+- **Stutter and heat with auto-brightness** (#337): while auto-brightness adjusts, the system sends a stream of requests that map to the same hardware level, and the backlight driver did a bit-banged I2C busy-wait for each one on the kernel's shared worker thread. With display refreshes bringing new requests, that thread could stay busy for seconds while storage completions waited behind it, so the whole system stuttered; one user recorded 106 °C on the CPU and the thermal state flapping. Requests that do not change the hardware level are now merged, and backlight writes run on a thread of their own. Thanks to @wuyi-levard for the diagnosis and fix, and to @firewelly for the measurements.
+- **GPU fault**: upstream Mesa found that the Adreno 830 faults when one indexed draw meets about 32,768 degenerate triangles while rendering straight to memory (the Cyberpunk 2077 benchmark triggers it). On Linux upstream relies on a hardware bit the kernel sets and on newer firmware, so its workaround is on only with the Android kernel driver; our kernel driver does not set that bit and the firmware is the stock one, so the workaround is backported and kept on.
+- **Fewer idle wake-ups**: the GPU mailbox is checked once a second instead of 10 times when idle, and a doorbell race that could make a request wait up to 100 ms longer is fixed (#350); with Wi‑Fi off, the wireless driver no longer wakes 50 times a second (#347); a display flip no longer queries the cache attributes of every page (#356). Thanks to @snwct.
+- **About 44 MiB less resident memory**: the camera no longer locks 16 MiB of contiguous memory at boot and maps pages only when used (#345); the RAM disk's resident staging buffers go from 31 MiB to 5 MiB with the same throughput (#344); the GPU allocates 2 MiB less (#355); each video decode or encode session uses 2–8 MiB less (#366). Thanks to @snwct.
+- **Metal**: when WindowServer has an encode thread of its own, no duplicate translation thread starts behind it (#341); the Adreno 830 no longer writes back render targets an app marks as not needed (#343); a surface flush that ran at every submit and completion but did nothing is gone (#343); the depth clip mode an app sets now takes effect (#358). Thanks to @snwct.
+- **Display and status bar**: WindowServer no longer keeps trying to set ICC colour matrices the hardware does not support yet, which failed about 3,472 times in 10 hours (#292); the status bar's system switch card lists only installed systems, without greyed-out "not installed" buttons (#369). Thanks to @wuyi-levard.
+- **Building from a source archive** (#330): building from a release's source archive no longer fails for lack of `.git`, and the preflight reports missing C library headers (`libc6-dev`). Thanks to @hvp4cjj6yj for the write-up.
+
+## 0.12.2
+
+2026-12-18
+
+This is a performance and heat release: desktop composition takes half the GPU time, so web scrolling and Mission Control are visibly smoother; background work no longer runs on the two Prime cores, so CPU temperature and system power drop clearly when idle and under background load. You can upgrade directly from `0.8.2`, `0.9.x`, `0.10.x`, `0.11.x` or `0.12.x` with `tools/install update`.
+
+- **Faster desktop composition** (#323, #331): every composition pass of WindowServer carries a temporary (memoryless) colour attachment it almost never uses. The Metal translator cleared it at the start of each pass, so the GPU driver treated the 3392×2400 full-screen composition as a tiled pass and moved about 62 MiB between on-chip memory and DRAM in each one. Such an attachment that nothing reads or writes is now neither bound nor cleared; it is brought in, starting from 0, only when a draw uses it, as on a Mac. On the same tablet (3 rounds each): web scrolling 60 → 86 fps with frames longer than two refreshes 47% → 24%; the Mission Control animation 29 → 40 fps with 10.9 → 5.6 ms of GPU time a frame; 2.2 → 0.9 ms of GPU time a frame while dragging a window. Thanks to @lcy0108 (#331) for the implementation, and @treant5612 and @chinghoi for the diagnosis and measurements.
+- **Background work off the Prime cores**: with no Apple performance controller, utility and background priority work went to the two 4.32 GHz Prime cores first, where the firmware's energy model prices the same work 25–70% higher. It now stays on the six-core cluster as on a Mac, and foreground apps are unaffected; as on a Mac, command-line programs started through system services such as SSH are treated the same way. On the same tablet, eight busy threads ran at 68 °C instead of 102 °C on the hottest core and 9.0 W instead of 16.0 W system power, for 26% less throughput; idle after that load, 38 °C instead of 47 °C and 4.6 W instead of 5.7 W.
+- **Input boost at 2.4 GHz**: every touch, pen, keyboard and trackpad report raises both CPU clusters for 200 ms, so a whole gesture ran at 3.07 / 3.80 GHz. The boost now goes to 2.4 GHz and the governor still raises the clock where demand needs it; window dragging and scrolling keep their frame rates, and the median from an injected touch to the screen went from 12.5 to 7.5 ms.
+- **Kernel log**: the video driver no longer logs every SMMU store and TLB sync (about 4,800 lines in a regression run), so diagnostic lines such as the touch firmware reload are no longer pushed out of the kernel message buffer.
+
+## 0.12.1
+
+2026-12-17
+
+This is a fix release: it fixes PerfPowerServices keeping one processor core busy on 0.12.0, which warmed the tablet even when idle (#325), and brings a batch of community fixes: the touchpad of the detached keyboard, enterprise Wi‑Fi authentication, a Metal rendering hang, the compositor's frame wait, a misplaced status menu popover, and the installer's backup on exFAT. You can upgrade directly from `0.8.2`, `0.9.x`, `0.10.x`, `0.11.x` or `0.12.0` with `tools/install update`.
+
+- **A background process keeping a core busy** (#325): PerfPowerServices, running again since 0.12.0, enumerates the SMC keys when it starts. The tablet's AppleSMC endpoint accepted only `powerd`'s client type and refused the connection PerfPowerServices makes through `libSMC`; its enumeration loop ends only when the SMC reports no more keys, so after the failed connection it spun, using about one core. The endpoint now serves it with the Mac's class name, client type and request format, so the enumeration ends at once; the entitlement requirements are unchanged. On the same idle tablet, PerfPowerServices went from 59.7 s of CPU time per 60 s to 0. Thanks to @bloom2017 for the report and @wuyi-levard for the diagnosis and fix.
+- **Touchpad of the detached keyboard** (#287): when the official magnetic keyboard is detached and connects over Bluetooth, its touchpad works as a native trackpad, with multi-finger gestures and press-to-click; the keys and the Caps Lock light work as before. Thanks to @jimdeng1221.
+- **Enterprise Wi‑Fi**: some access points send their only EAP request about 10 ms after association, before the system's authentication process listens; it was dropped and authentication stalled. That frame is now kept until the authentication process listens. Thanks to @FAYER-0610.
+- **Metal rendering hang**: a render encoder waiting for room in the command queue was not woken when another thread emptied the queue, so the app hung. Thanks to @minjeg.
+- **Compositor frame wait**: the GPU progress a frame waits for is recorded when the frame is submitted, not when the hardware is programmed, where it could pick up the next frame's; single frames no longer wait a frame or more longer (up to 72 ms in the report). Thanks to @wuyi-levard.
+- **Status menu popover** (#319): choosing an option in the custom display panel no longer shifts the content or cuts off the bottom buttons. Thanks to @wuyi-levard.
+- **Installer** (#322): backing up the stock Android images no longer fails when the `--work` directory is on exFAT or another file system without hard links. Thanks to @yang904529242-bit.
+
+### Upgrade
+
+- If you upgraded from `0.11.x`, or turned PerfPowerServices off because of #325, turn it on once after upgrading and restart, so the battery usage history has data:
+
+  ```sh
+  sudo launchctl enable system/com.apple.PerfPowerServices
+  sudo launchctl enable system/com.apple.PerfPowerServicesExtended
+  ```
+
+## 0.12.0
+
+2026-12-16
+
+This is a feature release focused on hardware video decoding and desktop stability: sandboxed apps such as browsers can use hardware decoding, and several videos can be decoded in hardware at once. It fixes the desktop dropping to the login window with many apps open (#310) and Wi‑Fi downloads almost stalling while the system has AWDL on, and adds enterprise Wi‑Fi, the battery charge limit and Lock Rotation in the status menu. You can upgrade directly from `0.8.2`, `0.9.x`, `0.10.x` or `0.11.x` with `tools/install update`.
+
+- **Hardware decoding in sandboxed apps**: the decoder processes of Chrome and Firefox, and sandboxed App Store apps, cannot open the video processor themselves; on a Mac they use the hardware through the system's decode service (VTDecoderXPCService). The tablet now works the same way: the project ships a decoder plug-in in the system's video plug-in folder, so sandboxed apps decode H.264, HEVC, VP9 and AV1 in hardware, frame for frame identical to decoding inside the app's own process.
+- **Several decodes at once** (#315): the video processor used to serve a single decode for the whole system, so a second video (Safari while the aerial wallpaper plays, for example) failed. Now up to 16 sessions share it, admitted within a total frame-size and frame-rate budget as in the Linux iris driver; over budget, the system falls back to software decoding. The clock is the lowest of seven levels that covers the load of all sessions. VP9 is limited to the stock rating: 4096 wide, 6 sessions.
+- **Video compatibility**: every parameter set in an `avcC`/`hvcC` record goes to the decoder; H.264 POC type 1 and HEVC default display windows are accepted; one app can hold several encoding sessions; 4:2:2 and 4:4:4 video is refused when the session is created, so the system falls back to software decoding.
+- **Desktop dropping to the login window with many apps open** (#310): WindowServer imports every app's window contents into its own GPU address space, which was only 3.5 GiB. With many apps open, or after playing high-resolution video, it became fragmented, a full-screen composite texture could not be allocated, and WindowServer aborted on an assertion, ending the login session. The GPU address space is now as large as the hardware allows, 512 GiB: 63.5 GiB for WindowServer and 7 GiB for each app (was 4 GiB), with the per-object limit raised from 1 GiB to about 4 GiB; only the command buffers that the hardware requires to stay within a 4 GiB boundary are kept within one. Small allocations are also kept at the top of the address space, and a failed allocation frees idle GPU memory and tries once more. Thanks to @snwct for tracking it down (#307, #308).
+- **Slow Wi‑Fi while AWDL is on** (#306): while the system had AWDL on (for AirDrop, Handoff and the like), every frame after the first in a router's aggregated frame was dropped, and downloads could fall below 1 Mbps. Each subframe now takes the address information of the first one in its aggregate. Thanks to @snwct.
+- **Enterprise Wi‑Fi** (#305): WPA2/WPA3 enterprise networks (802.1X) are supported, with authentication done by the system's own `eapolclient`. Not yet tested on an enterprise network; feedback in #219 is welcome. Thanks to @snwct.
+- **Battery charge limit** (#304): the charge limit in System Settings → Battery takes effect: at the limit charging stops and the power adapter keeps powering the tablet, with every charging protection still in force. Thanks to @wuyi-levard.
+- **Typing on the detached official keyboard** (#287): the keyboard's HID report map over Bluetooth is 567 bytes, over ATT's 512-byte attribute limit, and the system read only the first 516 bytes. With the Bluetooth GATT MTU at 512 the whole map is read, and the detached keyboard types; its trackpad is not supported yet. Thanks to @snwct for the suggestion and @jimdeng1221 for the measurements.
+- **Game graphics** (#317): Metal's `presentDrawable:afterMinimumDuration:` and store actions set late are now implemented, fixing the 3D scenes of Unity games run through PlayCover; a Metal method the frontend does not implement yet is logged once, to make such gaps easy to find. Thanks to @minjeg.
+- **Scheduling**: the thread groups of WindowServer's compositing are marked UI-critical, and three scoring defects in the clutch scheduler are fixed, so foreground animation is pushed aside less by background work when the CPU is busy. The idea comes from Snapdragon-Hackintosh.
+- **Lock Rotation**: the status menu's More Options has Lock Rotation.
+- **On-screen keyboard** (#226): with no keyboard attached, the on-screen keyboard comes back after it is closed, so a password can always be typed.
+- **Battery usage history**: PerfPowerServices runs again, so the usage history in Battery settings has data again.
+- **Install and upgrade** (#273, #309, #318): the parked installer carries the stock boot image's OS version and security patch level, so base firmware such as ColorOS 15 no longer refuses the trial boot; `tools/build bundle --update-only` packages only the boot components an upgrade uses, and an upgrade checks only the files it writes. Thanks to @bluesky2637, @kevin808 and @yang904529242-bit.
+- **Diagnosing restarts**: when a processor core stops taking interrupts, the kernel records what it was doing, readable after the restart; the FAQ has two new entries, "The tablet restarted by itself" and "The desktop suddenly returns to the login window", on what to collect.
+- **Measuring tools**: memory bandwidth, GPU and frame pacing tools imported from Snapdragon-Hackintosh; `erhai-bench trace analyze` no longer misses the GPU time of DisplayHold frames (#314). Thanks to @lcy0108 for the report.
+
+### Upgrade
+
+- After upgrading from `0.11.x`, turn the battery usage history on once and restart:
+
+  ```sh
+  sudo launchctl enable system/com.apple.PerfPowerServices
+  sudo launchctl enable system/com.apple.PerfPowerServicesExtended
+  ```
+
+## 0.11.1
+
+2026-12-16
+
+This is a fix release. It fixes App Store and other apps stalling for tens of seconds after opening and system background services restarting over and over, fixes accounts created in Users & Groups that could not log in (#272) and occasional crashes of apps such as Ghostty (#271), and brings in a batch of community GPU, video and memory improvements. You can upgrade from `0.8.2`, `0.9.x`, `0.10.x` or `0.11.0` directly with `tools/install update`.
+
+- **Stalling apps and background services that keep restarting**: system services this tablet cannot run (the activation service `mobileactivationd`, `prngseedd`, which reseeds randomness from the Secure Enclave, and others) had their execution denied by the kernel, but launchd kept them registered and retried every 10 s, so programs calling them waited. App Store asks the activation service for a device certificate through FairPlay when it plays its front-page video, and its main thread stalled for about 55 s. These services are now disabled in launchd and their callers get an error at once; an upgraded system disables them at boot too. On the same tablet the activation service used to fail to start 68 times in the first 10 minutes and App Store stalled for 55 s; with this release there are no such start failures and App Store responds normally.
+- **XProtect and endpoint security processes** (#168): the EndpointSecurity kernel extension that `xprotectd` and `endpointsecurityd` need does not match this project's kernel security policy interface, and the two restarted every 10 s; they are no longer loaded. XProtect is not available yet; see Known issues.
+- **AirDrop**: a system upgraded from an earlier release now writes the Bluetooth setting AirDrop needs at boot, so no manual command is needed.
+- **Logging in to new accounts** (#272, #294): the kernel keybag gains the SecureToken interfaces, so accounts created in Users & Groups can log in after a restart. Thanks to @snwct.
+- **Occasional app crashes** (#271): the graphics plugin no longer changes environment variables while an app runs, fixing occasional crashes when opening apps such as Ghostty. Thanks to @Ethan13322836698 for the report and @nadelacruz-00 for pinpointing it.
+- **The right lock state for system services**: system services without a login session (CoreDuet, Biome, background task scheduling and others) were always told the device was locked and could not reach protected data; they now get the real state.
+- **Real-time audio threads and system interfaces**: the kernel gains the start, update and finish operations of work intervals (real-time audio thread groups) and the persona lookup by audit token, which Apple's open-source kernel leaves out.
+- **GPU, video and memory** (#298, #299): fixes an interrupt storm after the GPU sleeps; the Metal memory pool reclaims preallocated and idle blocks (the author measured about 1.3–1.6 GiB less wired memory); the GPU wake boost no longer doubles to the top frequency on idle repaints; 4:2:0 video textures are read in place in every process, so VideoToolbox no longer falls back to the CPU. Thanks to @snwct and @wuyi-levard.
+- **Building on a Mac** (#300, #302): groundwork for assembling the system disk on an Apple Silicon Mac. Thanks to @yang904529242-bit.
+
+## 0.11.0
+
+2026-12-15
+
+This is a feature release: AirDrop to and from Macs and iPhones, WPA3 networks, the front camera as a system camera and charging for an attached stylus. Wi‑Fi download throughput rises by about 40% in the author's test, swap moves to macOS's encrypted swap and compressor sizing, video encoding and decoding gets a batch of compatibility fixes, and three processor features are turned on. You can upgrade from `0.8.2`, `0.9.x` or `0.10.x` directly with `tools/install update`.
+
+- **AirDrop** (#267, #268): Bluetooth gains BT 5.0 extended advertising and scanning, and Wi‑Fi gains the `awdl0` peer-to-peer interface, so the system's own AirDrop finds nearby Macs and iPhones, authenticates with a 6-digit code and sends and receives files both ways. When AirDrop is not in use, the Wi‑Fi data path and operating mode are as before. On the same tablet with and without it, large Wi‑Fi downloads (rate and checksum), rejoining about 9 s after Wi‑Fi is turned off and on, and the Classic, Low Energy and mouse Bluetooth regression checks are unchanged. Thanks to @snwct.
+- **WPA3 and protected management frames** (#249, #250): WPA3-SAE (with H2E), 802.11w protected management frames, BIP-CMAC-128 and PSK-SHA256, so networks that allow only WPA3 or require management frame protection can be joined. Thanks to @snwct.
+- **Wi‑Fi throughput** (#243, #244): Wi‑Fi DMA uses the hardware-coherent cached mapping, receive and transmit work in batches, TCP and UDP checksum offload is on for IPv4 and IPv6, and received A‑MSDU aggregates are accepted; the interface reports the real link rate instead of a fixed 150 Mbps. In the author's test, downloading from a gigabit wired host over 5 GHz HE80, a single stream rises from 650 Mbps to 919 Mbps (+41%). Group-addressed subframes inside an A‑MSDU are kept, as Linux does. Thanks to @snwct.
+- **The front camera is a system camera** (#265): it reaches the system through CoreMediaIO, so FaceTime, Photo Booth, browsers and other apps can use it; anti-banding is supported, and reopening after standby no longer reconfigures the clocks wrongly. Thanks to @snwct.
+- **Stylus charging** (#218): a stylus attached to the tablet is charged by its wireless charging chip. The stock driver's policy of cutting power 120 minutes after attach is dropped, and charging no longer stops when the stylus reports its battery level: the stylus's own charger ends the charge when full, while the chip's overcurrent, overvoltage, foreign-object and overtemperature protections still apply. Thanks to @snwct.
+- **Memory and swap** (#286): the kernel uses macOS's virtual memory configuration, swap is encrypted with hardware AES, the swap file limit is back from 5 to 100, and the compressor pool is sized from the kernel address space, from 6 GiB to 9.2 GiB on a 16 GB tablet. Thanks to @snwct.
+- **Video encoding and decoding** (#283): HEVC `hvcC` temporal metadata, Main Still Picture and SAR=0 are accepted; full-range `420f`/`xf20` decoding is supported; AV1 tile group parsing, VP9 hidden-frame detection, reassembly of large fragmented 4K/8K frames, a VideoToolbox deadlock on errors, padded encoder surfaces and DCI 4K are fixed; the video processor picks its clock by load and gains a 630 MHz level for 8K-class pictures. In the author's test, 1080p H.264 encoding rises from 176 fps to 319 fps. Thanks to @snwct.
+- **Processor features** (#284): user threads start with speculative store bypass allowed (SSBS), the same default as Linux: a store-then-load heavy test falls from 57–58 ms to 7.4–7.7 ms (6.9 ms under Ubuntu on the same tablet, three runs each). The system reports the AES, PMULL, SHA1 and SHA256 instructions truthfully (`hw.optional.arm.FEAT_*` and the commpage), so third-party programs that pick their implementation from these flags can use hardware cryptography; the system's own CommonCrypto throughput is unchanged. Normal memory and translation table walks become Inner Shareable; medians of five runs on the same tablet: 256 MiB random loads fall from 125.5 ns to 117.7 ns (180 ns under Ubuntu) and a core-to-core round trip from 67.6 ns to 61.3 ns (92 ns under Ubuntu). Thanks to @wuyi-levard for the tuning roadmap.
+- **Status bar and installer** (#275, #290, #291): the status bar updates its layer contents directly, so WindowServer no longer logs about 1.5 invalid-window errors a second; `tools/install update` checks the installed system and boot layout before previewing an update. Thanks to @wuyi-levard and @kevin808.
+- **System logs** (#277, #278): the kernel returns `host_statistics64` with macOS 27.3's newer structure size, and the battery node gains its battery bank child, ending the kernel log flood and powerd's error every 250 ms. Thanks to @wuyi-levard for the reports.
+
 ## 0.10.3
 
 2026-12-15

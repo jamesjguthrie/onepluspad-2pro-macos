@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/mesa-darwin-total-memory-sysctl.patch
 Authors: HuJK, 2026-11-02
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 diff --git a/src/util/os_misc.c b/src/util/os_misc.c
 index 372032a..603364e 100644

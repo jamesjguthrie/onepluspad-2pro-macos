@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-cs-failed-stream-entries.patch
 Authors: HuJK, 2026-11-03
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1.
 Local change: restore the initial cursor and BO selection when resetting failed streams.
 
 diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc

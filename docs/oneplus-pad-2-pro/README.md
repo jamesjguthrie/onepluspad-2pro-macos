@@ -1,39 +1,23 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-> 本文件是原项目 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) v0.10.3 的 README，仅适用于一加平板 2 Pro，不适用于 Doogee T30 Pro。本分叉的说明见[首页](../../README.md)。
+> 本文件是原项目 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) v0.13.0 的 README，仅适用于一加平板 2 Pro，不适用于 Doogee T30 Pro。本分叉的说明见[首页](../../README.md)。
 
 <div align="center">
 
 # 一加平板 2 Pro 运行原生 macOS
 
-**你的下一台 Mac，何必是 Mac**
+一加平板 2 Pro 直接运行 macOS 27.3：XNU 内核直接驱动硬件，不经过虚拟机；触控屏、手写笔、磁吸键盘和触控板都能使用。
 
-一加平板 2 Pro 直接运行 macOS，支持触控、压感手写笔和磁吸键盘，骁龙 8 至尊版的 CPU 性能介于 Apple M2 与 M3 之间。
+[![release](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=release&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](../../LICENSES/)
 
-[![release](https://img.shields.io/badge/release-v0.10.3_preview-orange)](../../CHANGELOG.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](../../LICENSES/)
-
-[亮点](#亮点) · [支持状态](#支持状态) · [安装](#安装) · [常见问题](#常见问题) · [工作原理](#工作原理) · [赞助](#赞助) · [English](README.en.md)
+[支持状态](#支持状态) · [安装](#安装) · [常见问题](#常见问题) · [工作原理](#工作原理) · [赞助](#赞助) · [English](README.en.md)
 
 </div>
 
-> **预览版**：部分功能仍在开发中。安装会清除平板上的全部数据，请提前备份，并阅读文末的[免责声明](#免责声明)。
+> **预览版**：部分功能仍在开发中。全新安装会清除平板上的全部数据，请提前备份，并阅读文末的[免责声明](#免责声明)。
 
-目前支持一加平板 2 Pro（OPD2413）256 GB 与 512 GB 版本（内存 12 GB 或 16 GB）。
+支持一加平板 2 Pro（OPD2413）的 12 GB 和 16 GB 内存版本，256 GB 和 512 GB 存储。macOS 可以和原厂 Android、Ubuntu 装在同一台平板上，开机时在菜单里选，或在系统里用 `boot-switch` 切换。项目代码全部开源；从源码构建时，所有外部依赖都按版本和 SHA-256 锁定。
 
-## 亮点
-
-- **原生运行**：XNU 内核直接驱动硬件，不经过虚拟化层；八核 CPU 全部启用，性能与同机 Linux 相当。
-- **旗舰性能**：骁龙 8 至尊版，CPU 性能介于 Apple M2 与 M3 之间；Adreno 830 GPU 提供硬件图形加速。
-- **触控 macOS**：13.2 英寸 3.4K 触控屏，120 Hz 刷新率。触控 Mac 目前仅见于 Apple 的高端 MacBook Pro。
-- **高性价比**：以一台平板的价格，获得支持触控与手写笔的 macOS 设备。
-- **移动生产力**：主动笔支持压感与倾斜；磁吸键盘盖集成触控板，作为原生触控板使用，支持三指、四指手势，可用于开发、写作与日常办公。
-- **三系统共存**：Android、Ubuntu 与 macOS 可安装在同一台设备上，通过开机统一菜单或系统内的 `boot-switch` 切换。
-- **完全开源**：内核补丁、驱动与工具链全部开源，外部依赖均锁定版本与校验值，可在本地从源码完整构建。
-
-当前的功能限制见[支持状态](#支持状态)。
-
-技术细节见公众号文章[《安卓平板移植 macOS：你的下一台 Mac，何必是 Mac？》](https://mp.weixin.qq.com/s/4pZE2k48yLtNTpnrZCMwJA)。
-
-实机演示与开发进展发布在小红书 [yzddmr6](https://xhslink.cn/o/7ioJZ8wAado)，欢迎关注。
+技术细节见公众号文章[《安卓平板移植 macOS：你的下一台 Mac，何必是 Mac？》](https://mp.weixin.qq.com/s/4pZE2k48yLtNTpnrZCMwJA)。实机演示与开发进展发布在小红书 [yzddmr6](https://xhslink.cn/o/7ioJZ8wAado)。
 
 ## 支持状态
 
@@ -41,26 +25,28 @@
 
 | 状态 | 功能 | 说明 |
 | :---: | --- | --- |
-| ✅ | 系统 | macOS 27.3 开发者测试版，开机直接进入桌面；支持运行 arm64 应用，包括 ad-hoc 签名的应用 |
+| ✅ | 系统 | macOS 27.3（26C62），开机直接进入桌面；支持运行 arm64 应用，包括 ad-hoc 签名的应用 |
 | ✅ | 性能 | 八核 CPU 全部启用；16 GB 内存机型可用约 14.8 GiB |
 | ✅ | 存储 | 安装于设备内置存储，数据在重启后保留 |
 | ✅ | 显示与图形 | Adreno 830 硬件加速，120 Hz 刷新率，支持硬件光标与[五档 HiDPI 缩放](../hidpi.md) |
-| ✅ | 亮度与旋转 | 支持亮度调节、原生自动亮度与四个方向自动旋转，触控方向随之调整 |
+| ✅ | 亮度与旋转 | 支持亮度调节、原生自动亮度与四个方向自动旋转，触控方向随之调整；状态栏菜单里可以锁定屏幕方向 |
 | ✅ | 触控屏 | 原生多点触控，支持手指直接操作、惯性滚动、双指缩放与多指手势；取下键盘盖且无外接键盘时自动显示屏幕键盘，接回时自动收起，锁屏和登录窗口也可用 |
-| ✅ | 手写笔 | 支持书写、压感与倾斜；暂不支持在 macOS 下为手写笔充电 |
+| ✅ | 手写笔 | 支持书写、压感与倾斜；吸附在平板上时为手写笔充电 |
 | ✅ | 键盘盖 | 键盘按 Mac 键位工作（空格两侧是 Command，外侧是 Option，放大镜键当 fn），媒体键、Caps Lock 指示灯与触控板 |
 | ✅ | 触控板 | 键盘盖触控板以原生触控板工作：轻点、拖移、辅助点按、惯性滚动、缩放；三指或四指切换桌面、打开调度中心；可在系统设置的“触控板”里调整 |
-| ✅ | Wi‑Fi | 通过系统 Wi‑Fi 菜单连接 5 GHz WPA2 网络 |
+| ✅ | Wi‑Fi | 通过系统 Wi‑Fi 菜单连接 5 GHz 的开放、WPA2、WPA3 和企业（802.1X）网络 |
 | ✅ | 音频 | 六扬声器播放；内置双麦克风录音，48 kHz 双声道 |
 | ✅ | 电池与充电 | 显示电量，低电量时提示并在电量耗尽前自动进入睡眠；原装 67 W SUPERVOOC 充电器与支持 PPS 的 USB PD 充电器经两颗电荷泵直充，其他 USB PD 与 QC 充电器以 9 V 充电；充满后自动停止，充电电压与电流随电芯温度调整。电脑 USB 口供电不足，连接时电量仍会下降 |
+| ✅ | 低电量模式 | 在系统设置里打开后，CPU 两簇最高约 2.4 GHz（超大核约 2.25 GHz），GPU 最高 342 MHz |
 | 🟡 | 睡眠与唤醒 | 支持深度睡眠，睡眠时芯片核心电源域断电，屏幕和显示链路关闭；唤醒后 Wi‑Fi 自动重连；合上键盘盖时熄屏。睡眠时只能用电源键唤醒，系统安排的定时唤醒暂不生效 |
 | ✅ | 温度保护 | 读取硬件温度，过热时自动降频 |
-| 🟡 | 相机 | 通过 ErhaiCamera 应用拍照，前后摄均可用（固定焦点）；暂不支持录像，其他应用无法调用 |
+| 🟡 | 相机 | 前摄是系统摄像头，FaceTime、Photo Booth、浏览器等应用均可调用；后摄只能通过 ErhaiCamera 应用拍照；固定焦点 |
 | ✅ | 手电筒 | 在终端运行 `erhai-torch on` 开启，`erhai-torch off` 关闭 |
 | ✅ | 多系统 | 可与 Ubuntu、Android 共存；通过 UniXNU 中英双语触控图形启动菜单、状态栏或 `boot-switch` 切换 |
-| ✅ | 状态栏 | 图标化顶栏；展开面板显示 CPU、内存、充电协议与功率及全量硬件参数；一键重启到 Ubuntu 或 Android；检查更新 |
+| ✅ | 状态栏 | 图标化的状态栏菜单，显示 CPU、内存、充电协议与功率和各项硬件读数；一键重启到 Ubuntu 或 Android；检查更新 |
 | 🟡 | USB-C 外设 | 支持外接 USB 设备与扩展坞（键盘、鼠标、U 盘等），支持 5 V OTG 供电与带独立供电的扩展坞；接入部分扩展坞或有线键鼠可能触发硬件复位 |
 | ✅ | 蓝牙 | 支持经典蓝牙与低功耗蓝牙，可配对键盘、鼠标与耳机，配对信息在重启后保留 |
+| 🟡 | AirDrop | 可与附近的 Mac、iPhone 双向收发文件；使用时需在平板上退出 Apple 账户，只能以“所有人”模式经 6 位配对码连接 |
 | ✅ | 视频播放 | H.264、HEVC（8 位、10 位）、VP9 与 AV1 硬件解码，含 4K，经 VideoToolbox 提供给应用；Safari 默认使用，Chrome 159 及以上的 H.264 视频也走硬件解码；Chrome 158 及更早版本使用软件解码 |
 | ✅ | 视频编码 | H.264（avc1）、HEVC 8 位（hvc1）与 HEVC 10 位 Main 10（P010）硬件编码，支持 640×480 至 4K，经 VideoToolbox 提供给系统与应用 |
 | ✅ | Apple 账户与 iCloud | 可登录 Apple 账户、App Store 与基础 iCloud 服务（推送、日历、查找、iCloud 云盘等）；暂不支持依赖 Apple 安全芯片的高级数据保护 |
@@ -68,63 +54,78 @@
 | ❌ | 系统在线更新、FileVault | 暂不支持 |
 | ❌ | x86 应用 | 仅支持 arm64 应用 |
 
-**后续计划**：定时唤醒；外接显示器、手写笔充电。
+**后续计划**：定时唤醒；外接显示器。
 
 ## 安装
 
-### 让 AI 助手引导安装或升级
+> [!IMPORTANT]
+> **从 0.12.x 或更早版本升级到 0.13.0**：0.13.0 把系统换成了 macOS 27.3 正式版（26C62），`tools/install update` 会拒绝。需要[只重装 macOS](../INSTALL.md#只重装-macos)（保留 Android 和 Linux，清空 macOS 上的文件）或全新安装，见[升级到 0.13.0](../INSTALL.md#从-012x-或更早版本升级到-0130)。
 
-如果你习惯使用 AI 编程助手，可以直接把下面这行发给它（详情见 [AI Agent 安装、升级与恢复契约](../AGENT-INSTALL.md)）：
+开始前要知道的五件事：
 
-```text
-请先完整阅读 https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/v0.10.3/docs/AGENT-INSTALL.md，逐项向我确认机型容量（256/512 GB、12/16 GB）、安装还是无损升级、目标系统布局与自定义分区大小，确认后再帮我在当前主机构建并刷入一加平板 2 Pro 原生 macOS。
+1. 全新安装会清空平板上 Android、Linux 和 macOS 的全部数据。安装器只备份分区表和启动分区，你的文件请自己先备份。
+2. 平板要已解锁 Bootloader，活动槽是 A；不要升级到 ColorOS 17。要求见[平板](../INSTALL.md#平板)。
+3. 安装包要在自己的电脑上构建：x86_64 Linux，能用 KVM，Python 3.12，35 GiB 可用空间。安装可以在 Linux 或 macOS 上做，要 Python 3.11 和 fastboot；Linux 先装一次 udev 规则。
+4. 256 GB 机型构建时必须加 `--disk-gib 256`，安装命令不用加。
+5. 安装包含有 Apple 的文件，不能分发，只能自己构建；首次构建从 Apple 下载约 13 GiB 的系统文件。
+
+装好的系统默认简体中文，Wi‑Fi 按中国的规定工作；在别的国家使用，构建前按[语言与地区](../INSTALL.md#构建安装包)的说明设定。
+
+完整步骤、每一步的输出和出错处理见[安装、升级与恢复](../INSTALL.md)。下面是只装 macOS（`--layout macos`）的三步。
+
+**1. 取得源码**（`main` 分支就是最新的 Release）：
+
+```sh
+mkdir -p ~/erhai-macos && cd ~/erhai-macos
+git clone --branch main https://github.com/yzddmr6/onepluspad-2pro-macos.git
+cd onepluspad-2pro-macos
 ```
 
-**准备**
+**2. 构建安装包**：
 
-- 一加平板 2 Pro（OPD2413）256 GB 或 512 GB 版本（内存 12 GB 或 16 GB），已解锁 Bootloader
-- x86_64 Linux 主机（Apple Silicon Mac 暂不能构建系统盘），已安装 Docker（至少分配 8 核 CPU），预留 75 GiB 构建空间，完整要求见[构建](../BUILD.md)
-- Apple 账户（免费账户即可），用于从 Apple 开发者网站下载 Xcode SDK 与内核调试套件（KDK），存放位置见[构建](../BUILD.md)
-- USB-C 数据线
-- 本仓库[最新 Release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) 的源码（`git clone --branch <版本标签>`）；`dev` 分支是开发中的版本，不用于安装
+```sh
+tools/build bundle --prebuilt auto --layout macos \
+  --inputs ~/erhai-macos/inputs --output ~/erhai-macos/build
+```
 
-> 安装将**清除平板上的全部数据**（Android、Linux、macOS），请提前备份。
+**3. 安装**：平板进入 bootloader fastboot 并连上电脑，`SERIAL` 换成 `fastboot devices` 显示的序列号。先预览，不写盘：
 
-将平板置于 fastboot 模式，并通过数据线连接主机。`DEVICE_SERIAL` 为 `fastboot devices` 显示的序列号。
+```sh
+python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
+  --layout macos --work ~/erhai-macos/install-1
+```
 
-1. **构建安装包**：`--layout` 可选 `macos`（仅安装 macOS）、`android-macos`、`linux-macos` 或 `android-linux-macos`。
+确认预览无误后执行，这一步清空平板：
 
-   ```sh
-   tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout macos --serial DEVICE_SERIAL
-   ```
+```sh
+python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
+  --layout macos --work ~/erhai-macos/install-1 --erase-android
+```
 
-2. **安装**：不带 `--erase-android` 时仅预览操作，不写入；确认无误后加上该参数执行。安装器在写入前会将分区表与启动分区备份到主机。
+装好后自动登录默认账户，账户和密码见 [FAQ](../FAQ.md#默认账户和密码是什么)，请及时修改。
 
-   ```sh
-   python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-macos \
-     --layout macos --work /path/to/private-install --erase-android
-   ```
+**让 AI 助手代为操作**：把下面这段发给它。
 
-3. **首次启动**：开机默认进入 macOS（多系统布局显示 UniXNU 启动菜单，单系统布局可在开机时按住音量键打开菜单）。默认账户和密码见 [FAQ](../FAQ.md#默认账户和密码是什么)，首次登录后请及时修改。
-
-多系统安装、升级与恢复 Android，见[安装、升级与恢复](../INSTALL.md)。
+```text
+请完整阅读 https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/main/docs/AGENT-INSTALL.md ，按其中的流程帮我在这台电脑上构建并安装一加平板 2 Pro 的原生 macOS。动平板之前先问清楚我的机型、要做的操作和布局；清空数据之前必须得到我的确认。
+```
 
 ## 常见问题
 
-- [支持哪些机型](../FAQ.md#支持哪些机型)（支持 OPD2413 256 GB / 512 GB 与 12 GB / 16 GB 内存；支持自定义 Android / Linux 分区大小）
-- [会清空数据吗，能装回 Android 吗](../FAQ.md#会清空数据吗能装回-android-吗)（会清空全部用户数据，可用主机备份运行 `tools/install restore-android` 恢复）
-- [为什么要自己构建，不提供下载](../FAQ.md#为什么要自己构建不提供下载)（含 Apple 文件与 GPL/APSL 链接限制，构建产物不可分发）
-- [能用 App Store 和 iCloud 吗](../FAQ.md#能用-app-store-和-icloud-吗)（App Store 与基础 iCloud 服务均已支持；不支持依赖安全芯片的高级数据保护）
-- [如何升级到新版本](../INSTALL.md#升级)（构建新安装包后运行 `tools/install update`，保留用户文件与设置；`stage0` 或 UEFI 有更新时会自动无损重挂 `boot_a`）
-- [装坏了怎么救](../FAQ.md#装坏了怎么救)（原厂引导程序不变，随时可进 fastboot，并有自动回退与续跑恢复）
+- [支持哪些机型](../FAQ.md#支持哪些机型)
+- [会清空数据吗，能装回 Android 吗](../FAQ.md#会清空数据吗能装回-android-吗)
+- [为什么要自己构建，不提供下载](../FAQ.md#为什么要自己构建不提供下载)
+- [能用 App Store 和 iCloud 吗](../FAQ.md#能用-app-store-和-icloud-吗)
+- [怎么升级](../INSTALL.md#升级)
+- [装坏了怎么救](../FAQ.md#装坏了怎么救)
 
-完整问答见 [FAQ](../FAQ.md)。遇到问题请提交 [Issue](../../../../issues)；参与开发请阅读 [CONTRIBUTING](../../CONTRIBUTING.md)；安全问题请见 [SECURITY](../../SECURITY.md)。
+完整问答见 [FAQ](../FAQ.md)。遇到问题请提交 [Issue](https://github.com/yzddmr6/onepluspad-2pro-macos/issues)；参与开发请阅读 [CONTRIBUTING](../../CONTRIBUTING.md)；安全问题请见 [SECURITY](../../SECURITY.md)。
 
 ## 工作原理
 
-主机侧由 `tools/build` 在本地组装来自 Apple 官方的 macOS 系统、开源 XNU 内核补丁、原生驱动与项目映像，再由 `tools/install` 经 USB 写入专用 macOS 分区。平板原厂引导链（XBL → ABL，Gunyah 留在 EL2）保持不变；`boot_a` 的 Stage 0 启动内置 UEFI 与 `UniXNU.efi` 菜单，经 DarwinBoot 在 EL1 运行 XNU 与原生驱动并进入 macOS 桌面，同时支持与 Android、Ubuntu 共存。
+平板原厂的引导程序不做修改。`boot_a` 里的 Stage 0 启动板级 UEFI 和 UniXNU 启动菜单，菜单再经 DarwinBoot 把自编的 XNU 内核和本项目的原生驱动交给硬件，进入 macOS 桌面。电脑上的 `tools/build` 在本地把 Apple 的系统文件和本项目的组件组装成安装包，`tools/install` 经 USB 写入平板上专用的 macOS 分区。
 
-驱动参照本机型的主线 Linux 移植 [linux-sm8750](https://github.com/yzddmr6/linux-sm8750) 实现；完整启动流程、仓库分层与各子系统参照见[架构](../ARCHITECTURE.md)。
+驱动参照本机型的主线 Linux 移植 [linux-sm8750](https://github.com/yzddmr6/linux-sm8750) 实现。启动链、各部件为什么这样设计、仓库分层与各子系统见[架构](../ARCHITECTURE.md)。
 
 ## 赞助
 
@@ -150,7 +151,7 @@
 
 ## 许可
 
-原创代码采用 BSD-2-Clause-Patent，XNU 补丁采用 APSL-2.0，取自 Linux 的代码采用 GPL-2.0-only，Mesa/Turnip 补丁采用 MIT，项目图片采用 CC-BY-4.0。以各文件的 SPDX 标识为准，全文见 [LICENSES/](../../LICENSES/)，第三方来源与随仓原厂固件的说明见 [NOTICE](../../NOTICE)。本仓库仅发布源码，构建产物不可分发，原因见 [FAQ](../FAQ.md)。
+原创代码采用 BSD-2-Clause-Patent，XNU 补丁采用 APSL-2.0，取自 Linux 的代码采用 GPL-2.0-only，Mesa/Turnip 补丁采用 MIT，项目图片采用 CC-BY-4.0。以各文件的 SPDX 标识为准，全文见 [LICENSES/](../../LICENSES/)，第三方来源与随仓原厂固件的说明见 [NOTICE](../../NOTICE)。含 Apple 文件或 GPL/APSL 链接结果的最终镜像（`kernelcollection.bin`、`BOOT.BIN`、系统盘与安装包）不得分发，原因见 [FAQ](../FAQ.md)。
 
 ## 免责声明
 

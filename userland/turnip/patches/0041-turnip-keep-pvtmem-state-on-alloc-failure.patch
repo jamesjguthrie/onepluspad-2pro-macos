@@ -1,5 +1,5 @@
 SPDX-License-Identifier: MIT
-Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+Against Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 with the patches before it in this series.
 
 tu_setup_pvtmem() freed the existing private-memory BO and updated
 pvtmem_bo->per_fiber_size and pvtmem_bo->per_sp_size before calling
@@ -14,9 +14,11 @@ Compute the new sizes into local variables, allocate the replacement BO first,
 and only release the old BO and commit pvtmem_bo once tu_bo_init_new() succeeds
 so an allocation failure leaves pvtmem_bo unchanged.
 
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index f318510..eba621a 100644
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
-@@ -3172,26 +3172,30 @@
+@@ -3165,26 +3165,30 @@ tu_setup_pvtmem(struct tu_device *dev,
     mtx_lock(&pvtmem_bo->mtx);
  
     if (pvtmem_bo->per_fiber_size < pvtmem_bytes) {

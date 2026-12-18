@@ -17,17 +17,25 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
-            'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald')
+            'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald',
+            'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
+            'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService')
 DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
-REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
-            'Applications/ErhaiStatus.app/Contents/Info.plist',
-            'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
-            'Applications/ErhaiStatus.app/Contents/Resources/en.lproj/Localizable.strings',
-            'Applications/ErhaiStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
-            'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
-            'Library/LaunchDaemons/org.erhai.thermald.plist',
-            'Library/LaunchAgents/org.erhai.osk.plist',
-            'Library/LaunchAgents/org.erhai.status.plist')
+REQUIRED_RELEASE = (*BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
+                    'Applications/ErhaiStatus.app/Contents/Info.plist',
+                    'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
+                    'Applications/ErhaiStatus.app/Contents/Resources/en.lproj/Localizable.strings',
+                    'Applications/ErhaiStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
+                    'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/Info.plist',
+                    'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',
+                    'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/Info.plist',
+                    'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/_CodeSignature/CodeResources',
+                    'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
+                    'Library/LaunchDaemons/org.erhai.thermald.plist',
+                    'Library/LaunchDaemons/org.erhai.camera.extension.plist',
+                    'Library/LaunchAgents/org.erhai.osk.plist',
+                    'Library/LaunchAgents/org.erhai.status.plist')
+REQUIRED = (*REQUIRED_RELEASE, *DEV_BINARIES)
 
 
 def install_entries(directory, development=False):
@@ -49,12 +57,8 @@ def version():
     board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())
     layout = runpy.run_path(str(PROJECT / 'tools/installer/layout.py'))
     meta = {
-        'builder': pin['builder'],
         'container': pin['container'],
         'mac_sdk': pin['mac_sdk'],
-        'signer': pin['signer'],
-        'cltools': pin['cltools'],
-        'darling': pin['darling'],
         'boot_switch': {
             'sdam_offset': board['boot']['stage0']['sdam_offset'],
             'sdam_stage_offset': board['boot']['stage0']['sdam_stage_offset'],
@@ -65,22 +69,20 @@ def version():
         },
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     paths = [
         PROJECT / 'VERSION',
         PROJECT / 'tools/project_identity.py',
         PROJECT / 'tools/build-support/utilities.py',
-        PROJECT / 'tools/build-support/darwin-ld',
-        PROJECT / 'tools/build-support/darling.py',
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'video-service')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
-        *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
+        *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
+        # The video service's Info.plist is the video driver's decoder list, built from its sources.
+        *(p for p in pc['sources'](PROJECT / 'drivers/soc/video') if 'tests' not in p.relative_to(PROJECT).parts),
     ]
-    if sys.platform == 'darwin':
-        paths.append(PROJECT / 'tools/build-support/darling_macos.py')
-    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](state, PROJECT, paths)
     return state.hexdigest()
 
@@ -91,8 +93,8 @@ def _container_compile():
     (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
     sdk = os.environ['MACOS_SDK']
     cc = '/usr/lib/ccache/clang'
-    ld = str(PROJECT / 'tools/build-support/darwin-ld')
-    signer = '/build/graphics-tools/rcodesign'
+    ld = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+    signer = '/usr/local/bin/rcodesign'
     for name, folder, src_file, frameworks in [
         ('gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
         ('erhai-torch', 'torch', 'erhai-torch.c', ('CoreFoundation', 'IOKit')),
@@ -111,6 +113,8 @@ def _container_compile():
                         'org.erhai.' + name, binary], check=True)
     subprocess.run([sys.executable, PROJECT / 'userland/camera/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/camera-extension/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/usb-shell/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/osk/build.py', work], check=True,
@@ -120,6 +124,8 @@ def _container_compile():
     subprocess.run([sys.executable, PROJECT / 'userland/menubar/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/bt-probe/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/video-service/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     abi_src = PROJECT / 'userland/abi-probe/erhai-abi-probe.c'
     abi_obj = work / 'erhai-abi-probe.o'
@@ -136,25 +142,25 @@ def _container_compile():
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
 
 
-def artifacts(output, inputs, build):
+def artifacts(output, inputs, build, development=False):
     work = output / 'utilities'
     work.mkdir(exist_ok=True)
     root = work / 'install'
     stamp = work / '.utilities-version'
     key = version()
+    needed = REQUIRED if development else REQUIRED_RELEASE
     if (stamp.is_file() and stamp.read_text() == key and (work / 'install.tar').is_file()
-            and all((root / rel).is_file() for rel in REQUIRED)):
+            and all((root / rel).is_file() for rel in needed)):
         return root
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     cache_root = pc['resolve'](inputs)
     if pc['restore_tree'](cache_root, 'utilities', key,
                           [('install', root), ('install.tar', work / 'install.tar')]) is not None:
-        if all((root / rel).is_file() for rel in REQUIRED):
+        if all((root / rel).is_file() for rel in needed):
             stamp.write_text(key)
             return root
         pc['evict'](cache_root, 'utilities', key)
     shutil.rmtree(root, ignore_errors=True)
-    build['ensure_rcodesign'](output, inputs)
     build['graphics_compile'](output, inputs, 'utilities.py', build['container_image'](inputs, output))
     tar_tmp = work / 'install.tar.tmp'
     with tarfile.open(tar_tmp, 'w') as tar:

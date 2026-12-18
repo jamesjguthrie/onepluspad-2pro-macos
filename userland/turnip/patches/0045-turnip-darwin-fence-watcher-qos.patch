@@ -1,14 +1,14 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/UniXNU/UniXNU 9051705b8d56da1faedb04f16baf6c4b7cfc8223 patches/mesa/turnip-darwin-fence-watcher-qos.patch
 Authors: allenwdk <15620209105@163.com>, 2026-12-01
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 and 0044-turnip-darwin-timeline-wait-many.patch: applies unchanged in substance.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 and 0044-turnip-darwin-timeline-wait-many.patch: applies unchanged in substance.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index d49629e..2bef446 100644
+index ecefa96..116a0c4 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -1901,6 +1901,28 @@ darwin_cond_timedwait_mono(pthread_cond_t *cond, pthread_mutex_t *mutex, uint64_
- #endif
+@@ -1880,6 +1880,28 @@ darwin_cond_timedwait_mono(struct u_cnd_monotonic *cond, mtx_t *mutex, uint64_t
+    return u_cnd_monotonic_timedwait(cond, mutex, &deadline);
  }
  
 +/* The watcher releases completion waiters. Preserve the requesting thread's
@@ -36,7 +36,7 @@ index d49629e..2bef446 100644
  static void *
  darwin_fence_watcher_main(void *arg)
  {
-@@ -2124,8 +2146,8 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -2103,8 +2125,8 @@ vk_darwin_timeline_wait_many(struct vk_device *_device, uint32_t wait_count,
              continue;
           }
           if (!retire->fence_watcher_started && !retire->fence_watcher_stop) {

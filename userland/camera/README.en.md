@@ -7,7 +7,7 @@ The AppKit window offers front/rear selection, live frame preview and PNG captur
 
 The clients require Sm8750CameraUserClient ABI 2. Preview follows camera frame delivery without a UI timer duplicating frames; 30 fps requires that rate from the sensor and kernel capture path.
 
-The Linux build environment supplies `CC` (Clang), `LD` (a Mach-O linker), `SDK` (macOS SDK path) and `SIGNER` (rcodesign). Both compilation and linking use arm64e, with authenticated relocations supported by the existing Apple linker socket.
+The Linux build environment supplies `CC` (Clang), `LD` (native `ld64-957.1` Mach-O linker in the build container), `SDK` (macOS SDK path) and `SIGNER` (rcodesign). Both compilation and linking target arm64e.
 
 ```sh
 python3 build.py /path/to/output

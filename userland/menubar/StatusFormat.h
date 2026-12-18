@@ -14,6 +14,39 @@
 enum { kErhaiSparklineCap = 28 };
 
 typedef struct {
+    double width;
+    double scale;
+    bool committed;
+} ErhaiBarLayerState;
+
+/* Returns true when a menu bar refresh must re-rasterize the offscreen CGImage
+ * (initial commit, metric/appearance change, or backing scale change). */
+static inline bool erhai_bar_should_render(const ErhaiBarLayerState *state,
+                                           bool sig_equal,
+                                           bool appearance_equal,
+                                           double scale) {
+    if (!state || !isfinite(scale) || scale < 1.0) return false;
+    return !state->committed || !sig_equal || !appearance_equal || scale != state->scale;
+}
+
+/* Commits the rendered width and scale into *state and reports whether
+ * statusItem.length must change. Steady-state same-width ticks return false so
+ * callers only swap CALayer.contents without triggering an AppKit redraw. */
+static inline bool erhai_bar_commit_needs_resize(ErhaiBarLayerState *state,
+                                                 double new_width_pt,
+                                                 double scale) {
+    if (!state || !isfinite(new_width_pt) || new_width_pt <= 0.0 ||
+        !isfinite(scale) || scale < 1.0) {
+        return false;
+    }
+    bool resize = !state->committed || new_width_pt != state->width;
+    state->width = new_width_pt;
+    state->scale = scale;
+    state->committed = true;
+    return resize;
+}
+
+typedef struct {
     uint16_t msglen;
     uint8_t version;
     uint8_t type;
@@ -248,6 +281,64 @@ static inline const char *erhai_format_uptime_zh(uint64_t seconds, char *buf, si
         snprintf(buf, cap, "%llu 分钟", (unsigned long long)(mins > 0 ? mins : 1ULL));
     }
     return buf;
+}
+
+typedef struct {
+    bool show_card;
+    bool show_linux;
+    bool show_android;
+    double card_height;
+    double linux_x;
+    double linux_y;
+    double linux_w;
+    double android_x;
+    double android_y;
+    double android_w;
+} ErhaiSwitchCardLayout;
+
+static inline ErhaiSwitchCardLayout erhai_compute_switch_layout(bool have_linux,
+                                                                bool have_android,
+                                                                bool has_pending) {
+    ErhaiSwitchCardLayout out;
+    memset(&out, 0, sizeof(out));
+    const double pad_x = 12.0;
+    const double full_w = 312.0;
+    const double half_w = 152.0;
+    const double right_x = 172.0;
+    const double btn_y = has_pending ? 41.0 : 9.0;
+
+    if (!have_linux && !have_android) {
+        if (!has_pending) {
+            return out;
+        }
+        out.show_card = true;
+        out.card_height = 40.0;
+        return out;
+    }
+
+    out.show_card = true;
+    out.card_height = has_pending ? 80.0 : 48.0;
+    if (have_linux && have_android) {
+        out.show_linux = true;
+        out.linux_x = pad_x;
+        out.linux_y = btn_y;
+        out.linux_w = half_w;
+        out.show_android = true;
+        out.android_x = right_x;
+        out.android_y = btn_y;
+        out.android_w = half_w;
+    } else if (have_linux) {
+        out.show_linux = true;
+        out.linux_x = pad_x;
+        out.linux_y = btn_y;
+        out.linux_w = full_w;
+    } else {
+        out.show_android = true;
+        out.android_x = pad_x;
+        out.android_y = btn_y;
+        out.android_w = full_w;
+    }
+    return out;
 }
 
 #endif /* ERHAI_MENUBAR_STATUS_FORMAT_H */

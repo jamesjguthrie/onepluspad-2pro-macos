@@ -15,8 +15,8 @@ AUDIO = PROJECT / 'drivers/soc/audio'
 ADSP = PROJECT / 'drivers/soc/adsp'
 CAPTURE = PROJECT / 'drivers/soc/audio-input'
 LOCK = PROJECT / 'pins/audio.lock.toml'
-KERNEL_BUILD_KEYS = ('builder', 'container', 'cltools', 'kdk', 'sdk', 'mac_sdk',
-                     'display_reference', 'desktop_collection', 'mac17j_segments')
+KERNEL_BUILD_KEYS = ('builder', 'container', 'kdk', 'sdk', 'mac_sdk',
+                     'desktop_collection', 'mac17j_segments')
 DRIVER_GROUP_FUNCTIONS = {
     'display-abi': ('display_abi',),
     'gpu': ('graphics', 'compile_graphics'),
@@ -91,42 +91,41 @@ def is_kernel_abi_patch(patch_path):
 def hash_kernel_abi_patches(digest, project=None):
     """Hash XNU patches that can affect exported headers or kext ABI, skipping .c-only bsd/ patches."""
     project = project or PROJECT
+    pc = runpy.run_path(str(project / 'tools/build-support/product_cache.py'))
     root = project / 'kernel/patches/xnu-12377.121.6'
     abi_patches = {p.relative_to(root).as_posix(): p
-                   for p in sorted(root.rglob('*.patch')) if is_kernel_abi_patch(p)}
+                   for p in pc['sources'](root, '*.patch') if is_kernel_abi_patch(p)}
     series_abi = [e for line in (root / 'series').read_text(encoding='utf-8').splitlines()
                   if (e := line.strip()) and not e.startswith('#') and e in abi_patches]
     digest.update(b'series-abi\0' + '\n'.join(series_abi).encode('utf-8') + b'\0')
-    pc = runpy.run_path(str(project / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](digest, project, [abi_patches[k] for k in sorted(abi_patches)])
 
 
 def compiler_inputs(group=None):
     # Every native kext compiles against the XNU kernel ABI/recipes, the pinned native glue,
-    # the macOS/iOS SDK headers, the display reference ABI, and shared driver headers.
+    # the macOS/iOS SDK headers, the desktop collection display ABI, and shared driver headers.
     pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
     meta = {k: pin[k] for k in KERNEL_BUILD_KEYS}
     digest = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     paths = [
         PROJECT / 'pins/kernel.lock.toml',
         PROJECT / 'tools/build-support/kernel.py',
         PROJECT / 'tools/build-support/kdk-headers.py',
-        PROJECT / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
         PROJECT / 'tools/xnu-tree',
-        *sorted((PROJECT / 'drivers/common/include').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/irq').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/smmu').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/scm').glob('*.*')),
-        *sorted((PROJECT / 'drivers/common/mdt').glob('*.*')),
-        *sorted((PROJECT / 'drivers/common/fat').glob('*.*')),
-        *sorted((PROJECT / 'drivers/common/rpmh').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/hid').glob('*.h')),
+        *pc['sources'](PROJECT / 'drivers/common/include', '*.h', recursive=False),
+        *pc['sources'](PROJECT / 'drivers/common/irq', '*.h', recursive=False),
+        *pc['sources'](PROJECT / 'drivers/common/smmu', '*.h', recursive=False),
+        *pc['sources'](PROJECT / 'drivers/common/scm', '*.*', recursive=False),
+        *pc['sources'](PROJECT / 'drivers/common/mdt', '*.*', recursive=False),
+        *pc['sources'](PROJECT / 'drivers/common/fat', '*.*', recursive=False),
+        *pc['sources'](PROJECT / 'drivers/common/rpmh', '*.h', recursive=False),
+        *pc['sources'](PROJECT / 'drivers/common/hid', '*.h', recursive=False),
         PROJECT / 'drivers/common/kext/NativeKextGlue.cpp',
-        *sorted((PROJECT / 'drivers/common/log').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/privilege').glob('*.h')),
+        *pc['sources'](PROJECT / 'drivers/common/log', '*.h', recursive=False),
+        *pc['sources'](PROJECT / 'drivers/common/privilege', '*.h', recursive=False),
         PROJECT / 'drivers/common/network/include',
     ]
-    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](digest, PROJECT, paths)
     digest.update(b'drivers.py\0' + drivers_py_digest(group) + b'\0')
     hash_kernel_abi_patches(digest, PROJECT)
@@ -140,8 +139,9 @@ def version():
     files = [LOCK, Path(__file__), PROJECT/'firmware/vendor/erhai/audio/aw88261_acf.bin',
              PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h']
     power = PROJECT/'drivers/soc/power'
+    sources = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))['sources']
     for folder in (AUDIO, ADSP, CAPTURE, PROJECT/'drivers/soc/audio-output', power/'Sm8750Power'):
-        files.extend(sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml')))
+        files.extend(p for p in sources(folder) if p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml'))
     for path in files:
         digest.update(path.read_bytes())
     return digest.hexdigest()

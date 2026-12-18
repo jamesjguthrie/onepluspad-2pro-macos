@@ -1,14 +1,14 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 8789b8d36e85a3fe543446b911ef338598319ebf patches/mesa/turnip-darwin-check-ibs.patch
 Authors: HuJK, 2026-11-06
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 and this series: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 and this series: applies unchanged.
 
 TU_DARWIN_CHECK_IBS=1 checks, before a submission goes, that every GPU address the command processor will follow
 (indirect buffers, draw state groups, index buffers, indirect arguments and counts, three levels deep) lies in a live BO,
 and logs what does not with the BOs either side; 2 also refuses the submission. Off unless set.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 2d63b76..17dac6e 100644
+index 8e80a4e..7ce3168 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -41,6 +41,145 @@ static_assert(NativeAdrenoAbiMaxBuffers == 128, "Native Adreno submit limit");
@@ -211,7 +211,7 @@ index 2d63b76..17dac6e 100644
  }
  
  static void
-@@ -1788,6 +1946,9 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -1780,6 +1938,9 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     struct tu_darwin_queue_submit *submit = (struct tu_darwin_queue_submit *)_submit;
     struct tu_device *dev = queue->device;
  

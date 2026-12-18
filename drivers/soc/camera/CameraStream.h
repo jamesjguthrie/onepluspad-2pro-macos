@@ -27,6 +27,7 @@ struct StreamOptions {
   // at most, aeSettle frames after each change before its sample (the sensors apply a new exposure a frame or two later).
   bool ae = true;
   unsigned aeTarget = 160, aeSteps = 8, aeSettle = 2;
+  unsigned antiBandingHz = 0;     // AC-mains flicker suppression for live AE (0: off, 50: 10 ms, 60: 8.33 ms)
 };
 
 // One exposure-loop sample: rows in pairs (all four Bayer positions) spread over the frame.
@@ -98,13 +99,32 @@ inline AeVerdict aeRule(const AeStep &s, const AeStep *prev, uint64_t ev, uint64
   next = n;
   return AeVerdict::none;
 }
+// Exposure lines per AC-mains flicker half-period (100 Hz for 50 Hz mains, 120 Hz for 60 Hz mains)
+// given sensor VTS and measured frame period `frameUs` in microseconds.
+inline uint32_t aeBandLines(uint32_t vts, uint32_t frameUs, unsigned mainsHz)
+{
+  if (!vts || !frameUs || (mainsHz != 50 && mainsHz != 60)) return 0;
+  const uint64_t den = uint64_t(frameUs) * mainsHz;
+  return uint32_t((uint64_t(vts) * 500000ull + den / 2) / den);
+}
 // Exposure x gain as the two controls: the exposure first (as long as the frame allows, at the lowest gain), then the gain.
-inline bool aeSplit(const ExposureFacts &f, uint32_t eMax, uint64_t ev, uint32_t &e, uint32_t &g)
+// When `bandLines` is non-zero and exposure is near or above one flicker period, exposure snaps to an integer multiple of
+// `bandLines` and analogue gain absorbs the remainder so rolling-shutter scanlines integrate equal mains cycles.
+inline bool aeSplit(const ExposureFacts &f, uint32_t eMax, uint64_t ev, uint32_t &e, uint32_t &g,
+                    uint32_t bandLines = 0)
 {
   if (!f.gMin || f.gMax < f.gMin || !f.eMin || eMax < f.eMin) return false;
   uint64_t x = ev / f.gMin;
   if (x > eMax) x = eMax;
   if (x < f.eMin) x = f.eMin;
+  if (bandLines && bandLines <= eMax) {
+    if (x >= bandLines) {
+      const uint64_t q = (x / bandLines) * bandLines;
+      if (q >= f.eMin) x = q;
+    } else if (x * 6 >= uint64_t(bandLines) * 5) {
+      x = bandLines;
+    }
+  }
   uint64_t y = ev / x + (ev % x >= (x + 1) / 2);
   if (y < f.gMin) y = f.gMin;
   if (y > f.gMax) y = f.gMax;
@@ -145,43 +165,20 @@ inline const char *streamFailureName(StreamFailure f)
   return "?";
 }
 
-// The owner's buffer: contiguous, 2 MiB aligned, a cacheable kernel view; with `tables`, two more 4 KiB pages (contiguous) for the
-// window's level-1 and level-2 tables.
+// The owner's buffer: non-contiguous 4 KiB physical pages mapped into a virtually contiguous cacheable kernel view;
+// with `tables`, L1 + L2 + L3 4 KiB table pages covering the arena.
 struct Dma {
-  uint64_t pa = 0, bytes = 0;
+  uint64_t pa = 0, bytes = 0;                     // pa: first 4 KiB page PA (for diagnostics/logging)
   uint8_t *cpu = nullptr;
-  uint64_t tablePa = 0;
-  uint64_t *tables = nullptr;
+  uint64_t *pagePas = nullptr;                    // pageCount physical 4 KiB addresses of the frame buffer
+  uint32_t pageCount = 0;
+  uint64_t tablePa = 0;                           // L1 table page PA (TTBR0)
+  uint64_t *tables = nullptr;                     // tablePages x 512 descriptors (L1, L2, L3...)
+  uint64_t tablePagePa[iova::kMaxTablePages] = {};
+  unsigned tablePages = 0;
+  uint64_t tableBytes = 0;
   void *cookie = nullptr;
-};
-
-// Non-owning lease of an early allocation. Only the sequence's safe dmaFree()
-// point may return it: a failed stop/window release must keep it pinned/busy.
-// A smaller sensor maps only its requested extent, never the spare capacity.
-class DmaReserve {
- public:
-  void install(const Dma &d) { backing_ = d; }
-  bool ready() const { return backing_.cookie != nullptr; }
-  bool busy() const { return busy_; }
-  bool take(uint64_t bytes, bool tables, Dma &d)
-  {
-    if (!ready() || busy_ || !bytes || bytes > backing_.bytes || (tables && !backing_.tables)) return false;
-    d = backing_;
-    d.bytes = bytes;
-    busy_ = true;
-    return true;
-  }
-  bool giveBack(Dma &d)
-  {
-    if (!busy_ || d.cookie != backing_.cookie || d.cpu != backing_.cpu || d.pa != backing_.pa) return false;
-    busy_ = false;
-    d = Dma();
-    return true;
-  }
-
- private:
-  Dma backing_;
-  bool busy_ = false;
+  void *tableCookie = nullptr;
 };
 
 struct ChannelStats {
@@ -264,35 +261,47 @@ struct FrameLayout {
   uint32_t packed = 0, stride = 0, payload = 0, arena = 0;
 };
 
-inline bool frameLayout(uint32_t width, uint32_t height, FrameLayout &layout)
+constexpr bool frameLayout(uint32_t width, uint32_t height, FrameLayout &layout)
 {
   layout = {};
   if (!width || (width & 3u) || !height) return false;
-  constexpr uint32_t limit = iova::kWindowEnd - kIovaWindowBase, guard = 256u << 10;
+  constexpr uint32_t limit = kMaxCameraArenaBytes, guard = 256u << 10;
   const uint64_t packed = uint64_t(width / 4) * 5, stride = (packed + 15) & ~15ull;
   if (stride > (limit - guard) / height) return false;
   const uint32_t payload = uint32_t(stride * height);
   const uint32_t arena = (payload + guard + kIovaBlockBytes - 1) & ~(kIovaBlockBytes - 1);
+  if (arena > limit) return false;
   layout = {uint32_t(packed), uint32_t(stride), payload, arena};
   return true;
 }
 
+constexpr bool largestModeFillsArena()
+{
+  bool filled = false;
+  for (const CameraTableMode &m : kCameraTableModes) {
+    FrameLayout f;
+    if (!frameLayout(m.width, m.height, f)) return false;
+    filled = filled || f.arena == kMaxCameraArenaBytes;
+  }
+  return filled;
+}
+static_assert(largestModeFillsArena(), "kMaxCameraArenaBytes is not the largest camera mode's arena");
+
 // Two live targets in one window, each a frame and a guard: A at 0, its guard up to `second` (4 KiB aligned), B at `second`, its
-// guard up to `arena` (2 MiB aligned). The same 256 KiB guard minimum as frameLayout; an arena over kLiveArenaCap (the early
-// reserve) does not fit.
+// guard up to `arena` (2 MiB aligned). The same 256 KiB guard minimum as frameLayout; a pair takes no more than the largest frame,
+// so a full readout has one target.
 struct PairLayout {
   uint32_t payload = 0, second = 0, arena = 0;
 };
-constexpr uint32_t kLiveArenaCap = 16u << 20;   // Sm8750Camera.cpp: the early DMA reserve (kRawCap)
 inline bool pairLayout(uint32_t width, uint32_t height, PairLayout &p)
 {
   p = {};
   FrameLayout f;
   if (!frameLayout(width, height, f)) return false;
-  constexpr uint32_t guard = 256u << 10, limit = iova::kWindowEnd - kIovaWindowBase;
+  constexpr uint32_t guard = 256u << 10;
   const uint64_t second = (uint64_t(f.payload) + guard + 4095u) & ~uint64_t(4095);
   const uint64_t arena = (second + f.payload + guard + kIovaBlockBytes - 1) & ~uint64_t(kIovaBlockBytes - 1);
-  if (arena > kLiveArenaCap || arena > limit) return false;
+  if (arena > kMaxCameraArenaBytes) return false;
   p = {f.payload, uint32_t(second), uint32_t(arena)};
   return true;
 }
@@ -463,6 +472,7 @@ class Stream {
     renew(u_);
     renew(d_);
     renew(plan_);
+    renew(window_);
     rup_ = 0;
     wmEver_ = false;
     mode_ = nullptr;
@@ -763,7 +773,7 @@ class Stream {
                   plan_.route == Route::bypass ? "RAW DMA requires a bounded translating window" : plan_.why);
     if (stopHere(kStepL3Smmu)) return false;
 
-    ops.step(kStepL3Memory, "the frame buffer (stride x height + a guard, 2 MiB aligned), filled, cleaned to the PoC; the window applied");
+    ops.step(kStepL3Memory, "the frame buffer (stride x height + a guard, 4 KiB L3 pages), filled, cleaned to the PoC; the window applied");
     FrameLayout layout;
     if (!frameLayout(r_.width, r_.height, layout))
       return fail(kStepL3Memory, StreamFailure::memory, "the mode does not fit the guarded RAW10 window");
@@ -779,14 +789,14 @@ class Stream {
     r_.liveTargets = opt.live ? targets_ : 0;
     if (!ops.dmaAlloc(r_.bytes, true, d_)) return fail(kStepL3Memory, StreamFailure::memory);
     u_.dma = true;
-    if (!d_.cpu || !d_.pa || (d_.pa & (kIovaBlockBytes - 1)) || d_.bytes < r_.bytes ||
-        !iova::fitsPhysical(d_.pa, d_.bytes, kWmAddressLimit) ||
-        !d_.tables || !d_.tablePa || (d_.tablePa & 0xfffu))
+    const uint32_t needPages = uint32_t(r_.bytes / kIovaPageBytes);
+    const unsigned needTablePages = iova::tablePagesForRange(kIovaWindowBase, uint32_t(r_.bytes));
+    if (!d_.cpu || !d_.pagePas || d_.pageCount < needPages || d_.bytes < r_.bytes ||
+        !d_.tables || !d_.tablePa || (d_.tablePa & 0xfffu) || d_.tablePages < needTablePages ||
+        d_.tableBytes < uint64_t(needTablePages) * kIovaPageBytes)
       return fail(kStepL3Memory, StreamFailure::memory, "invalid DMA allocation");
     const uint64_t paLimit = 1ull << iova::kPaBits[plan_.window.pasize];
-    if (!iova::fitsPhysical(d_.pa, r_.bytes, paLimit) || !iova::fitsPhysical(d_.tablePa, iova::kTableBytes, paLimit))
-      return fail(kStepL3Memory, StreamFailure::memory, "DMA allocation outside the SMMU output size");
-    r_.pa = d_.pa;
+    r_.pa = d_.pagePas[0];
     target_[0].cpu = d_.cpu;
     if (targets_ == 2) {
       target_[1].cpu = d_.cpu + second_;
@@ -800,15 +810,21 @@ class Stream {
     }
     ops.cacheClean(d_.cpu, r_.bytes);
     {
-      iova::Window w;
-      if (!iova::buildWindow(w, d_.tables, d_.tables + 512, d_.tablePa, d_.pa, uint32_t(r_.bytes), kIovaWindowBase) ||
-          iova::translate(w, kIovaWindowBase) != d_.pa || iova::translate(w, kIovaWindowBase + r_.bytes - 1) != d_.pa + r_.bytes - 1 ||
-          iova::translate(w, kIovaWindowBase + r_.bytes) != 0)
+      if (!iova::buildPageWindow(window_, d_.tables, d_.tablePagePa, d_.tablePages, d_.pagePas, needPages,
+                                 kIovaWindowBase, paLimit))
         return fail(kStepL3Memory, StreamFailure::smmu, "the window's table does not translate the buffer");
-      ops.cacheClean(d_.tables, iova::kTableBytes);
+      for (uint32_t i = 0; i < needPages; ++i) {
+        if (iova::translate(window_, uint64_t(kIovaWindowBase) + uint64_t(i) * kIovaPageBytes) != d_.pagePas[i])
+          return fail(kStepL3Memory, StreamFailure::smmu, "the window's table does not translate every page");
+      }
+      if (iova::translate(window_, kIovaWindowBase - kIovaPageBytes) != 0 ||
+          iova::translate(window_, kIovaWindowBase + r_.bytes - 1) != d_.pagePas[needPages - 1] + (kIovaPageBytes - 1) ||
+          iova::translate(window_, kIovaWindowBase + r_.bytes) != 0)
+        return fail(kStepL3Memory, StreamFailure::smmu, "the window's guard bounds failed");
+      ops.cacheClean(d_.tables, d_.tableBytes);
       u_.route = true;
       unsigned spins = 0;
-      const char *e = iova::apply(plan_.window, kCamStream, d_.tablePa, [this](uint32_t off) { return ops.rd(kSmmu + off); },
+      const char *e = iova::apply(plan_.window, kCamStream, window_.tablePa, [this](uint32_t off) { return ops.rd(kSmmu + off); },
                                   [this](uint32_t off, uint32_t v) { put(kSmmu + off, v, "SMMU: the window"); },
                                   [this, &spins]() {
                                     ops.udelay(1);
@@ -922,17 +938,28 @@ class Stream {
       return true;
     }
     if (ops.rd(p + kTaycanUserCtl) & (1u << 25)) return fail(kStepL3Pll, StreamFailure::pll, "PLL0 in FSM vote mode");
-    put(p + kTaycanL, kPll0LVal, "PLL0 L_VAL: 0x3e, CAL_L 0x44");
-    put(p + kTaycanAlpha, kPll0Alpha, "PLL0 ALPHA: 0x8000 (1200 MHz)");
-    put(p + kTaycanConfigCtl, kPll0ConfigCtl, "PLL0 CONFIG_CTL");
-    put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "PLL0 CONFIG_CTL_U");
-    put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "PLL0 CONFIG_CTL_U1");
-    put(p + kTaycanUserCtl, kPll0UserCtl, "PLL0 USER_CTL: even /2, odd /3");
-    put(p + kTaycanUserCtlU, kPll0UserCtlU, "PLL0 USER_CTL_U");
-    put(p, ops.rd(p) & ~kPllOutctrl, "PLL0 MODE: OUTCTRL off");
-    put(p + kPllOpmode, 0, "PLL0 OPMODE: standby");
-    put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
-    u_.pllConfigured = true;
+    // Match Linux camcc-sm8750.c / clk_lucid_evo_pll_configure: configure once, never rewrite while RESET_N is high on standby reopen.
+    const bool configured = (mode & kPllResetN) && !(mode & kPllOutctrl) && !(opmode & 1u) &&
+                            ops.rd(p + kTaycanL) == kPll0LVal && ops.rd(p + kTaycanAlpha) == kPll0Alpha &&
+                            ops.rd(p + kTaycanConfigCtl) == kPll0ConfigCtl &&
+                            ops.rd(p + kTaycanConfigCtlU) == kPll0ConfigCtlU &&
+                            ops.rd(p + kTaycanConfigCtlU1) == kPll0ConfigCtlU1 &&
+                            (ops.rd(p + kTaycanUserCtl) & ~kPllOutputs) == kPll0UserCtl &&
+                            ops.rd(p + kTaycanUserCtlU) == kPll0UserCtlU;
+    if (!configured) {
+      if (mode & (kPllResetN | kPllOutctrl)) put(p, mode & ~(kPllResetN | kPllOutctrl), "PLL0 MODE: assert reset before configure");
+      put(p + kTaycanL, kPll0LVal, "PLL0 L_VAL: 0x3e, CAL_L 0x44");
+      put(p + kTaycanAlpha, kPll0Alpha, "PLL0 ALPHA: 0x8000 (1200 MHz)");
+      put(p + kTaycanConfigCtl, kPll0ConfigCtl, "PLL0 CONFIG_CTL");
+      put(p + kTaycanConfigCtlU, kPll0ConfigCtlU, "PLL0 CONFIG_CTL_U");
+      put(p + kTaycanConfigCtlU1, kPll0ConfigCtlU1, "PLL0 CONFIG_CTL_U1");
+      put(p + kTaycanUserCtl, kPll0UserCtl, "PLL0 USER_CTL: even /2, odd /3");
+      put(p + kTaycanUserCtlU, kPll0UserCtlU, "PLL0 USER_CTL_U");
+      put(p, ops.rd(p) & ~kPllOutctrl, "PLL0 MODE: OUTCTRL off");
+      put(p + kPllOpmode, 0, "PLL0 OPMODE: standby");
+      put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
+      u_.pllConfigured = true;
+    }
     u_.pll = true;
     put(p, ops.rd(p) | kPllResetN, "PLL0 MODE: RESET_N");
     put(p + kPllOpmode, 1, "PLL0 OPMODE: run");
@@ -1114,12 +1141,20 @@ class Stream {
     AeStep current, previous;
     bool havePrevious = false;
     unsigned nextAe = 1;
+    uint64_t firstBufUs = 0;
+    uint64_t firstSeq = 0;
+    uint32_t liveBand = 0;
+    unsigned bandStage = 0;   // 0: unlatched, 1: quick latch (>=6 frames), 2: final latch (>=30 frames)
     ops.note("abi2 live %s mode %ux%u RAW10 stride %u targets=%u", f_->name, r_.width, r_.height,
              r_.frameBytes / r_.height, targets_);
     while (waitFrame(true)) {
       // BUF_DONE consumed the queued address. One target: it stays unarmed during cache synchronization, copy and AE sampling.
       // Two: waitFrame armed the other one already; this one (done_) is the CPU's until the loop comes round again.
       if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) break;
+      if (!firstBufUs && r_.bufDone == 1) {
+        firstBufUs = last_;
+        firstSeq = sequence_;
+      }
       if (opt.liveDiagnostics && r_.bufDone <= 20) traceLiveFrame();
       if (opt.liveProbeFrames) {
         if (r_.bufDone >= opt.liveProbeFrames) break;
@@ -1138,14 +1173,37 @@ class Stream {
         current.gain = r_.gain;
         aeSample(current);
         const auto &f = xf();
+        const uint32_t vts = mode_ ? (rear_ ? mode_->b : mode_->c) : 0;
+        if (opt.antiBandingHz && firstBufUs && r_.bufDone > 1 && last_ > firstBufUs) {
+          const uint64_t spanFrames = (sequence_ > firstSeq) ? (sequence_ - firstSeq) : uint64_t(r_.bufDone - 1);
+          const unsigned wantStage = spanFrames >= 30 ? 2u : spanFrames >= 6 ? 1u : 0u;
+          if (wantStage > bandStage) {
+            const uint64_t frameUs64 = (last_ - firstBufUs) / spanFrames;
+            if (frameUs64 >= 15000 && frameUs64 <= 60000) {
+              const uint32_t frameUs = uint32_t(frameUs64);
+              liveBand = aeBandLines(vts, frameUs, opt.antiBandingHz);
+              if (rear_ && (liveBand & 1u)) liveBand = (liveBand + 1u) & ~1u;
+              bandStage = wantStage;
+              ops.note("abi2 live anti-banding stage=%u %uHz span=%llu frameUs=%u band=%u",
+                       bandStage, opt.antiBandingHz, (unsigned long long)spanFrames, frameUs, liveBand);
+            }
+          }
+        }
+        const uint32_t band = liveBand;
+        const uint32_t eCap =
+            (band && eMax() >= band && (eMax() / band) * band >= f.eMin) ? (eMax() / band) * band : eMax();
         uint64_t ev = uint64_t(current.exposure) * current.gain, next = ev;
         const uint64_t prevEv = uint64_t(previous.exposure) * previous.gain;
         r_.aeVerdict = aeRule(current, havePrevious ? &previous : nullptr, ev, prevEv, uint64_t(f.eMin) * f.gMin,
-                              uint64_t(eMax()) * f.gMax, opt.aeTarget, next);
+                              uint64_t(eCap) * f.gMax, opt.aeTarget, next);
         ++r_.aeCount;
-        if (r_.aeVerdict == AeVerdict::none) {
+        const bool needSnap = band && band <= eCap &&
+                              (current.exposure >= band || uint64_t(current.exposure) * 6 >= uint64_t(band) * 5) &&
+                              (current.exposure % band) != 0;
+        if (r_.aeVerdict == AeVerdict::none || needSnap) {
           uint32_t e, g;
-          if (!aeSplit(f, eMax(), next, e, g) || !aeApply(e, g)) {
+          if (!aeSplit(f, eCap, next, e, g, band) ||
+              ((e != current.exposure || g != current.gain) && !aeApply(e, g))) {
             fail(kStepL3Stream, StreamFailure::table, "continuous exposure control failed");
             break;
           }
@@ -1577,6 +1635,7 @@ class Stream {
   StreamUndo u_;
   Dma d_;
   RoutePlan plan_;
+  iova::Window window_;
   uint32_t rup_ = 0;
   bool wmEver_ = false;
   bool rear_ = true;

@@ -3,139 +3,205 @@
 
 [中文](ARCHITECTURE.md)
 
+This page explains how it works: how the tablet gets from its stock bootloaders to the macOS desktop, why the build and the installation on the computer work the way they do, and where the code lives. For the procedures, see [Installation, upgrades and recovery](INSTALL.en.md) and [Building](BUILD.en.md).
+
 ```text
-Linux host
-│  Inputs: macOS, SDKs and KDK obtained from Apple, plus this repository
+Computer (x86_64 Linux)
+│  Inputs: members of Apple's macOS 27.3 (26C62) restore image from Apple's servers;
+│          plus the Release's prebuilt archives in prebuilt mode, or SDKs, KDK and this repository's source
 │
-├─▶ tools/build    builds the bundle (personal use only, not redistributable)
-└─▶ tools/install  writes the macOS partitions over USB
+├─▶ tools/build    assembles the bundle locally (for your own use; not distributable)
+└─▶ tools/install  writes it to the tablet over USB
                        │
                        ▼
-OnePlus Pad 2 Pro starts
-│  Stock bootloaders (XBL → ABL, unlocked, unmodified); the stock Gunyah hypervisor stays at EL2
+OnePlus Pad 2 Pro
+│  Stock bootloaders XBL → ABL (unlocked, unmodified); the stock Gunyah hypervisor stays at EL2
 │
-└─▶ boot_a Stage 0
-     ├─▶ Stock Android kernel (layouts with Android, via request or charger/recovery mode)
-     └─▶ Board UEFI → UniXNU boot menu on macos_esp (UniXNU.efi)
-          ├─▶ Ubuntu: loads kernel from linux_rootfs via Ext4Dxe with live FDT transplant
-          └─▶ macOS: DarwinBoot reads BOOT.BIN from the ESP
-               └─▶ XNU kernel: Apple's open-source kernel plus this project's patches, at EL1
-                    └─▶ Native drivers: display, GPU, storage, touch, stylus, keyboard, Wi‑Fi, audio, sensors, power, cameras
-                         └─▶ macOS desktop
-
-Partitions: Android (16 GiB) │ Linux (optional) │ macOS: ESP · NVRAM · system disk
+└─▶ boot_a: Stage 0
+     ├─▶ stock Android kernel (layouts with Android: charging, recovery, or Android chosen)
+     └─▶ board UEFI → UniXNU boot menu on macos_esp
+          ├─▶ Ubuntu: Ext4Dxe reads /boot/erhai from linux_rootfs
+          └─▶ macOS: DarwinLoader reads EFI/DARWIN/BOOT.BIN, computes the memory map, hands over the Apple device tree
+               └─▶ XNU (EL1, 4 KiB pages) + the kept Apple kernel extensions + this project's drivers
+                    └─▶ macOS desktop (system disk on the macos partition)
 ```
 
-## Repository layout and where changes go
+## Boot chain
 
-The stock boot chain (XBL / TZ / Gunyah → unlocked ABL) stays unmodified; Gunyah stays at EL2, so this system runs a 4 KiB-page XNU kernel built from published source at EL1. Each layer and type of change belongs in one place:
+On a Mac, iBoot hands the kernel, the device tree, the memory information and the trust cache to XNU. This tablet has no iBoot and its stock bootloaders cannot be changed, so the boot chain is split into stages, each doing only what its layer has to.
 
-| Layer / change | Location | Boundary and notes |
-| --- | --- | --- |
-| Board UEFI and boot menu | `firmware/` | Board UEFI patches and the `UniXNU.efi` boot manager; stock XBL/TZ/Gunyah/ABL are untouched |
-| Bootloader and device tree | `boot/` | Stage 0, DarwinBoot and Apple device-tree generation from board parameters |
-| Board parameters | `boards/<board>/board.toml` | Single source of truth for fixed addresses, GPIOs, buses, voltages and timings; never constants in shared code |
-| XNU kernel (EL1, 4 KiB pages) | `kernel/patches/<xnu version>/` | One topic-named patch per change; order comes solely from `series` |
-| SoC drivers and shared infrastructure | `drivers/soc/`, `drivers/common/` | `drivers/soc/` depends only on SM8750; cross-driver shared helpers live in `drivers/common/` |
-| Board-specific device drivers | `drivers/board/<board>/` | Drivers for parts present on one board only |
-| macOS userland and project image | `userland/`, `image/` | Userland tools, graphics stack patches and the read-only project overlay image |
-| External inputs and host tooling | `pins/`, `tools/` | New external inputs go in `pins/` with URL, version and SHA-256; build, install and check scripts live in `tools/` |
+### Stage 0
 
-Hardware addresses, timings and power sequences follow this tablet's mainline Linux drivers and device tree as readable specifications, without carrying over vendor or Android software limits.
+The stock ABL only boots an Android boot image from `boot_a`. Stage 0 is a small piece of code inside that image; ABL starts it as the kernel, and it decides where to go:
 
-## Five-plane modular architecture
+- layouts with Android: the installer uses `tools/boot-hook.py --android` to attach Stage 0 and the board UEFI to the stock Android v4 kernel, which stays unchanged behind them. When the device tree's boot mode is charging or recovery, Stage 0 jumps straight back to the stock kernel;
+- layouts without Android: `tools/boot-hook.py --no-android` builds an image with only Stage 0 and the board UEFI;
+- otherwise, Stage 0 reads the one-time boot request and the boot guard counters kept across resets in the PMIC's SDAM2, reads the volume keys, leaves the result in a block of retained memory for UEFI and starts the board UEFI. A request for Android makes Stage 0 jump back to the stock kernel.
 
-The kernel, drivers, and userland integration are organized into five modular planes with one-way dependencies and explicit contracts:
+The image is sealed with an AVB footer to the size of `boot_a`. This tablet's ABL refuses `fastboot boot` when `boot_a` has no AVB footer, so `boot_a` must never be erased. Stage 0's board addresses are filled into its parameter block by `tools/boot-hook.py` from `boards/erhai/board.toml`, not hard-coded.
 
-| Plane | Scope | Core contract and invariants |
-| --- | --- | --- |
-| Plane 1: Board Contract & Boot Handoff | `boards/<board>/board.toml`, `boot/`, `firmware/` | `board.toml` is the single source of truth for addresses, GPIOs, buses, voltages, and timings; Stage 0, the PMIC SDAM2 cross-reset mailbox, board UEFI / `UniXNU.efi`, and `DarwinBoot` synthesize the Apple Device Tree and hand off to EL1 while leaving stock XBL/TZ/Gunyah/ABL untouched |
-| Plane 2: Kernel Core & Darwin 26 ABI Boundary | `kernel/patches/<xnu version>/` | EL1 4 KiB-page XNU patch series (bijective with `series`); full Darwin 26 / macOS 27.3 syscall, descriptor, and IOKit KPI/vtable parity; callers are authenticated strictly by UID or entitlement, never by process name or blanket sandbox grants |
-| Plane 3: SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane | `drivers/common/`, `drivers/soc/{thermal,power,adsp}/`, `kernel/` | Unified RPMh active/sleep TCS cache, PDC wakeup routing, LLCC and stage-1 SMMU isolation; runqueue/QoS-driven CPU/GMU DVFS, closed-loop junction/skin thermal control bridged to macOS thermal notifications, SUPERVOOC/PPS dual-pump charging with bounded idle latency holds, and `s2idle` rail collapse |
-| Plane 4: Unified Graphics, Display & Media Pipeline | `drivers/soc/{gpu,display,dp,video,camera}/`, `userland/{turnip,metal}/` | Built around four explicit primitives: `FenceTimeline` (monotonic 64-bit fence retirement, read-only shared memstore, and IRQ wakeups with no untimed driver `assert_wait`), `SwapChain` (hardware VSync, multi-pipe DPU scanout, and HiDPI scaling), `GpuVm` (coherent stage-1 SMMU virtual memory and deterministic capacity reclamation), and `ZeroCopySurface` (direct `IOSurface` sharing across Adreno 830 / Turnip / Metal, DPU, and Iris VPU 3.5 VideoToolbox) |
-| Plane 5: Stock Userland Integration & Zero-Modification Policy | `image/`, `userland/` | The Apple System volume in the system disk on `macos` stays unmodified and read-only (only its volume group field is written); all project frameworks, daemons, firmware files, and signed utilities ship exclusively in the read-only Project overlay image and trust cache inside `BOOT.BIN`, integrating with stock macOS services through standard OS contracts |
+### Board UEFI and boot menu
 
-### De-patchification rule
+The board UEFI gives the boot menu and DarwinLoader a standard environment: UFS reads, FAT reads and writes, display and keys. It finds `macos_esp` by GPT type and name and starts `EFI/UniXNU/UniXNU.efi` on it, falling back to the previous version, `UniXNU.prev.efi`.
 
-All drivers under `drivers/` are direct in-tree C/C++ sources rather than `.patch` stacks against external driver repositories, and the kernel-collection linker scripts live in-tree under `tools/build-support/kc/`. The few remaining imported upstream subtrees (`drivers/common/crypto/`, `image/apfs-tools/`, `userland/metal/NativeMetal/`, and `userland/metal/macOS-DroidVM/`) record their origin commit in a root `ORIGIN.toml`, are edited directly in-tree, and track upstream updates via `tools/upstream-diff`. Large third-party repositories (`metal2vulkan` and `Mesa`) remain out of tree and are patched through `userland/metal/patches/` and `userland/turnip/patches/` ordered strictly by `series`. All new state machines, protocols, hardware control logic, and policies must be written as standalone C/C++ headers or translation units under `drivers/` and covered by `-Wall -Wextra -Werror` `ASan+UBSan` host unit tests registered in `tests/host-tests.toml`.
+UniXNU is a bilingual (Chinese/English) boot menu that works by touch and with the keys. It reads the systems, the default and the countdown from `EFI/UniXNU/unixnu.toml`:
 
-## Boot modes
+- macOS: hands over to DarwinLoader with the payload `EFI/DARWIN/BOOT.BIN`;
+- Ubuntu: reads the kernel, initrd, device tree and command line in `/boot/erhai/` on `linux_rootfs` through `Ext4Dxe.efi`, carries the calibration data and memory information over from ABL's live device tree, and starts the kernel through its EFI stub;
+- Android: records a one-time request and resets, and Stage 0 enters the stock kernel.
 
-| Mode | Entry | Use |
-| --- | --- | --- |
-| Temporary boot | `fastboot boot` from a computer | Development and testing; no boot partition is written |
-| Single boot (`macos`) | Stage 0 + UEFI entry from `tools/boot-hook.py --no-android` in `boot_a` | Starts macOS by default; hold a Volume key at power-on to open the UniXNU menu |
-| Multi-boot (`android-macos`, `linux-macos`, `android-linux-macos`) | Stage 0 entry from `tools/boot-hook.py` in `boot_a`, `UniXNU.efi` on the ESP | Unified boot menu switches across installed systems by default, `boot-switch next` or keys |
+`boot-switch next` in a running system records the same one-time request, so everyday switching never writes `boot_a`.
 
-An unlocked bootloader, dedicated macOS partitions and locally built payloads are required; the small boot image alone is insufficient. The [build guide](BUILD.en.md) covers dependencies and system volume construction; start with the [installation guide](INSTALL.en.md) for a first installation.
+### DarwinLoader
 
-### Temporary boot
+DarwinLoader does what iBoot does on a Mac:
 
-With the tablet in fastboot, run on the computer:
+1. reads `BOOT.BIN` from the ESP (the kernel collection, the Apple device tree, the system disk's empty seed, the project image and the trust caches);
+2. computes the memory map from the live device tree ABL passed on; see [Memory map at boot](#memory-map-at-boot);
+3. reads the tablet's identity `EFI/DARWIN/IDENTITY.BIN` from the ESP (the ECID, serial number, MLB and Wi‑Fi address generated at random at installation) and fills it into the Apple device tree and NVRAM;
+4. hands the boot arguments, the device tree and the memory information to XNU at EL1.
 
-```sh
-fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
-```
+The bulk of the Apple device tree is generated at build time by `boot/adt/` from the board parameters and travels in `BOOT.BIN`; DarwinLoader fills in only what is known at boot.
 
-The default development configuration resets after five minutes, returning to the installed system. `--persistent-data` reads and writes the whole system disk in its store on the `macos` partition. With `--esp`, firmware reads `EFI/DARWIN/BOOT.BIN` from `macos_esp`.
+### XNU
 
-### Stage 0 and unified boot manager
-
-On the host, the installer builds `boot_a` with `tools/boot-hook.py` (`--android` preserves the stock Android v4 GKI kernel in place on layouts with Android; `--no-android` builds a standalone Stage 0 image), verifies a healthy default boot via `fastboot boot` first, and writes `boot_a` once. Everyday OS switching and upgrades never rewrite `boot_a`.
-
-At power-on ABL enters Stage 0 (`boot/stage0/`): charger and recovery modes jump straight to the stock kernel when Android is present; otherwise Stage 0 checks the one-shot request kept across resets in PMIC SDAM2 (`0x50..0x57`) and the SPMI volume keys and enters embedded UEFI and `EFI/UniXNU/UniXNU.efi` on `macos_esp`. `UniXNU.efi` reads `EFI/UniXNU/unixnu.toml`: macOS boots from `EFI/DARWIN/BOOT.BIN`, Linux loads `/boot/erhai/` from `linux_rootfs` via `Ext4Dxe.efi` with live FDT calibration/memory transplant, and Android boots via Stage 0 on the next warm reset. Both macOS and Ubuntu support `boot-switch next` for a one-shot target; Ubuntu also provides `boot-switch list` and `boot-switch default` (`macos_esp` is read-only under macOS, which provides only `next` and `clear-attempts`).
+The stock Gunyah hypervisor holds EL2 and cannot be replaced, so XNU runs at EL1. Under Gunyah the CPU offers no 16 KiB pages at EL1 (`TGran16` is 0), while Apple's released kernels use 16 KiB pages; the kernel is therefore a 4 KiB-page arm64e kernel built from Apple's open XNU source, with the patches in `kernel/patches/`. User-space allocations keep their 16 KiB alignment, so stock macOS programs run unchanged.
 
 ### Boot guard and fallback
 
-The continuing system is built with `--reset-after 0` and watched by both the kernel boot guard and Stage 0 attempt counter: if WindowServer has not executed 180 seconds after power-on, the kernel resets; once the desktop is up, `org.erhai.boot-healthy` runs `boot-switch clear-attempts`. After repeated unconfirmed boots, `UniXNU.efi` automatically prefers `BOOT.PREV.BIN` and `UniXNU.prev.efi` and pauses on the menu. Builds without `--reset-after 0` reset after 300 seconds by default.
+The system in a bundle is built with `--reset-after 0`, which turns the boot guard on:
 
-## Storage
+- during boot the kernel keeps the Gunyah watchdog armed and resets if WindowServer has not started within 180 seconds, returning to Stage 0;
+- once the desktop is up, `org.erhai.boot-healthy` runs `boot-switch clear-attempts`, which clears the attempt counters in the PMIC's SDAM2;
+- UniXNU and DarwinLoader fall back by these counters: after two boots in a row that did not clear them, `BOOT.BIN` is replaced by `BOOT.PREV.BIN` (the previous version); if that fails too, automatic boot pauses in the menu.
 
-Internal storage uses three dedicated partitions:
+The installer's trial boot uses the same counters: a new boot image is written to `boot_a` only once the counters were cleared, that is, once the default system really reached the desktop.
 
-| Partition | Type | Contents |
+## Memory map at boot
+
+The 12 GB and 16 GB models differ in memory size and reserved regions, and all of this is in the live device tree ABL hands to the kernel. At every boot, the board UEFI's early phase and DarwinLoader parse that device tree with the same rules (`boot/darwin/ErhaiMemoryFdt.c`) to produce the UEFI memory map and the memory properties in `/chosen` of the Apple device tree. One bundle therefore serves both memory sizes, and the build does not need the tablet.
+
+`tools/erhai-memory.py` on the computer implements the same rules. Before writing, the installer downloads the tablet's `/sys/firmware/fdt` from the RAM installer environment and applies them; if no memory map results, it refuses and writes nothing.
+
+## Kernel collection
+
+macOS loads its kernel and kernel extensions as one kernel collection. Here the kernel collection is based on Apple's 26C62 `kernelcache.release.mac17j`:
+
+- closed-source Apple kernel extensions such as APFS, AMFI, sandbox, IOHIDFamily and IOUSBHostFamily are kept, unchanged and where they were; the list is `kernel/config/desktop-kc-keep.txt`;
+- Apple's kernel is replaced by the self-built XNU, and the rest of the base is dropped;
+- this project's drivers are linked in on the host by the linker in `tools/build-support/kc/`; the module list is `MODULES` in `tools/build-support/collection.py`.
+
+The linking has to happen on the user's own computer: the result holds Apple's files together with GPL-2.0-only drivers linked against the APSL-2.0 XNU, and cannot be distributed; see the [FAQ](FAQ.en.md#why-do-i-have-to-build-it-myself-instead-of-downloading-it). The prebuilt archives carry only unlinked object files.
+
+## System disk
+
+macOS needs a system disk like a Mac's internal disk. `image/system_disk.py` assembles it:
+
+- its GPT holds two APFS containers: the iBoot system container (the xART and Hardware volumes, which launchd's mount phase looks for in a container of their own) and the main container;
+- the main container is the OS image from Apple's restore image, grown in place to the partition size, with Data, Preboot and VM volumes added and the Data volume grouped with Apple's System volume. Only the System volume's group identifier changes, as after a restore from the restore image;
+- the OS and App cryptexes go into `Cryptexes/` on the Preboot volume, where the `/System/Cryptexes` link of the System volume points;
+- the kernel mounts as root the System volume recorded at build time.
+
+The computer cannot write APFS directly, so the build writes the files inside the volumes in a disposable Linux helper virtual machine (QEMU/KVM); container layout, growing and adding volumes are done by `image/system_disk.py` directly on the image file.
+
+The system disk is not written to the `macos` partition as it is, but as a store:
+
+- block 0 is the header, followed by a bitmap with one bit per 4 KiB page of the system disk, then the pages;
+- a page whose bit is clear reads as zeros, so an installation writes only the header, the bitmap and the pages holding data: a system disk of hundreds of GiB takes a few tens of GiB to write;
+- the installation writes in two passes: first the bitmap and the pages, with the header block zeroed; then only the header. An installation stopped in between has no valid header, and the driver does not open it;
+- `BOOT.BIN` carries an empty seed of the same size, which only states how big the system disk is. The driver accepts only a partition of GPT type Apple APFS named `macos`, the seed matches only a store of its own size, and the driver never creates or resets a store.
+
+Partitions:
+
+| Partition | Type | Content |
 | --- | --- | --- |
-| `macos_esp` | EFI System, FAT32, 1 GiB | `EFI/DARWIN/BOOT.BIN`, `VERSION`, plus other firmware and this tablet's calibration files |
-| `macos_nvram` | Project-defined fixed GUID, 8 MiB | Reserved NVRAM backing partition; zeroed at installation, no runtime reader or writer yet |
-| `macos` | Apple APFS type | The store of the system disk, at least 64 GiB (`macos_gib` in `boards/erhai/board.toml`). The disk has Apple's layout: in its GPT an ISC container (xART, Hardware) and a main container (System, Data, Preboot, VM; System and Data in one volume group). The installer writes it in two images: first the store with its header block cleared (the bitmap and the pages that hold data), last the header block alone, so an installation stopped midway leaves no valid store; `BOOT.BIN` carries only an empty seed of its size |
+| `macos_esp` | EFI System, FAT32, 1 GiB | `EFI/DARWIN/BOOT.BIN`, `VERSION`, the tablet's identity, the sensor calibration pack, and the boot menu with its configuration under `EFI/UniXNU/` |
+| `macos_nvram` | A fixed project-defined type GUID, 8 MiB | Reserved for NVRAM, zeroed at installation |
+| `macos` | Apple APFS type, at least 64 GiB | The system disk's store |
 
-`BOOT.BIN` holds the kernel collection, the Apple device tree, the system disk's empty seed, the project image and the trust cache. The project image carries the project's own components and is shown read-only over the project's own directories at boot, so they are replaced together when an upgrade replaces `BOOT.BIN`; see [building](BUILD.en.md#complete-desktop-build). UEFI identifies the read-only window by GPT type and the `macos_esp` name and reads `BOOT.BIN` from it.
+The storage safety rules are in [Contributing: sources, data and storage](../CONTRIBUTING.en.md#sources-data-and-storage).
 
-See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data-and-storage) for storage write rules, and [Installation](INSTALL.en.md#preparation) for the four partition layouts and untouched stock partitions. Build outputs contain locally acquired Apple and stock components and are not distributed with the source.
+## Trust cache
+
+macOS's AMFI decides by the trust caches which programs belong to the system. On a Mac the trust caches reach the kernel through Apple's signed boot chain; here there is no such chain, so the boot payload carries its own trust caches, which DarwinLoader hands to the kernel:
+
+- `apple.trustcache`: the static trust caches Apple publishes with the restore image;
+- `graphics.trustcache`: generated at build time by scanning, read-only, every Mach-O in the system disk's System, Preboot and Data volumes and in the project image, with XNU's CodeDirectory algorithm.
+
+Packing checks entry by entry that the trust cache in the boot payload covers every program found by the scan; a single missing entry fails the build, and so does an unsigned arm64 user program. When programs on the system disk change, the trust cache has to be generated again.
+
+## Project image
+
+This project's own components (the user-space parts of the drivers, the graphics plug-in, the Wi‑Fi and Bluetooth services, the camera app, command-line tools, peripheral firmware, startup scripts) are packed into a read-only project image inside `BOOT.BIN`. At boot it is shown read-only over the project's own directories, such as `/opt/erhai`, `/Library/Application Support/onepluspad-2pro-macos` and a few firmware directories; the list is `PROJECT_MOUNTS` in `tools/build-support/desktop.py`. Shared directories such as `/usr/local/bin` and Applications stay writable and hold only links into `/opt/erhai`, checked at every boot.
+
+The reason: `update` replaces only files on the ESP and never writes the system disk. With the components in `BOOT.BIN`, replacing `BOOT.BIN` replaces them together with their trust cache, and the user data on the system disk is not touched.
+
+## Prebuilt archives
+
+This is where the distributable part of the build is separated from the rest. Whatever can be made from this project's source and public toolchains alone (boot firmware, the XNU kernel, the drivers' unlinked object files, userland components, APFS tools) is offered as prebuilt archives in the Release; whatever involves Apple's files or links Apple's kernel extensions with GPL code (the kernel collection, the system disk, the trust caches, `BOOT.BIN`, the bundle) is always made on the user's computer.
+
+Each component in the prebuilt archives carries a version identifier computed from its source. Before use, the build computes them again from the local source and requires every one to match, so the prebuilt archives are exactly what the same source would produce locally; a version or source mismatch is refused. The file list, the checks and what they rely on are in [Building: prebuilt archives](BUILD.en.md#prebuilt-archives).
+
+## Installer safety design
+
+The installer assumes any step can be interrupted, so after every step the tablet is in a state it can return from.
+
+**RAM installer environment**: started with `fastboot boot` and not written to the tablet (except while protecting `boot_a` during an installation). It is the pinned OnePlus Ubuntu kernel with BusyBox, talking to the computer over a USB ACM serial port with numbered commands and replies. It sets the disk read-only at start and opens it for writing only when needed; it mounts no file system by default. When the computer sends no command for 900 seconds, or one command runs for 900 seconds, it returns to fastboot; it keeps feeding the Gunyah watchdog, so a kernel hang also resets it.
+
+**Checks before writing**: the model, project ID and serial number; the first 14 stock partitions and the start of `userdata` exactly as in the known layout; a memory map computable from the device tree; the SHA-256 of every bundle file against `install.json`.
+
+**Backup first**: the partition table and the three boot partitions of slot A are downloaded to the computer and checked against the SHA-256 computed on the tablet before anything else happens. The stock Android boot partitions are saved separately, taken from the stock layout, from the Ubuntu switcher's archive or from the files the user gives; a `boot_a` that has been changed (RAM installer environment, Linux or Stage 0) is not taken as stock.
+
+**Protecting `boot_a` before repartitioning**: the RAM installer environment is written to `boot_a` and read back. From then on any reset starts the read-only RAM installer environment, never the old system on partitions that have moved. `boot_a` is never erased.
+
+**Writing the system disk**: sparse images are written with `fastboot flash`; the store's header goes last.
+
+**Trial boot before writing `boot_a`**: the final boot image is started with `fastboot boot`; the tablet enters the default system and resets itself within 180 seconds back into the RAM installer environment in `boot_a`. The installer reads the boot guard counters in the PMIC's SDAM2 and writes `boot_a` only when they were cleared, which shows that the default system really reached the desktop; then it reads back the whole partition.
+
+**Resumable**: every finished step is recorded in `--work/install-state.json`. `resume` requires the tablet's partition table to match the saved plan exactly and does only the unfinished steps.
+
+**Upgrades**: files on the ESP are first written as `.NEW`, synced, then renamed into place; the old `BOOT.BIN` and `UniXNU.efi` stay as `.PREV`. When `boot_a` has to change, it is trial-booted the same way, and on failure the original `boot_a` and ESP files are restored.
+
+## Repository layout and where changes go
+
+| Layer / kind of change | Location | Boundary and notes |
+| --- | --- | --- |
+| Board UEFI and boot menu | `firmware/` | Board UEFI patches and the `UniXNU.efi` boot menu; the stock XBL, TZ, Gunyah and ABL are not modified |
+| Boot and device tree | `boot/` | Stage 0, DarwinLoader, Apple device tree generation, boot menu configuration and the RAM installer environment |
+| Board parameters | `boards/<board>/board.toml` | The single source of fixed addresses, GPIOs, buses, voltages and timings; never constants in shared code |
+| XNU kernel (EL1, 4 KiB pages) | `kernel/patches/<xnu version>/` | One topic-named patch per change; order is only that of `series` |
+| SoC-common drivers and shared infrastructure | `drivers/soc/`, `drivers/common/` | `drivers/soc/` depends only on the SM8750 SoC; infrastructure shared by drivers is in `drivers/common/` |
+| Board device drivers | `drivers/board/<board>/` | Drivers for devices found only on this board |
+| macOS userland and system disk | `userland/`, `image/` | Userland tools, graphics stack patches, system disk assembly and the project image |
+| External inputs and host tools | `pins/`, `tools/` | External inputs with URL, version and SHA-256 in `pins/`; build, install and check tools in `tools/` |
+
+Drivers are source maintained directly in the tree. Directories imported whole from upstream carry an `ORIGIN.toml` at their root with the source commit, and `tools/upstream-diff` compares them with upstream; metal2vulkan and Mesa are not copied into the repository, and this project's changes to them are the patch series under `userland/metal/patches/` and `userland/turnip/patches/`. Hardware addresses, timings and power-up sequences follow this model's mainline Linux drivers and device tree.
 
 ## How each subsystem is implemented
 
 | Subsystem | Reference | Implementation | Code |
 | --- | --- | --- | --- |
-| CPU, memory and thermal | macOS: XNU, `IOPlatformExpert`; Linux: `scmi-cpufreq`, `tsens-v2`, `qcom-spmi-adc5-gen3` | All eight CPU cores enabled; usable memory follows the target memory map, about 14.8 GiB on the 16 GB model (read from this tablet before building); Sm8750Thermal reads hardware temperatures, scales frequency with load and keeps thermal protection | `kernel/`, `boot/darwin/`, `drivers/soc/thermal/` |
+| CPU, memory and thermal | macOS: XNU, `IOPlatformExpert`; Linux: `scmi-cpufreq`, `tsens-v2`, `qcom-spmi-adc5-gen3` | All eight CPU cores enabled; usable memory follows the memory map computed at boot, about 14.8 GiB on the 16 GB model (see [Memory map at boot](#memory-map-at-boot)); Sm8750Thermal reads hardware temperatures, scales frequency with load and keeps thermal protection | `kernel/`, `boot/darwin/`, `drivers/soc/thermal/` |
 | System root volume | macOS: `IOBlockStorageDevice`; Linux: `ufs-qcom` | macOS is read from internal UFS storage | `drivers/soc/ufs/`, `drivers/common/ramblock/` |
-| Display and graphics | macOS: Metal; Linux: `drm/msm`, Turnip | Rendered by the Adreno 830 GPU (Turnip, with persistent `ir3` disk shader cache and prebuilt builtin shader packs) with native 4-LM DPU zero-copy flips, `DMA4+DMA5` hardware cursor plane and neutral PCC color matrix; measured panel scan rate about 119.876 Hz (not an application frame-rate claim) | `drivers/soc/gpu/`, `drivers/soc/display/`, `userland/turnip/`, `userland/metal/` |
+| Display and graphics | macOS: Metal; Linux: `drm/msm`, Turnip | Rendered by the Adreno 830 GPU (Turnip, following upstream Mesa, commit in `[mesa]` of `pins/kernel-build.lock.toml`; with persistent `ir3` disk shader cache and prebuilt builtin shader packs) with native 4-LM DPU zero-copy flips, `DMA4+DMA5` hardware cursor plane and neutral PCC color matrix; measured panel scan rate about 119.876 Hz | `drivers/soc/gpu/`, `drivers/soc/display/`, `userland/turnip/`, `userland/metal/` |
 | Applications | macOS: XNU, AppKit | Command-line programs and AppKit graphical apps, including ad-hoc signed applications | `kernel/`, `image/` |
 | Touchscreen | macOS: `IOHIDDevice`; Linux: `nt36536` | Controller initialization, firmware communication, native multi-touch HID input and the automatic `erhai-osk` on-screen keyboard | `drivers/board/erhai/touch/`, `userland/osk/` |
 | Active pen | macOS: `IOHIDDevice`; Linux: `nt36536` | HID pen input, pressure, tilt and scan controls | `drivers/board/erhai/touch/`, `userland/stylus/` |
 | Keyboard cover | macOS: `IOHIDDevice`; Linux: `oneplus-pogo-keyboard`, `hid-magicmouse` | Keyboard, media keys, Caps state synchronization and sleep quiescing; the cover MCU's touchpad switch is turned on at each control session; a separate HID child delivers five absolute slots and mechanical clicks in MT2 USB format through AppleMultitouchTrackpadHIDEventDriver and AppleMultitouchDevice to WindowServer for gesture recognition | `drivers/board/erhai/keyboard/` |
-| Wi‑Fi | macOS: CoreWLAN; Linux: `ath12k` | Sm8750Wifi, WCN7860 firmware, supplicant, desktop toggle and CoreWLAN join program; 5 GHz WPA2, association through the system interface, DHCP, DNS and HTTPS access | `drivers/soc/wifi/`, `userland/wifi-services/` |
+| Wi‑Fi | macOS: CoreWLAN; Linux: `ath12k` | Sm8750Wifi, WCN7860 firmware, supplicant, desktop toggle and CoreWLAN join program; open, WPA2, WPA3 and enterprise (802.1X) networks on 5 GHz, association through the system interface, DHCP, DNS and HTTPS access | `drivers/soc/wifi/`, `userland/wifi-services/` |
 | Bluetooth | macOS: `IOBluetooth`; Linux: `hci_qca` | WCN7860 firmware loaded from the stock `bluetooth_a` partition, connected through an in-kernel POSIX H4 UART compatibility shim to stock `BlueTool` and `bluetoothd` (Classic and BLE discovery, pairing and A2DP audio transport) | `drivers/soc/bluetooth/`, `userland/bt-probe/` |
 | Sound | macOS: CoreAudio; Linux: `qdsp6`, `aw88261`, `wcd939x` | Native system audio output, six AW88261 amplifiers; ADSP firmware loaded read-only from the stock `modem_a` partition; WCD9390 dual microphones with 48 kHz stereo recording | `drivers/soc/adsp/`, `drivers/soc/audio/`, `drivers/soc/audio-output/`, `drivers/soc/audio-input/` |
-| Battery and charging | macOS: `IOPMPowerSource`; Linux: `qcom_battmgr`, `sc8547a` | System battery level, external power connection and net charging/discharging state; a charging path chosen by source: the stock SUPERVOOC charger and PPS charge directly through the two SC8547A charge pumps, standard PD and QC at a fixed 9 V, back to 5 V with a backoff when a path fails; cell supervision: full and recharge detection, charge voltage and current by temperature, over-voltage stop; the system stays awake while it charges | `drivers/soc/power/`, `drivers/soc/adsp/` |
+| Battery and charging | macOS: `IOPMPowerSource`; Linux: `qcom_battmgr`, `sc8547a` | System battery level, external power connection and net charging/discharging state; a charging path chosen by source: the stock SUPERVOOC charger and PPS charge directly through the two SC8547A charge pumps, standard PD and QC at a fixed 9 V, back to 5 V with a backoff when a path fails; cell supervision: full and recharge detection, charge voltage and current by temperature, over-voltage stop; the System Settings charge limit, served by an AppleSMC endpoint in `ErhaiPower` (the `CHLS` key only): charging stops at the limit while the source powers the system, and resumes 5 % below it; the system stays awake while it charges | `drivers/soc/power/`, `drivers/soc/adsp/` |
 | Backlight | Linux: `ktz8866` | System brightness control, synchronized dual backlights (two KTZ8868) and display off/on | `drivers/board/erhai/backlight/` |
 | Sensors (auto-brightness and auto-rotation) | macOS: `IOHIDEventService` | Ambient-light sensor exposed as a native HID event service to CoreBrightness for automatic brightness; accelerometer-driven four-edge screen rotation with synchronized touch coordinate mapping | `drivers/soc/sensors/`, `drivers/soc/adsp/` |
+| Low Power Mode | macOS: Low Power Mode; Linux: the power-saver profile of Ubuntu on the same tablet | With Low Power Mode on in System Settings, Sm8750Policy switches to its power-saving profile: Sm8750Thermal caps both CPU clusters at about 2.4 GHz (the prime cluster at its nearest level, about 2.25 GHz) and Sm8750Gpu caps the GPU at 342 MHz, as Ubuntu's power-saver profile on the same tablet does | `drivers/common/policy/`, `drivers/soc/thermal/`, `drivers/soc/gpu/` |
 | Sleep and wake | macOS: `IOPMrootDomain`; Linux: `pm8941-pwrkey` | `s2idle` deep sleep (core power domain off) with power-key wake, hall-lid screen-off and automatic Wi‑Fi rejoin; wakes scheduled by the system do not fire yet | `kernel/`, `drivers/board/erhai/input/`, `drivers/soc/power/` |
 | USB-C | macOS: `IOUSBHostFamily`; Linux: `ucsi_glink`, `dwc3` | Type-C UCSI role notifications and xHCI host controller loan/return switching; CDC-NCM networking and kernel logs are on by default, while the USB root shell, input injection and `erhai-bt-probe` require `--development`, see [Security](../SECURITY.en.md) | `drivers/soc/usb/`, `drivers/soc/power/`, `userland/usb-shell/` |
-| Video codecs | macOS: VideoToolbox; Linux: `qcom/iris` | Iris VPU 3.5 driver attached to VideoToolbox by default: hardware decode for H.264, HEVC (8/10-bit), VP9 and AV1 plus hardware encode for H.264 and HEVC (8/10-bit); Chrome 158 or earlier decodes in software; `sm8750-video-vt=0` returns to software decoding throughout | `drivers/soc/video/` |
+| Video codecs | macOS: VideoToolbox; Linux: `qcom/iris` | Iris VPU 3.5 driver attached to VideoToolbox by default: hardware decode for H.264, HEVC (8/10-bit), VP9 and AV1 plus hardware encode for H.264 and HEVC (8/10-bit); Chrome 158 or earlier decodes in software | `drivers/soc/video/`, `userland/video-service/` |
 | External displays | Linux: `drm/msm/dp`, `phy-qcom-qmp-combo` | USB-C port state is available; actual DP link training and external scanout remain unimplemented | `drivers/soc/dp/` |
-| Cameras | macOS: AVFoundation; Linux: `qcom/camss`, `sc1300cs`, `sc820cs` | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided | `drivers/soc/camera/`, `userland/camera/` |
+| Cameras | macOS: CoreMediaIO, AVFoundation; Linux: `qcom/camss`, `sc1300cs`, `sc820cs` | The front camera is registered as a system camera through a CoreMediaIO extension (`ErhaiCameraExtension`) that any app can use, at 30 fps with 50/60 Hz anti-banding; fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; the rear camera is not in the system and there is no autofocus | `drivers/soc/camera/`, `userland/camera/`, `userland/camera-extension/` |
 | Torch | Linux: `leds-qcom-flash` | First rear LED pair lit steady at its rated 500 mA (second LED pair is open on this board), derated by the module temperature at turn-on; controlled with `erhai-torch` | `drivers/soc/torch/`, `userland/torch/` |
 
-## Where the names come from
+## Names
 
-The OnePlus Pad 2 Pro's codename is `erhai`: SM8750 / Adreno 830 SoC-common drivers use the `Sm8750` / `sm8750-` (or `Adreno830`) prefix, while board modules, firmware loaders and userland utilities specific to this tablet use `Erhai` / `erhai-` (or `Ufs*`).
-
-Earlier versions drew on the Xiaomi Pad 8 Pro port [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro) (codename `piano`, also SM8750). With all drivers now maintained directly in-tree, every kext, boot argument, sysctl, USB debug string and Metal cache path has converged on `Sm8750*`/`Erhai*` and legacy `Piano*` identifiers have been retired; upstream provenance and licences are recorded in [NOTICE](../NOTICE).
-
-### Layered naming standard
-
-- **SoC-common code**: all SM8750 / Adreno 830 directories, classes, bundles, sysctls and boot arguments use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`, `sm8750-*`).
-- **Board modules, firmware loaders and userland**: all OnePlus Pad 2 Pro board drivers, firmware loaders and CLI/GUI tools use `Erhai*` / `erhai-*` / `Ufs*`.
-- **Stock macOS interfaces**: IOKit personalities, service properties and system class names matched by stock macOS components (such as `AppleSmartBattery`) stay unchanged.
-- **No legacy prefixes**: zero `Piano*` / `piano-*` code identifiers are permitted in in-tree source files, kernel patches, boot arguments or build scripts.
+The OnePlus Pad 2 Pro's codename is `erhai`. Code common to the SM8750 / Adreno 830 uses the `Sm8750` / `sm8750-` (or `Adreno830`) prefix, and modules and tools specific to this tablet use `Erhai` / `erhai-`; the full rules are in the [layered naming standard](../CONTRIBUTING.en.md#layered-naming-standard). Some drivers first came from the Xiaomi Pad 8 Pro port [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro) (codename `piano`, also SM8750); sources and licences are in [NOTICE](../NOTICE).

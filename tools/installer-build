@@ -13,6 +13,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
@@ -129,44 +130,85 @@ def native(work):
     print(json.dumps(output, indent=2))
 
 
+def installer_version(session_seconds):
+    """Content key covering every pin, board field and file that shapes installer.img."""
+    pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+    lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
+    meta = {
+        'session_seconds': session_seconds,
+        'container': pin['container']['image'],
+        'linux_boot': pin['linux_boot'],
+        'installer_debs': lock['deb'],
+        'installer': board['installer'],
+        'stage0': board['boot']['stage0'],
+    }
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    paths = [
+        REPO / 'tools/installer-build',
+        REPO / 'tools/boot-hook.py',
+        REPO / 'tools/build-support/avbtool.py',
+        REPO / 'tools/build-support/deb_extract.py',
+        REPO / 'boot/installer',
+    ]
+    pc = runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
+    pc['hash_paths'](state, REPO, paths)
+    return state.hexdigest()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--inputs', type=Path, required=True)
-    p.add_argument('--output', type=Path, required=True, help='New build directory')
+    p.add_argument('--output', type=Path, required=True, help='Build directory for installer.img')
     p.add_argument('--session-seconds', type=int, default=900,
                    help='return to fastboot after this long without a host command, or with one still running')
     args = p.parse_args()
     if args.session_seconds <= 0:
         p.error('RAM installer needs a finite positive recovery deadline')
     work = args.output.resolve()
-    work.mkdir(parents=True)
-    (work / 'inputs').mkdir()
+    work.mkdir(parents=True, exist_ok=True)
+    inputs_dir = args.inputs.resolve()
+    key = installer_version(args.session_seconds)
+    stamp = work / '.installer-version'
+    sealed = work / 'installer.img'
+    if stamp.is_file() and stamp.read_text() == key and sealed.is_file():
+        print(sealed)
+        return
+    pc = runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
+    cache_root = pc['resolve'](inputs_dir)
+    cache_items = [('installer.img', sealed), ('build.json', work / 'build.json')]
+    if pc['restore_tree'](cache_root, 'installer', key, cache_items) is not None and sealed.is_file():
+        stamp.write_text(key)
+        print(sealed)
+        return
     build = runpy.run_path(str(REPO / 'tools/build'))
     lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
-    for pin in lock['deb']:
-        build['stage_file'](pin, args.inputs.resolve(), work / 'inputs' / pin['filename'])
-    linux = build['linux_release'](args.inputs.resolve(), work / 'inputs')
-    (work / 'Image').write_bytes(linux['kernel'])
-    (work / 'linux.dtb').write_bytes(linux['dtb'])
-    (work / 'options.json').write_text(json.dumps(dict(session_seconds=args.session_seconds, version=linux['version'],
-                                                       addresses=linux['addresses'],
-                                                       boot_bytes=build['boot_board']()['boot_bytes'])))
-    image = build['container_image'](args.inputs.resolve(), work)
-    cpus = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
-    # GNU tar under amd64 emulation on Docker Desktop cannot create nested package directories.
-    script = ('import runpy; from pathlib import Path; work = Path("/work"); '
-              'build = runpy.run_path("/project/tools/installer-build"); ')
-    if sys.platform == 'darwin':
-        extract_sysroot(work)
-    else:
-        script += 'build["extract_sysroot"](work); '
-    subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
-                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
-                    '-v', f'{REPO}:/project:ro', '-v', f'{work}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-                    '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c',
-                    script + 'build["native"](work)'],
-                   check=True)
-    print(work / 'installer.img')
+    with tempfile.TemporaryDirectory(dir=work, prefix='.installer-') as tmp:
+        stage = Path(tmp)
+        (stage / 'inputs').mkdir()
+        for pin in lock['deb']:
+            build['stage_file'](pin, inputs_dir, stage / 'inputs' / pin['filename'])
+        linux = build['linux_release'](inputs_dir, stage / 'inputs')
+        (stage / 'Image').write_bytes(linux['kernel'])
+        (stage / 'linux.dtb').write_bytes(linux['dtb'])
+        (stage / 'options.json').write_text(json.dumps(dict(session_seconds=args.session_seconds, version=linux['version'],
+                                                            addresses=linux['addresses'],
+                                                            boot_bytes=build['boot_board']()['boot_bytes'])))
+        image = build['container_image'](inputs_dir, stage)
+        cpus = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+        script = ('import runpy; from pathlib import Path; work = Path("/work"); '
+                  'build = runpy.run_path("/project/tools/installer-build"); '
+                  'build["extract_sysroot"](work); build["native"](work)')
+        subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
+                        '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
+                        '-v', f'{REPO}:/project:ro', '-v', f'{stage}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+                        '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c', script],
+                       check=True)
+        (stage / 'installer.img').replace(sealed)
+        (stage / 'build.json').replace(work / 'build.json')
+    stamp.write_text(key)
+    pc['store_tree'](cache_root, 'installer', key, cache_items)
+    print(sealed)
 
 
 if __name__ == '__main__':

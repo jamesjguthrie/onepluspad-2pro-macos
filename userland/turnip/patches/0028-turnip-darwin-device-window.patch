@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0006-turnip-darwin-device-window.patch
 Authors: Leo Zhang, 2026-11-12
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 turnip: darwin, the device's GPU window is its own connection's, not the enumeration probe's
 
@@ -15,10 +15,10 @@ says so once on stderr when it differs: "NativeAdreno: this device's GPU window 
 Against the tree after 0001-0005. MIT, as the file.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 6b6ea8a..0451abf 100644
+index 3fc15c9..0a23784 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -1620,6 +1620,20 @@ darwin_device_init(struct tu_device *dev)
+@@ -1612,6 +1612,20 @@ darwin_device_init(struct tu_device *dev)
        if (result != VK_SUCCESS)
           return result;
     }

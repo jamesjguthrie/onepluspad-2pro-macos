@@ -9,6 +9,7 @@
 #include <vulkan/vulkan_core.h>
 
 #define MIN2(a, b) std::min(a, b)
+#define TU_DEBUG(flag) false
 
 enum chip { A6XX, A7XX, A8XX };
 constexpr uint32_t MAX_VIEWPORT_SIZE = 1 << 14;
@@ -71,7 +72,11 @@ struct tu_tile_config {
    VkExtent2D gmem_extent;
    bool merged_tile = false;
    uint32_t visible_views = 0;
+   VkExtent2D frag_areas[2];
+   bool hw_bin_scale = false;
 };
+
+struct tu_image_view;
 
 struct tu_cs {
    std::vector<tu_tile_config> rendered;
@@ -114,8 +119,15 @@ static bool vk_format_is_depth_or_stencil(VkFormat format)
    return format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_S8_UINT;
 }
 
-static void tu_identity_frag_area(tu_cmd_buffer *, tu_tile_config *)
+static void tu_calc_frag_area(tu_cmd_buffer *, tu_tile_config *, const tu_image_view *, const VkOffset2D *)
 {
+   assert(false);
+}
+
+template <chip CHIP>
+static bool tu_use_hw_bin_scaling(tu_cmd_buffer *, const tu_tile_config *, const VkOffset2D *)
+{
+   return false;
 }
 
 template <chip CHIP>

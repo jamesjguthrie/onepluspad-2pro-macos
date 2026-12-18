@@ -1,13 +1,13 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 8789b8d36e85a3fe543446b911ef338598319ebf patches/mesa/turnip-submit-freed-bo-check.patch
 Authors: HuJK, 2026-11-06
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 and this series: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 and this series: applies unchanged.
 
 A submission's command streams are checked for a freed BO: a stream whose BO is gone reads address 0, or another
 BO's once the slot is taken again. Each such stream is named with its owner and the command buffer's state (20 reports at most).
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 17dac6e..aa5159f 100644
+index 7ce3168..8c62397 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -124,7 +124,8 @@ dwc_scan(const uint32_t *dw, uint32_t count, uint64_t iova, unsigned level, std:
@@ -21,7 +21,7 @@ index 17dac6e..aa5159f 100644
        if (i + 1 + n > count)
           return bad;
 diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
-index 843d37b..01b1174 100644
+index f912579..b040c95 100644
 --- a/src/freedreno/vulkan/tu_queue.cc
 +++ b/src/freedreno/vulkan/tu_queue.cc
 @@ -75,6 +75,35 @@ tu_get_submitqueue_priority(const struct tu_physical_device *pdevice,

@@ -39,12 +39,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
-REPO_OUT = PKG.parents[1] / 'out' / 'host-tests'   # ignored; the pack tool writes only under out/ or private/
-POWER = PKG.parent / 'Sm8750Power'
+REPO = PKG.parents[3]
+REPO_OUT = REPO / 'out' / 'host-tests'   # gitignored scratch dir accepted by make-erhai-sensor-pack.py
+POWER = REPO / 'drivers/soc/power/Sm8750Power'
 AUTO = PKG.parent / 'Sm8750Rotate'   # AutoStream.c: the streams' off/on lifecycle (level 4)
 PORTABLE = ('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsPb.c', 'SensorsSsc.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsFixed.c',
-            'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'FatVolume.c', 'SensorsStream.c', 'SensorsAddon.c')
-INCLUDE = PKG.parent / 'include'   # Sm8750AdspContract.h
+            'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'SensorsStream.c', 'SensorsAddon.c')
+INCLUDE = REPO / 'drivers/common/include'
+FAT = REPO / 'drivers/common/fat'
 CFLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 
 
@@ -235,18 +237,22 @@ def main():
     want = set(args.only) or {'wire', 'fixed', 'orient', 'rpc', 'bringup', 'pack', 'piano', 'streams', 'load', 'addon', 'kernel'}
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
+        subprocess.run([sys.executable, str(PKG.parent / 'board-header.py'),
+                        str(REPO / 'boards/erhai/board.toml'), str(out / 'ErhaiSensorsBoard.h')], check=True)
+        board_inc = ['-I', str(out)]
         src = lambda *names: [PKG / n for n in names]
         if 'wire' in want:
-            run(build(out, 'wire', [HERE / 'wire.c', *src('SensorsPb.c', 'SensorsSsc.c'), POWER / 'QcomQrtr.c']))
+            run(build(out, 'wire', [HERE / 'wire.c', *src('SensorsPb.c', 'SensorsSsc.c'), POWER / 'QcomQrtr.c'],
+                      ['-I', str(POWER), *board_inc]))
         if 'fixed' in want:
             run(build(out, 'fixed', [HERE / 'fixed.c', *src('SensorsFixed.c')], ['-lm']))
         if 'orient' in want:
             run(build(out, 'orient', [HERE / 'orient.c', *src('SensorsOrient.c')], ['-lm']))
         pack = None
-        REPO_OUT.mkdir(parents=True, exist_ok=True)
-        scratch = Path(tempfile.mkdtemp(prefix='sensor-pack-', dir=REPO_OUT))   # the only place a pack may be written
-        atexit.register(shutil.rmtree, scratch, True)                            # made-up packs only, gone also after a FAIL
         if 'pack' in want or 'rpc' in want or 'load' in want or 'addon' in want:
+            REPO_OUT.mkdir(parents=True, exist_ok=True)
+            scratch = Path(tempfile.mkdtemp(prefix='sensor-pack-', dir=REPO_OUT))
+            atexit.register(shutil.rmtree, scratch, True)
             (out / 'dump').mkdir()
             pack = pack_checks(out / 'dump', scratch)
         if 'rpc' in want:
@@ -260,19 +266,19 @@ def main():
             run(build(out, 'piano', [HERE / 'erhai_board.c', *src('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsFixed.c', 'SensorsOrient.c',
                                                            'SensorsSsc.c', 'SensorsPb.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c',
                                                            'SensorsClient.c'),
-                                     POWER / 'QcomQrtr.c'], ['-lm', '-I', str(INCLUDE)]))
+                                     POWER / 'QcomQrtr.c'], ['-lm', '-I', str(INCLUDE), '-I', str(POWER), *board_inc]))
         if 'streams' in want:
             run(build(out, 'streams', [HERE / 'streams.c', *src('SensorsStream.c', 'SensorsSsc.c', 'SensorsPb.c', 'SensorsPolicy.c',
                                                                'SensorsFixed.c', 'SensorsOrient.c', 'SensorsGuard.c', 'SensorsClient.c'),
                                        AUTO / 'AutoStream.c'],
-                      ['-lm', '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO)]))
+                      ['-lm', '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO), *board_inc]))
         if 'load' in want:
             image = esp_image(out, pack)
             if image:
-                run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c', 'FatVolume.c')]), image)
+                run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c'), FAT / 'FatVolume.c'], ['-I', str(FAT)]), image)
         if 'addon' in want:
             addon = addon_checks(pack, scratch)
-            run(build(out, 'addon', [HERE / 'addon.c', *src('SensorsAddon.c', 'SensorsLoad.c', 'SensorsPack.c', 'FatVolume.c')], ['-lz']),
+            run(build(out, 'addon', [HERE / 'addon.c', *src('SensorsAddon.c', 'SensorsLoad.c', 'SensorsPack.c'), FAT / 'FatVolume.c'], ['-lz', '-I', str(FAT)]),
                 addon, pack)
         if 'kernel' in want:
             # the kernel's constraints: no C library, no floating point registers (AArch64 -mgeneral-regs-only)

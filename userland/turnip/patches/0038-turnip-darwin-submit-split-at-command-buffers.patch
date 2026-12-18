@@ -1,14 +1,14 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 8789b8d36e85a3fe543446b911ef338598319ebf patches/mesa/turnip-darwin-submit-split-at-command-buffers.patch
 Authors: HuJK, 2026-11-13
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 and this series: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 and this series: applies unchanged.
 
 A kernel submission ends only where a command buffer begins. Submissions of more than NativeAdrenoAbiMaxBuffers
 streams were cut after every 128 wherever that fell, so a command buffer's later chunk could begin a kernel submission,
 after the ring's CP_THREAD_CONTROL BOTH: BV then ran it with nothing set up and the GPU hung.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 268caa6..aec6bd0 100644
+index e05b5a5..1bb4cb6 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -1678,6 +1678,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
@@ -50,7 +50,7 @@ index 268caa6..aec6bd0 100644
     NativeAdrenoAbiSubmitBuffer *cmds = (NativeAdrenoAbiSubmitBuffer *)
        util_dynarray_grow(&submit->commands, NativeAdrenoAbiSubmitBuffer, num_entries);
     for (unsigned i = 0; i < num_entries; i++) {
-@@ -1973,8 +1990,32 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -1965,8 +1982,32 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     if (total) {
        const NativeAdrenoAbiSubmitBuffer *all =
           util_dynarray_element(&submit->commands, NativeAdrenoAbiSubmitBuffer, 0);

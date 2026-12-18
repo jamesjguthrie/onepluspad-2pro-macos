@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0008-turnip-darwin-object-limit-window.patch
 Authors: Leo Zhang, 2026-11-12
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 turnip: darwin, the per-object limit within the connection's GPU window, BOs past the cache budget at their own size, the limits for Metal
 
@@ -26,7 +26,7 @@ native darwin path (not virtio-gpu):
 Against the tree after 0001-0007. MIT, as the files.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 0451abf..6ddb161 100644
+index 0a23784..b3d729c 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -939,6 +939,66 @@ darwin_map_failure(struct tu_device *dev, uint64_t handle, uint64_t iova,
@@ -131,7 +131,7 @@ index 0451abf..6ddb161 100644
        break;
     }
  
-@@ -1631,6 +1697,13 @@ darwin_device_init(struct tu_device *dev)
+@@ -1623,6 +1689,13 @@ darwin_device_init(struct tu_device *dev)
        dev->physical_device->va_start = dw.info.va_start;
        dev->physical_device->va_size = dw.info.va_size;
     }
@@ -145,7 +145,7 @@ index 0451abf..6ddb161 100644
     /* tu_CreateDevice copied the probe's window into the device before this call (its own VMA heap is made after it, from these). */
     dev->va_start = dev->physical_device->va_start;
     dev->va_size = dev->physical_device->va_size;
-@@ -1844,8 +1917,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1836,8 +1909,9 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->heap.size = tu_get_system_heap_size(device);
     device->heap.used = 0u;
     device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
@@ -157,7 +157,7 @@ index 0451abf..6ddb161 100644
  
     instance->knl = &darwin_knl_funcs;
  
-@@ -1859,5 +1933,6 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1851,5 +1925,6 @@ tu_knl_darwin_load(struct tu_instance *instance)
     }
  
     list_addtail(&device->vk.link, &instance->vk.physical_devices.list);

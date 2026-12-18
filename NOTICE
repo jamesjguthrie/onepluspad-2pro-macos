@@ -28,7 +28,8 @@ Source only; build outputs must not be distributed
   These GPL-2.0-only files are compiled into the kernel collection, where
   they are linked with the APSL-2.0 XNU kernel and Apple's own kernel
   extensions: drivers/board/erhai/keyboard (ErhaiKeyboard.cpp,
-  PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h),
+  PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h,
+  BleContacts.h, BleReports.h),
   drivers/soc/audio/Aw88261.cpp and AwRegisters.h,
   drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/Wcd9390.h
   and qmp-sm8750-dp.tbl, drivers/soc/camera/SmartSens.h, SmartSensTables.h
@@ -93,14 +94,10 @@ UniXNU contributors, revision 8542980, BSD-2-Clause-Patent
 UniXNU contributors, revision c1ecc5b74c9dc4ced13bcfbd81a2c3998025a5e5,
 BSD-2-Clause-Patent
   boot/adt/unixnu holds __init__.py, config.py, devicetree.py, profiles.py
-  and util.py of scripts/unixnu at that revision, unchanged; the Apple device
-  tree generator imports them. The revision is no longer on the upstream
-  main branch.
-  boot/patches/unixnu-chosen-children.patch extracts the /chosen child-node
-  serialization in scripts/unixnu/devicetree.py of UniXNU/UniXNU
-  8542980d02b4d2cc5c32ee3542de1760b2562aac and adapts its context to
-  c1ecc5b. The build applies it and adt-memory-banks.patch to temporary
-  copies of the modules.
+  and util.py of scripts/unixnu at that revision, with /chosen child-node
+  serialization (from UniXNU/UniXNU 8542980d02b4d2cc5c32ee3542de1760b2562aac)
+  and multi-bank DRAM handling applied directly to devicetree.py. The
+  revision is no longer on the upstream main branch.
 
 zenkernelsam/UniXNU_elden, revision 689e6e6e657423b869511c095f7f3ecf9be8a0eb,
 BSD-3-Clause per its SPDX tag
@@ -112,7 +109,8 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   https://github.com/apple-oss-distributions/xnu at
   ac9718fb1af618d5ce8678d0dc6e8a58f252216f (APSL-2.0), fetched by the build.
   The imported patches are kept under kernel/patches/xnu-12377.121.6:
-  droidvm/0001 through 0046, 0048 and 0049 from Droid-VM/macOS-DroidVM
+  droidvm/0001 through 0034, 0036 through 0046, 0048 and 0049 from
+    Droid-VM/macOS-DroidVM
     abcbc18f4791b9cd4a3b2a52c92ef8382435376d, patches/xnu-12377/;
   droidvm/pr2-nojop-all-pac-keys-off.patch from Droid-VM/macOS-DroidVM
     pull request #2 by gshost1, commit
@@ -141,17 +139,27 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   the same revision.
   The DEVELOPMENT sanitizer/debug-tracking strip and 4 KiB macOS free-page
   reserve scaling follow UniXNU/UniXNU 4e9ef649 and 4a4dbb03 (APSL-2.0).
+  local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c,
+  arm64-hotpath-cache-idle, arm64-ccidx-cache-info, arm64-user-ssbs-default,
+  arm64-commpage-crypto-from-isar0 and arm64-inner-shareable-normal-memory adapt
+  patches/xnu-x1e/0024, 0025 and 0031 through 0034 of sqlsec/Snapdragon-Hackintosh
+  7ad4c767de76f00c24f1a2bb7c5a42847626f017 (APSL-2.0, as changes to XNU); each carries an
+  Origin: line naming its source.
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
-  and invokes its Linux XNU build tools, platform patches and fileset linker
-  in the external build directory. That revision has no top-level licence
-  file; its files are used in the external build directory and are not
-  redistributed. tools/build-support/Dockerfile, the compiler container
-  recipe (GPL-2.0-only, yzddMr6), is third_party/macos/kit/Dockerfile of
-  yzddMr6/GunyahVM a90a5b4c23aebd424a610b21885f22680b2b2695, unchanged.
-  The upstream trees and the container images built from them are external
-  inputs.
+  and invokes its Linux XNU build recipes and platform patches in the
+  external build directory. That revision has no top-level licence file; its
+  files are used in the external build directory and are not redistributed.
+  tools/build-support/Dockerfile (adapted from third_party/macos/kit/Dockerfile
+  of yzddMr6/GunyahVM a90a5b4c23aebd424a610b21885f22680b2b2695, GPL-2.0-only)
+  builds the self-contained Linux container image with LLVM 21, GCC 13,
+  liblzfse1, dtc, python3-cryptography, apple-libtapi 1600.0.11.8 (Apache-2.0
+  with LLVM exception), apple-libdispatch (Apache-2.0), cctools-port
+  1035.1.102-ld64-957.1 (APSL-2.0), markmentovai/bootstrap_cmds mig (APSL-2.0),
+  apple-codesign rcodesign 0.29.0 (MPL-2.0) and openstep_parser 2.0.3
+  (MIT/BSD-2-Clause). The upstream trees and the container image built from
+  them are external inputs.
 
   boot/darwin/DarwinBoot holds Entry.S, BootArgs.h, WindowSize.h and
   DarwinBoot.c of DarwinBootPkg/Driver at UniXNU/DarwinBoot
@@ -163,10 +171,7 @@ Native build inputs
   none24smu/UniXNU 42adb3b4a15b494cad71908c6a91b6347afebf37, unchanged
   (BSD-2-Clause-Patent, the repository licence; Copyright (c) 2026, UniXNU
   contributors). It extracts the headers XNU needs from the Kernel Debug
-  Kit. The builder's Linux toolchain setup installs
-  tools/build-support/openstep_parser-2.0.3-py3-none-any.whl, the PyPI
-  release of openstep_parser 2.0.3 by Ignacio Calderon, unchanged; its
-  metadata declares MIT and the LICENSE it carries is BSD-2-Clause.
+  Kit.
 
   UniXNU-xiaomipad8pro (Leo Zhang), 2438556c77c90c22c7b76e57eb8b40c44b35f1af:
   drivers/soc/usb holds package/PianoDwc3, package/PianoUsbHost/SmmuIdentity.h,
@@ -178,7 +183,7 @@ Native build inputs
   and the board's tuning while the controller is lent, and arm each serial
   bulk OUT transfer one maximum packet long, as Linux
   drivers/usb/gadget/function/u_serial.c does.
-  drivers/soc/power/pump/TimedI2c.h derives from
+  drivers/common/tlmm/Sm8750TimedI2c.h derives from
   package/PianoBacklight/BitI2c.h at this revision: the open-drain software
   I2C master on two TLMM pins, with the bus timing kept by the counter to
   the fast-mode and standard-mode minimums of the I2C specification.
@@ -226,7 +231,7 @@ Native build inputs
   b077ca6e4ea58119f12c3a5ace4075f52132b988. The Metal patch
   metal-device-query-abi ports EnglandLobster's UniXNU/AdrenoMetal change
   c50c839a17cfb0c6a003210a14772f7d54c27a14 (MIT). The native Turnip tree is
-  Mesa (MIT) 6faf5977d56fb4d7b859a6047590e30b2573f811 from
+  Mesa (MIT) 5595ee94083734fd7d065b17fe5495110f9cbfe1 from
   https://gitlab.freedesktop.org/mesa/mesa with the series in
   userland/turnip/patches (MIT, as the Mesa files). The series imports the
   Turnip darwin backend and its fixes from Droid-VM/UniXNU
@@ -252,11 +257,8 @@ Native build inputs
   (turnip-r41-p4-tile-cull-load-store-pred; MIT; Thxsry) as a reference
   for reusing Mesa's geometric visibility test.
 
-  Graphics linking uses the Apple Command Line Tools package locally with
-  Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the
-  builder's compat/xnu-linux/linux/appleclang-sources.json), using the
-  pinned builder's runtime recipe; the Darling release archive is pinned in
-  pins/kernel-build.lock.toml and its packages keep their copyright files.
+  Graphics and userland arm64e linking runs natively on Linux inside the
+  container using cctools-port ld64-957.1 and apple-libtapi 1600.0.11.8.
   Bundle sealing uses the apple-platform-rs/apple-codesign 0.29.0 release
   binary (2312b1e5bd77322c019613e0ca624e222c6c6e08, MPL-2.0; its COPYING
   lists the licences of the bundled crates).
@@ -384,22 +386,25 @@ Ubuntu kernel
   linux_rootfs without rewriting boot_a.
 
 WCN7860 Wi-Fi and macOS network services
-  lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent,
-  3365412ecd7bfe63fd7a7c83e309a25c8bec6119. The build fetches
-  package/PianoWifi, package/include, the two native driver descriptors,
-  the piano-wifi-supplicant, piano-wifi-controls and piano-wifi-join
-  helpers, and the piano-airportd-kick script and launchd jobs. Upstream
-  package/PianoWifi/UPSTREAM and LICENSE accompany the extracted source.
-  drivers/soc/wifi holds package/PianoWifi and package/include/PianoWcnRails.h
-  unchanged without the package/ prefix (drivers/soc/wifi/ORIGIN.toml); the
-  rest of package/include is the one in drivers/soc/power, the same files.
-  drivers/soc/wifi adapts board resources, power, firmware delivery and
-  WLAN configuration. userland/wifi-services/erhai-interface.patch
-  discovers the actual BSD interface and waits for its publication.
-  The local changes in drivers/soc/wifi and erhai-interface.patch also carry
-  the later upstream commits 84efb729 (join receipts scoped to the current association) and
-  fb0c440f (radio OFF acknowledgements across a same-cycle ON).
-  Trust cache assembly calls the pinned stage-soft-metal.py helpers.
+  lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent:
+  drivers/soc/wifi holds the WCN7860 driver promoted from
+  3365412ecd7bfe63fd7a7c83e309a25c8bec6119 and renamed to Sm8750Wifi /
+  Sm8750WifiEthernet; userland/wifi-services holds the vendored macOS
+  userland services (sm8750-wifi-supplicant, sm8750-wifi-controls,
+  sm8750-wifi-join, sm8750-airportd-kick) under BSD-2-Clause-Patent.
+  drivers/soc/wifi adapts board resources, power, firmware delivery, WLAN
+  configuration, PMF (802.11w) / BIP-CMAC-128, and WPA3-SAE Group 19 H&P/H2E
+  (importing WifiBip.h and WifiSae.h from 8980e9c353acecf7e3165be9b76bea5ffc78d0c4
+  under BSD-2-Clause-Patent and matching Linux ath12k PMF management-frame and
+  host-SW IGTK behavior).
+  userland/wifi-services/sm8750-wifi-supplicant adds BSD-2-Clause-Patent
+  AES-128-CMAC, KDF-384, IGTK KDE, and NIST P-256 WPA3-SAE Group 19 H&P/H2E
+  support (SaeP256.h, SaeCrypto.h) per IEEE 802.11-2020 section 12.4/12.7,
+  RFC 4493, RFC 5869, and RFC 9380; sm8750-wifi-join adds WPA3-Personal
+  saved-profile provisioning.
+  The local changes in drivers/soc/wifi also carry the upstream fixes 84efb729
+  (join receipts scoped to the current association) and fb0c440f (radio OFF
+  acknowledgements across a same-cycle ON).
   The six WCN7860 firmware files are stock inputs listed below.
 
 OnePlus stock firmware and configuration
@@ -562,6 +567,9 @@ Erhai keyboard cover
   follows vendor/oplus/kernel/device_info/pogo_keyboard/pogo_keyboard_core.c
   and owb.h in OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
   cc463675855afb8702a263f415330a240f5cd919 (GPL).
+
+  BleContacts.h and BleReports.h describe the HID reports of the OnePlus
+  Pad 2 Pro Keyboard (22d9:3869, device version 768) read from the device.
 
   The MT2 feature payload tables, contact placeholders and HID collection
   layout follow VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp,
@@ -743,6 +751,19 @@ Native peripheral and display integration:
   that revision, replacing the older copy from UniXNU-xiaomipad8pro, and its
   local changes add UID1-derived FairPlay selectors 0x89c and 0x89d.
 
+Measuring tools
+  userland/bench/snapdragon-hackintosh holds, at their upstream paths,
+  tools/perf-suite/cpu_mem_bw.c (MIT under the repository LICENSE, kept
+  beside it), gpu_microbench.mm (MIT) and real_mouse_drag.m,
+  tools/frame-pacing/auto_safari_drag.m, frame-pacing.html,
+  native_window_drag.m, receive.py and report.py (BSD-2-Clause-Patent) and
+  tools/stage4-native-metal/probes/pixel_regression.m (MIT) of
+  https://github.com/sqlsec/Snapdragon-Hackintosh
+  3563c007c6de461a9c6899f8e0ffe091dbd8e971 (sqlsec and the Snapdragon
+  Hackintosh contributors; ORIGIN.toml). Its local change removes an unused
+  variable from pixel_regression.m so that userland/bench/build.py builds it
+  with -Werror.
+
 Stock redistribution status
   pins/stock-license-status.lock.toml enumerates every bundled OTA member,
   including audio, the sensor configuration and the panel brightness XML, with
@@ -822,8 +843,8 @@ Boot picker bitmap font subset (OFL-1.1)
 Apple inputs (never included)
   The build reads Apple files that each user obtains from Apple under
   Apple's terms: members of the macOS restore images in
-  pins/apple.lock.toml, the Kernel Debug Kit 26.5.2, the Command Line Tools
-  package and the iPhoneOS 26.5 and MacOSX 26.1 SDKs from Xcode
+  pins/apple.lock.toml, and for full source builds the Kernel Debug Kit
+  26.5.2 and the iPhoneOS 26.5 and MacOSX 26.1 SDKs from Xcode
   (pins/kernel-build.lock.toml). They stay in the external cache and build
   directories. Only their names, download locations and digests are
   recorded in this repository.

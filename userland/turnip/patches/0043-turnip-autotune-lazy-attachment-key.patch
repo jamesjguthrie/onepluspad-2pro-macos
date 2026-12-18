@@ -1,13 +1,13 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Thxsry/unixnu-elden f1609a8 (introduced in 07f558214c57ed651e75227e763ea5b6a12387c5) gpu-metal/mesa-patches/turnip-r40-linear-cost-autotune.patch
 Authors: Thxsry <25449955+Thxsry@users.noreply.github.com>, 2026-12-01
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 and this series: extracted only the lazy attachment rp_key normalization (omitting the elden-specific TU_LINEAR_SYSMEM=2 linear-pass heuristic) and adapted from packed_att_properties.iova to packed_att_properties.img_id.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 and this series: extracted only the lazy attachment rp_key normalization (omitting the elden-specific TU_LINEAR_SYSMEM=2 linear-pass heuristic) and adapted from packed_att_properties.iova to packed_att_properties.img_id.
 
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index c75fdfb..ce0d7c2 100644
+index cd69612..b493dc5 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -854,14 +854,31 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+@@ -881,14 +881,31 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
        *ptr++ = framebuffer->layers;
  
        for (unsigned i = 0; i < pass->attachment_count; i++) {

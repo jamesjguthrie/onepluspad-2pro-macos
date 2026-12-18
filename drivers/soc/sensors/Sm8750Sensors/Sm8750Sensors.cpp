@@ -74,7 +74,7 @@ extern unsigned long gPhysBase, gPhysSize;
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_sensors_stage = 0;
 }
-#include "SmmuStream.h"
+#include "Sm8750SmmuStream.h"
 #include <Sm8750SmmuLock.h>
 
 class Sm8750AlsService : public IOHIDEventService {
@@ -329,7 +329,7 @@ void surveySmmu()
   size_t n = 0;
   gSmmuText[0] = 0;
   for (unsigned i = 0; i < 4 && n < sizeof gSmmuText - 1; ++i) {
-    const sm8750sensors::SmmuPlan p = sm8750sensors::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
+    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
     note("SMMU stream %#x: %s slot %u (smr %08x s2cr %08x) bank %u%s%s%s", sids[i], p.reuse ? "existing entry" : "free", p.slot,
          p.smr, p.s2cr, p.bank, p.keep ? ", already bypasses" : "", p.error ? ": " : "", p.error ? p.error : "");
     n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", sids[i],
@@ -349,9 +349,9 @@ int applySmmu()
   int required = -19;
   size_t n = 0;
   for (unsigned i = 0; i < 4; ++i) {
-    const sm8750sensors::SmmuPlan p = sm8750sensors::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
+    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
     const uint64_t deadline = nowMs() + 100;
-    const char *failure = sm8750sensors::applySmmuStream(p, sids[i], smmuRead, [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
+    const char *failure = sm8750smmu::applySmmuStream(p, sids[i], smmuRead, [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
                                                          [deadline] { return nowMs() >= deadline; });
     note("SMMU stream %#x: %s (slot %u bank %u)", sids[i], failure ? failure : p.keep ? "left as it was" : "bypass set", p.slot, p.bank);
     if (n < sizeof gSmmuText - 1)

@@ -7,7 +7,7 @@ import runpy
 import tomllib
 
 repo = Path('/project')
-work = Path('/build/audio')
+work = Path('/build/power')
 work.mkdir(exist_ok=True)
 here = Path(__file__).resolve().parent
 board = tomllib.loads((repo/'boards/erhai/board.toml').read_text())['power']
@@ -23,7 +23,7 @@ if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127
     f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}\n')
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiPower',
-    [here/'ErhaiPower.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
+    [here/'ErhaiPower.cpp', here/'AppleSMCBridge.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
      here/'Sm8750Power/PortEvents.c'],
     [here, here/'protocol', work, here/'Sm8750Power'],
     descriptor=here/'ErhaiPower.json')

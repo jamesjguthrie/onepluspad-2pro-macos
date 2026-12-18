@@ -261,12 +261,85 @@ static void test_rt_iflist2_heterogeneous_records(void) {
     assert(!erhai_rtmsg_next(bad_trunc, sizeof(bad_trunc), &bad_off, &view));
 }
 
+static void test_bar_layer_commit_plan(void) {
+    ErhaiBarLayerState st;
+    memset(&st, 0, sizeof(st));
+
+    /* Invalid dimensions/scale on initial commit must not poison state. */
+    assert(!erhai_bar_should_render(&st, false, false, 0.0));
+    assert(!erhai_bar_should_render(&st, false, false, NAN));
+    assert(!erhai_bar_commit_needs_resize(&st, NAN, 2.0));
+    assert(!erhai_bar_commit_needs_resize(&st, 0.0, 2.0));
+    assert(!erhai_bar_commit_needs_resize(&st, 172.0, 0.5));
+    assert(!st.committed);
+
+    /* Initial valid commit resizes statusItem.length once. */
+    assert(erhai_bar_should_render(&st, true, true, 2.0));
+    assert(erhai_bar_commit_needs_resize(&st, 172.0, 2.0));
+    assert(st.committed && st.width == 172.0 && st.scale == 2.0);
+
+    /* Identical tick skips rendering completely. */
+    assert(!erhai_bar_should_render(&st, true, true, 2.0));
+
+    /* Steady-state 2s metric tick at the same integer width: re-render contents
+     * only, never resize statusItem.length. */
+    assert(erhai_bar_should_render(&st, false, true, 2.0));
+    assert(!erhai_bar_commit_needs_resize(&st, 172.0, 2.0));
+
+    /* Light/Dark appearance change or backing scale change forces re-render
+     * even with an unchanged metric signature, without resizing same width. */
+    assert(erhai_bar_should_render(&st, true, false, 2.0));
+    assert(erhai_bar_should_render(&st, true, true, 1.0));
+    assert(!erhai_bar_commit_needs_resize(&st, 172.0, 1.0));
+    assert(st.scale == 1.0);
+
+    /* Width change (e.g. Customize toggles item) requests a statusItem resize. */
+    assert(erhai_bar_commit_needs_resize(&st, 210.0, 1.0));
+    assert(st.width == 210.0);
+}
+
+static void test_switch_card_layout(void) {
+    /* 1. Single macOS (no Ubuntu, no Android): card hidden unless a pending switch exists. */
+    ErhaiSwitchCardLayout l = erhai_compute_switch_layout(false, false, false);
+    assert(!l.show_card && !l.show_linux && !l.show_android && l.card_height == 0.0);
+    l = erhai_compute_switch_layout(false, false, true);
+    assert(l.show_card && !l.show_linux && !l.show_android && l.card_height == 40.0);
+
+    /* 2. Ubuntu + macOS: full-width Ubuntu button only. */
+    l = erhai_compute_switch_layout(true, false, false);
+    assert(l.show_card && l.show_linux && !l.show_android);
+    assert(l.card_height == 48.0 && l.linux_x == 12.0 && l.linux_y == 9.0 && l.linux_w == 312.0);
+    l = erhai_compute_switch_layout(true, false, true);
+    assert(l.show_card && l.show_linux && !l.show_android);
+    assert(l.card_height == 80.0 && l.linux_x == 12.0 && l.linux_y == 41.0 && l.linux_w == 312.0);
+
+    /* 3. Android + macOS: full-width Android button only. */
+    l = erhai_compute_switch_layout(false, true, false);
+    assert(l.show_card && !l.show_linux && l.show_android);
+    assert(l.card_height == 48.0 && l.android_x == 12.0 && l.android_y == 9.0 && l.android_w == 312.0);
+    l = erhai_compute_switch_layout(false, true, true);
+    assert(l.show_card && !l.show_linux && l.show_android);
+    assert(l.card_height == 80.0 && l.android_x == 12.0 && l.android_y == 41.0 && l.android_w == 312.0);
+
+    /* 4. Triple-OS: side-by-side Ubuntu and Android buttons. */
+    l = erhai_compute_switch_layout(true, true, false);
+    assert(l.show_card && l.show_linux && l.show_android);
+    assert(l.card_height == 48.0 && l.linux_x == 12.0 && l.linux_y == 9.0 && l.linux_w == 152.0);
+    assert(l.android_x == 172.0 && l.android_y == 9.0 && l.android_w == 152.0);
+    l = erhai_compute_switch_layout(true, true, true);
+    assert(l.show_card && l.show_linux && l.show_android);
+    assert(l.card_height == 80.0 && l.linux_x == 12.0 && l.linux_y == 41.0 && l.linux_w == 152.0);
+    assert(l.android_x == 172.0 && l.android_y == 41.0 && l.android_w == 152.0);
+}
+
 int main(void) {
     test_net_rate_computation();
     test_net_rate_formatting();
     test_refresh_interval_clamping();
     test_sparkline_ring_and_helpers();
     test_rt_iflist2_heterogeneous_records();
+    test_bar_layer_commit_plan();
+    test_switch_card_layout();
     puts("format_test: passed");
     return 0;
 }

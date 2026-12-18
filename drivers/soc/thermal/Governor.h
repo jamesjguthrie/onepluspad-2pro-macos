@@ -34,15 +34,27 @@ constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
-// Per-domain touch/keyboard/trackpad input boost (SM8750 SCMI OPP 13: 3072 MHz Perf / 3801.6 MHz Prime,
-// 200 ms Linux cpu-boost window), strictly subordinate to thermalCapKhz via effectiveTargetKhz.
-constexpr uint32_t kInputBoostFloorPerfKhz = 3072000;
-constexpr uint32_t kInputBoostFloorPrimeKhz = 3801600;
+// Per-domain touch/keyboard/trackpad input boost for 200 ms (Linux cpu-boost's window), strictly subordinate to
+// thermalCapKhz via effectiveTargetKhz. Every touch frame renews it, so it holds both clusters through a whole gesture:
+// the lowest OPPs at or above 2.4 GHz, where the firmware's energy model prices a unit of work 25 % (Perf) and 41 %
+// (Prime) below 3.072 / 3.8016 GHz; demand above it still raises the clock.
+constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
+constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
 constexpr uint32_t kInputBoostDurationMs = 200;
 
 constexpr uint32_t inputBoostTargetKhz(unsigned domain)
 {
   return domain ? kInputBoostFloorPrimeKhz : kInputBoostFloorPerfKhz;
+}
+
+// macOS Low Power Mode's ceiling on both clusters, rounded down to each domain's SCMI levels (Perf 2.4, Prime 2.2464 GHz):
+// the efficiency knee of the firmware's energy model, the same one the input boost floor above stops at.
+constexpr uint32_t kLowPowerCapKhz = 2400000;
+
+// The ceiling in force: the user's cap*_khz (0 none) and Low Power Mode's, whichever is lower.
+constexpr uint32_t effectiveCapKhz(uint32_t userCapKhz, bool lowPower)
+{
+  return lowPower && (!userCapKhz || userCapKhz > kLowPowerCapKhz) ? kLowPowerCapKhz : userCapKhz;
 }
 
 constexpr uint32_t effectiveTargetKhz(uint32_t thermalCapKhz, uint32_t utilFreqKhz, uint32_t interactiveFloorKhz)

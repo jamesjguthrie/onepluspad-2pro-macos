@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0009-turnip-darwin-idle-trim-reclaim.patch
 Authors: Leo Zhang, 2026-11-12
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 turnip: darwin, cached and freed BOs go back when idle; every GPU process gives its cache back when a BoAlloc finds no memory
 
@@ -30,7 +30,7 @@ five minutes. Nineteen GPU processes held GPU memory then, and none of them was 
 Against the tree after 0001-0008. MIT, as the files.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 6ddb161..93122f8 100644
+index b3d729c..b66eb29 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -16,6 +16,7 @@
@@ -354,7 +354,7 @@ index 6ddb161..93122f8 100644
  
        NativeAdrenoAbiBoMap map = {
           .handle = reply.handle,
-@@ -1722,15 +1914,57 @@ darwin_device_init(struct tu_device *dev)
+@@ -1714,15 +1906,57 @@ darwin_device_init(struct tu_device *dev)
     darwin_stats_state = retire;
     darwin_watch_memory_pressure();
     retire->pressure_seen = p_atomic_read(&darwin_memory_pressure);

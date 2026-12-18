@@ -46,7 +46,8 @@ constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) 
 constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
-int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 1;
+int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
@@ -217,6 +218,8 @@ class Sm8750Thermal : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+                                  void *param3, void *param4) override;
 };
 OSDefineMetaClassAndStructors(Sm8750Thermal, IOService)
 
@@ -366,10 +369,9 @@ void Sm8750Thermal::readConnectors() {
 void Sm8750Thermal::applyClassPolicy() {
     const int value = __atomic_load_n(&allClusters, __ATOMIC_RELAXED);
     if (value == appliedClassPolicy) return;
-    // The native platform supplies no Apple performance controller. AMP's
-    // static default otherwise confines utility/background work to E cores,
-    // even with a runnable queue and idle P cores (processor.c).
-    // Follow the thread group's recommendation; QoS priorities stay in force.
+    // AMP's default, kept as on a Mac: utility and background work stays on the six-core cluster. A unit of work costs
+    // 25-70 % more on the two Prime cores (the firmware's energy model), and eight background threads allowed onto them
+    // ran at 86-95 C, 104 C peaks, against 64 C confined, for 25 % less throughput nobody waits for.
     sched_perfcontrol_inherit_recommendation_from_tg(PERFCONTROL_CLASS_UTILITY, value != 0);
     sched_perfcontrol_inherit_recommendation_from_tg(PERFCONTROL_CLASS_BACKGROUND, value != 0);
     appliedClassPolicy = value;
@@ -421,7 +423,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!dom.count) return;
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
     const int effectiveMode = (rawMode == 2 && !fastSwitchReady) ? 0 : rawMode;
-    const unsigned cap = __atomic_load_n(d ? &cap1 : &cap0, __ATOMIC_RELAXED);
+    const unsigned cap = governor::effectiveCapKhz(__atomic_load_n(d ? &cap1 : &cap0, __ATOMIC_RELAXED),
+                                                   __atomic_load_n(&lowPower, __ATOMIC_RELAXED));
     const unsigned fixed = __atomic_load_n(d ? &fixed1 : &fixed0, __ATOMIC_RELAXED);
 
     unsigned ceiling = dom.count - 1;
@@ -507,6 +510,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     char name[48];
     snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
+    snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
+    setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
     if (hottestDeciC[d] > -2049) {
         snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
@@ -739,6 +744,7 @@ bool Sm8750Thermal::prepareHardware() {
 
 void Sm8750Thermal::startPolling() {
     setProperty("task-demand", taskDemand);
+    setProperty("low-power-mode", __atomic_load_n(&lowPower, __ATOMIC_RELAXED));
     applyClassPolicy();
     initAdc();
     IOLog("Sm8750Thermal: XO conversion %s\n", adcReady ? "available" : "unavailable");
@@ -746,6 +752,22 @@ void Sm8750Thermal::startPolling() {
     registerService();
 }
 #include "ThermalServiceStart.inc"
+
+// Sm8750Policy's power profile: 1 with macOS Low Power Mode, 0 or 2 without. The next poll applies it.
+IOReturn Sm8750Thermal::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+                                             void *param3, void *param4) {
+    if (!functionName || !functionName->isEqualTo("sm8750-thermal-profile"))
+        return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+    const uintptr_t mode = uintptr_t(param1);
+    if (mode > 2) return kIOReturnBadArgument;
+    const bool on = mode == 1;
+    if (__atomic_exchange_n(&lowPower, on, __ATOMIC_RELAXED) != on) {
+        if (on) IOLog("Sm8750Thermal: Low Power Mode on: CPU ceiling %u kHz, or cap*_khz if lower\n", governor::kLowPowerCapKhz);
+        else IOLog("Sm8750Thermal: Low Power Mode off: CPU ceiling cap*_khz\n");
+    }
+    setProperty("low-power-mode", on);
+    return kIOReturnSuccess;
+}
 
 void Sm8750Thermal::stop(IOService *provider) {
     if (taskDemand) unregisterPerfcontrol();

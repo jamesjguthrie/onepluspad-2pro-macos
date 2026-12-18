@@ -27,7 +27,7 @@
 #include "Sm8750TorchClient.h"
 
 using namespace sm8750torch;
-using sm8750power::Window;
+using sm8750spmi::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
@@ -111,7 +111,7 @@ uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + o
 // The observer channel's command word (a read request). No PMIC register is written through it.
 void ioWr(void *, Window w, uint32_t offset, uint32_t value) { wr32(windowBase(w) + offset, value); }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+const sm8750spmi::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
 
 // The flash APID's owner channel (level 2): the one page mapped, the only PMIC write path of this driver.
 uint32_t chRd(void *, uint32_t offset) { return rd32(gChnl.va + offset); }
@@ -119,8 +119,9 @@ void chWr(void *, uint32_t offset, uint32_t value) { wr32(gChnl.va + offset, val
 const ChnlIo gChnlIo = {nullptr, chRd, chWr, ioDelay};
 
 SpmiPort gPort;
-sm8750power::Arbiter gArbiter;
-sm8750power::Apid gApid;
+sm8750spmi::Arbiter gArbiter;
+sm8750spmi::Apid gApid;
+uint64_t gSpmiCore, gSpmiCnfg, gSpmiObsv;
 Survey gSurvey;
 
 // ------------------------------------------------------------------------------------------------------ the control state
@@ -278,8 +279,8 @@ bool Sm8750Torch::start(IOService *provider)
   };
   uint64_t sid, base, mask, maxMa;
   bool valid = read("sid", sid) && read("base", base) && read("channel-mask", mask) &&
-      read("max-milliamps", maxMa) && read("spmi-core", sm8750power::kSpmiCore) &&
-      read("spmi-config", sm8750power::kSpmiCnfg) && read("spmi-observer", sm8750power::kSpmiObsv) &&
+      read("max-milliamps", maxMa) && read("spmi-core", gSpmiCore) &&
+      read("spmi-config", gSpmiCnfg) && read("spmi-observer", gSpmiObsv) &&
       read("spmi-channels", kSpmiChnls);
   board->release();
   if (!valid || sid > 15 || base > 0xffff || (base & 255) || mask != kSm8750ChannelMask || maxMa != kHardMaxMa) return false;
@@ -316,9 +317,9 @@ void Sm8750Torch::thread(void *self, wait_result_t)
 void Sm8750Torch::run()
 {
   stage(1, "SPMI: the arbiter and the flash module's APID (read only)");
-  using namespace sm8750power;
-  if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
-      !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
+  using namespace sm8750spmi;
+  if (!mapRegion(gCore, gSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, gSpmiCnfg, kSpmiCnfgBytes) ||
+      !mapRegion(gObsv, gSpmiObsv, kSpmiObsvBytes)) {
     stage(-1, "the SPMI arbiter windows do not map");
     return;
   }

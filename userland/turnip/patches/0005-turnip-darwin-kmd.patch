@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-darwin-kmd.patch
 Authors: bluseliu50, rpone, HuJK, 2026-10-19 to 2026-10-29
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: bo_init_dmabuf takes an alignment upstream (9236259ba), so bo_init_host follows the new declaration in tu_knl.h.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: bo_init_dmabuf takes an alignment upstream (9236259ba), so bo_init_host follows the new declaration in tu_knl.h. The timeline condition variable is a u_cnd_monotonic upstream (1eda96238), which waits on the monotonic clock on Darwin too: the CreateDevice hunk is left out and the backend waits through u_cnd_monotonic_*.
 
 diff --git a/meson.options b/meson.options
 index 04db3a1..73adba7 100644
@@ -76,7 +76,7 @@ index 2b5eafe..9f25807 100644
    install : true,
  )
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index f54d401..0c36b66 100644
+index d735338..c527e7c 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
 @@ -348,6 +348,7 @@ get_device_extensions(const struct tu_physical_device *device,
@@ -87,7 +87,7 @@ index f54d401..0c36b66 100644
        .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
        .EXT_fragment_density_map = true,
        .EXT_fragment_density_map_offset = true,
-@@ -1216,6 +1217,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
+@@ -1217,6 +1218,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
           : pdevice->info->props.max_storage_buffer_range_bytes;
     props->maxPushConstantsSize = MAX_PUSH_CONSTANTS_SIZE;
     props->maxMemoryAllocationCount = UINT32_MAX;
@@ -96,25 +96,7 @@ index f54d401..0c36b66 100644
     props->maxSamplerAllocationCount = 64 * 1024;
     props->bufferImageGranularity = 64;          /* A cache line */
     props->sparseAddressSpaceSize = pdevice->va_size;
-@@ -3272,6 +3275,9 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
-                                  "pthread condattr init");
-       goto fail_timeline_cond;
-    }
-+#ifndef __APPLE__
-+   /* Darwin has no pthread_condattr_setclock: its condition variables always use the realtime clock, and the darwin
-+    * backend converts monotonic deadlines itself. */
-    if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
-       pthread_condattr_destroy(&condattr);
-       result = vk_startup_errorf(physical_device->instance,
-@@ -3279,6 +3285,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
-                                  "pthread condattr clock setup");
-       goto fail_timeline_cond;
-    }
-+#endif
-    if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
-       pthread_condattr_destroy(&condattr);
-       result = vk_startup_errorf(physical_device->instance,
-@@ -3598,6 +3605,17 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+@@ -3587,6 +3590,17 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
     return tu_GetInstanceProcAddr(instance, pName);
  }
  
@@ -132,9 +114,9 @@ index f54d401..0c36b66 100644
  static VkResult
  tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
  {
-@@ -3804,7 +3822,18 @@ tu_AllocateMemory(VkDevice _device,
-                            BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE);
-    uint64_t alignment = align_info ? align_info->alignment : 0;
+@@ -3790,7 +3804,18 @@ tu_AllocateMemory(VkDevice _device,
+ 
+    const uint64_t alignment = mem->vk.alignment;
  
 -   if (fd_info && fd_info->handleType) {
 +   const VkImportMemoryHostPointerInfoEXT *host_info =
@@ -152,7 +134,7 @@ index f54d401..0c36b66 100644
        assert(fd_info->handleType ==
                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
               fd_info->handleType ==
-@@ -3929,6 +3958,22 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3915,6 +3940,22 @@ tu_AllocateMemory(VkDevice _device,
     return VK_SUCCESS;
  }
  
@@ -176,7 +158,7 @@ index f54d401..0c36b66 100644
  tu_allocate_lazy_memory(struct tu_device *dev,
                          struct tu_device_memory *mem)
 diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
-index ad04ff6..4692dde 100644
+index 0ef3a06..90e8a04 100644
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
 @@ -310,6 +310,7 @@ struct tu_device
@@ -188,10 +170,10 @@ index ad04ff6..4692dde 100644
     struct tu_queue *queues[TU_MAX_QUEUE_FAMILIES];
     int queue_count[TU_MAX_QUEUE_FAMILIES];
 diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
-index efe6924..aa8e215 100644
+index e2b0a14..6b5a11f 100644
 --- a/src/freedreno/vulkan/tu_knl.cc
 +++ b/src/freedreno/vulkan/tu_knl.cc
-@@ -86,6 +86,19 @@ tu_bo_init_new_explicit_iova(struct tu_device *dev,
+@@ -90,6 +90,19 @@ tu_bo_init_new_explicit_iova(struct tu_device *dev,
     return VK_SUCCESS;
  }
  
@@ -211,7 +193,7 @@ index efe6924..aa8e215 100644
  VkResult
  tu_bo_init_dmabuf(struct tu_device *dev,
                    struct tu_bo **bo,
-@@ -386,6 +399,14 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
+@@ -390,6 +403,14 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
        mesa_logi("Found compatible device '%s'.", path);
  
     return result;
@@ -227,7 +209,7 @@ index efe6924..aa8e215 100644
     return VK_ERROR_INCOMPATIBLE_DRIVER;
  #endif
 diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
-index 044a3a9..28556cc 100644
+index 99049cb..adfe6fc 100644
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
 @@ -59,6 +59,16 @@ struct tu_bo {
@@ -257,7 +239,7 @@ index 044a3a9..28556cc 100644
     int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
     VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
     VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
-@@ -237,6 +250,9 @@ tu_bo_init_dmabuf(struct tu_device *dev,
+@@ -244,6 +257,9 @@ tu_bo_init_dmabuf(struct tu_device *dev,
  int
  tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
  
@@ -267,7 +249,7 @@ index 044a3a9..28556cc 100644
  void
  tu_bo_finish(struct tu_device *dev, struct tu_bo *bo);
  
-@@ -279,6 +295,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
+@@ -286,6 +302,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
                            struct tu_sparse_vma *vma);
  
  VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
@@ -277,10 +259,10 @@ index 044a3a9..28556cc 100644
  VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
 new file mode 100644
-index 0000000..5d629cc
+index 0000000..747c0e1
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -0,0 +1,1567 @@
+@@ -0,0 +1,1559 @@
 +/*
 + * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
 + * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
@@ -1432,24 +1414,16 @@ index 0000000..5d629cc
 +         return VK_TIMEOUT;
 +
 +      pthread_mutex_lock(&device->submit_mutex);
-+      /* os_time_get_nano() is monotonic but Darwin condition variables wait on the realtime clock. */
 +      struct timespec abstime;
-+      {
-+         uint64_t now = os_time_get_nano();
-+         uint64_t relative = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
-+         clock_gettime(CLOCK_REALTIME, &abstime);
-+         uint64_t nsec = (uint64_t)abstime.tv_nsec + relative % 1000000000ull;
-+         abstime.tv_sec += relative / 1000000000ull + nsec / 1000000000ull;
-+         abstime.tv_nsec = nsec % 1000000000ull;
-+      }
++      timespec_from_nsec(&abstime, abs_timeout_ns);
 +      while (s->state == DARWIN_SYNC_UNSIGNALED) {
 +         int ret;
 +         if (abs_timeout_ns == UINT64_MAX)
-+            ret = pthread_cond_wait(&device->timeline_cond, &device->submit_mutex);
++            ret = u_cnd_monotonic_wait(&device->timeline_cond, &device->submit_mutex);
 +         else
-+            ret = pthread_cond_timedwait(&device->timeline_cond, &device->submit_mutex, &abstime);
-+         if (ret != 0) {
-+            assert(ret == ETIMEDOUT);
++            ret = u_cnd_monotonic_timedwait(&device->timeline_cond, &device->submit_mutex, &abstime);
++         if (ret != thrd_success) {
++            assert(ret == thrd_timedout);
 +            pthread_mutex_unlock(&device->submit_mutex);
 +            return VK_TIMEOUT;
 +         }
@@ -1595,7 +1569,7 @@ index 0000000..5d629cc
 +      struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
 +      /* tu_queue_submit() holds submit_mutex here (tu_queue.cc), which the wait releases while it sleeps. */
 +      while (s->state == DARWIN_SYNC_UNSIGNALED)
-+         pthread_cond_wait(&dev->timeline_cond, &dev->submit_mutex);
++         u_cnd_monotonic_wait(&dev->timeline_cond, &dev->submit_mutex);
 +   }
 +
 +   uint32_t fence = 0;

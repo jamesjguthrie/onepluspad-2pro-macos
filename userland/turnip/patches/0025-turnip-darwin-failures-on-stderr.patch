@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0003-turnip-darwin-failures-on-stderr.patch
 Authors: Leo Zhang, 2026-11-11
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: context only (vk_queue.c includes).
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: context only (vk_queue.c includes).
 
 turnip: darwin backend failures reach stderr in a release build (piano natively, tooling/metal)
 
@@ -17,7 +17,7 @@ turnip: darwin backend failures reach stderr in a release build (piano natively,
 Against the tree after 0001 and 0002. MIT, as the files.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 6e7f540..fe18f31 100644
+index dcb785a..4f87bc9 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -141,12 +141,74 @@ tu_darwin_bo_cache_stats(uint64_t out[8])
@@ -139,7 +139,7 @@ index 6e7f540..fe18f31 100644
  }
  
 diff --git a/src/vulkan/runtime/vk_device.c b/src/vulkan/runtime/vk_device.c
-index 9659eab..d67374b 100644
+index 4020328..bafa1e6 100644
 --- a/src/vulkan/runtime/vk_device.c
 +++ b/src/vulkan/runtime/vk_device.c
 @@ -37,7 +37,10 @@
@@ -153,7 +153,7 @@ index 9659eab..d67374b 100644
  #include "util/perf/cpu_trace.h"
  #include "util/ralloc.h"
  #include "util/timespec.h"
-@@ -439,6 +442,19 @@ _vk_device_set_lost(struct vk_device *device,
+@@ -449,6 +452,19 @@ _vk_device_set_lost(struct vk_device *device,
  
     va_list ap;
     va_start(ap, msg);
@@ -174,7 +174,7 @@ index 9659eab..d67374b 100644
     va_end(ap);
  
 diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
-index b146acb..036925f 100644
+index c2b8fc1..4453c45 100644
 --- a/src/vulkan/runtime/vk_queue.c
 +++ b/src/vulkan/runtime/vk_queue.c
 @@ -26,7 +26,10 @@

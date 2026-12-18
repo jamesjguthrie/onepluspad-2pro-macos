@@ -1,10 +1,10 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/UniXNU/UniXNU 2fb08828e6dcc0d1a5ac95dae74bc5cea7f61a7e patches/mesa/turnip-darwin-timeline-wait-many.patch
 Authors: Jelly10086 <Oo40469600@outlook.com>, 2026-11-25
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 and this series: preserves 0031 idle-trim fields in darwin_retire_state and darwin_device_finish, uses 0033 dw_put_connection() on init failure and teardown ordering before connection release, and drops the upstream-only tu_frame_event() trace line.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 and this series: preserves 0031 idle-trim fields in darwin_retire_state and darwin_device_finish, uses 0033 dw_put_connection() on init failure and teardown ordering before connection release, and drops the upstream-only tu_frame_event() trace line; darwin_cond_timedwait_mono waits through u_cnd_monotonic_timedwait (1eda96238).
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 5208715..d49629e 100644
+index 3317ac9..ecefa96 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -288,6 +288,18 @@ struct darwin_retire_state {
@@ -26,33 +26,20 @@ index 5208715..d49629e 100644
  };
  static struct darwin_retire_state *darwin_stats_state;   /* for tu_darwin_bo_cache_stats */
  
-@@ -1864,6 +1876,297 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
+@@ -1856,6 +1868,284 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
     return darwin_sync_wait(device, s, abs_timeout_ns);
  }
  
 +static inline int
-+darwin_cond_timedwait_mono(pthread_cond_t *cond, pthread_mutex_t *mutex, uint64_t abs_timeout_ns)
++darwin_cond_timedwait_mono(struct u_cnd_monotonic *cond, mtx_t *mutex, uint64_t abs_timeout_ns)
 +{
 +   uint64_t now = os_time_get_nano();
 +   if (abs_timeout_ns <= now)
-+      return ETIMEDOUT;
-+   uint64_t relative = abs_timeout_ns - now;
++      return thrd_timedout;
 +   const uint64_t max_rel_ns = 3600ull * 1000000000ull;
-+   if (relative > max_rel_ns)
-+      relative = max_rel_ns;
-+   struct timespec rel_ts;
-+   rel_ts.tv_sec = (time_t)(relative / 1000000000ull);
-+   rel_ts.tv_nsec = (long)(relative % 1000000000ull);
-+#ifdef __APPLE__
-+   return pthread_cond_timedwait_relative_np(cond, mutex, &rel_ts);
-+#else
-+   struct timespec abstime;
-+   clock_gettime(CLOCK_REALTIME, &abstime);
-+   uint64_t nsec = (uint64_t)abstime.tv_nsec + (uint64_t)rel_ts.tv_nsec;
-+   abstime.tv_sec += rel_ts.tv_sec + (time_t)(nsec / 1000000000ull);
-+   abstime.tv_nsec = (long)(nsec % 1000000000ull);
-+   return pthread_cond_timedwait(cond, mutex, &abstime);
-+#endif
++   struct timespec deadline;
++   timespec_from_nsec(&deadline, abs_timeout_ns - now > max_rel_ns ? now + max_rel_ns : abs_timeout_ns);
++   return u_cnd_monotonic_timedwait(cond, mutex, &deadline);
 +}
 +
 +static void *
@@ -83,14 +70,14 @@ index 5208715..d49629e 100644
 +         if (retire->fence_watcher_target == target)
 +            retire->fence_watcher_target = 0;
 +         retire->timeline_seq++;
-+         pthread_cond_broadcast(&dev->timeline_cond);
++         u_cnd_monotonic_broadcast(&dev->timeline_cond);
 +      } else if (res != VK_TIMEOUT) {
 +         /* Keep the watcher alive until device teardown so fence_watcher_started stays accurate
 +          * and future waits never strand; propagate the error immediately to waiting callers. */
 +         retire->fence_watcher_error = res;
 +         retire->fence_watcher_target = 0;
 +         retire->timeline_seq++;
-+         pthread_cond_broadcast(&dev->timeline_cond);
++         u_cnd_monotonic_broadcast(&dev->timeline_cond);
 +      }
 +   }
 +   pthread_mutex_unlock(&dev->submit_mutex);
@@ -109,7 +96,7 @@ index 5208715..d49629e 100644
 +   struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
 +   if (retire)
 +      retire->timeline_seq++;
-+   pthread_cond_broadcast(&dev->timeline_cond);
++   u_cnd_monotonic_broadcast(&dev->timeline_cond);
 +   pthread_mutex_unlock(&dev->submit_mutex);
 +}
 +
@@ -301,10 +288,10 @@ index 5208715..d49629e 100644
 +         }
 +      }
 +      if (abs_timeout_ns == UINT64_MAX) {
-+         pthread_cond_wait(&device->timeline_cond, &device->submit_mutex);
++         u_cnd_monotonic_wait(&device->timeline_cond, &device->submit_mutex);
 +      } else {
 +         int ret = darwin_cond_timedwait_mono(&device->timeline_cond, &device->submit_mutex, abs_timeout_ns);
-+         if (ret == ETIMEDOUT && os_time_get_nano() >= abs_timeout_ns) {
++         if (ret == thrd_timedout && os_time_get_nano() >= abs_timeout_ns) {
 +            pthread_mutex_unlock(&device->submit_mutex);
 +            /* Re-check once after timeout in case the fence finished right at the deadline. */
 +            if (has_fence) {
@@ -324,7 +311,7 @@ index 5208715..d49629e 100644
  static VkResult
  vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
                           const struct vk_sync_wait *waits,
-@@ -1874,17 +2177,31 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -1866,17 +2156,31 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
     if (wait_flags & VK_SYNC_WAIT_PENDING)
        return VK_SUCCESS;
  
@@ -362,7 +349,7 @@ index 5208715..d49629e 100644
              return VK_TIMEOUT;
           usleep(200);
        }
-@@ -2040,8 +2357,11 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -2032,8 +2336,11 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
     for (uint32_t i = 0; i < signal_count; i++) {
        struct vk_darwin_sync *s = container_of(signals[i].sync, struct vk_darwin_sync, vk);
        s->fence = fence;
@@ -371,11 +358,11 @@ index 5208715..d49629e 100644
     }
 +   if (dev->darwin_retire)
 +      ((struct darwin_retire_state *)dev->darwin_retire)->timeline_seq++;
-+   pthread_cond_broadcast(&dev->timeline_cond);
++   u_cnd_monotonic_broadcast(&dev->timeline_cond);
  
     if (u_trace_submission_data)
        u_trace_submission_data->gpu_ts_offset = 0;
-@@ -2094,6 +2414,13 @@ darwin_device_init(struct tu_device *dev)
+@@ -2086,6 +2393,13 @@ darwin_device_init(struct tu_device *dev)
        dw_put_connection();
        return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
     }
@@ -389,7 +376,7 @@ index 5208715..d49629e 100644
     dev->darwin_retire = retire;
     darwin_stats_state = retire;
     darwin_watch_memory_pressure();
-@@ -2163,6 +2490,14 @@ darwin_device_finish(struct tu_device *dev)
+@@ -2155,6 +2469,14 @@ darwin_device_finish(struct tu_device *dev)
  {
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     if (retire) {   /* 0009: before the connection closes (the handler calls the kernel) */
@@ -404,7 +391,7 @@ index 5208715..d49629e 100644
        darwin_trim_stop(retire);
        if (retire->trim_queue)
           dispatch_release(retire->trim_queue);
-@@ -2356,6 +2691,11 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2348,6 +2670,11 @@ tu_knl_darwin_load(struct tu_instance *instance)
        info->macrotile_mode ? FDL_MACROTILE_8_CHANNEL : FDL_MACROTILE_4_CHANNEL;
  
     device->timeline_type = vk_sync_timeline_get_type(&vk_darwin_sync_type);

@@ -1,10 +1,10 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-darwin-deadline-queue.patch
 Authors: HuJK, 2026-10-31
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 648114b..4b82e1e 100644
+index 8f5d52b..6b498fe 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -317,8 +317,11 @@ darwin_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
@@ -97,7 +97,7 @@ index 5382916..fce1206 100644
  /* One NativeAdreno ABI method, as dw_call would make it. */
  kern_return_t dwv_call(uint32_t method, const void *in, size_t in_size, void *out, size_t out_size);
 diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
-index 225ef8b..843d37b 100644
+index 87f9195..f912579 100644
 --- a/src/freedreno/vulkan/tu_queue.cc
 +++ b/src/freedreno/vulkan/tu_queue.cc
 @@ -651,6 +651,7 @@ tu_queue_init(struct tu_device *device,

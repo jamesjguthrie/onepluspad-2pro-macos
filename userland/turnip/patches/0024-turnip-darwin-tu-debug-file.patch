@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0002-turnip-darwin-tu-debug-file.patch
 Authors: Leo Zhang, 2026-11-11
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 turnip: on Darwin, TU_DEBUG from /private/var/ngpu/debug/tu-debug when the environment has none
 
@@ -10,7 +10,7 @@ WindowServer's environment comes from its launchd job on the read-only system vo
 Against the VM-era Mesa tree of tooling/metal/UPSTREAM (cecc0e9 + UniXNU-turnip patches/mesa + patches/mesa-macos). MIT.
 
 diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
-index 76e4f4a..389e1f7 100644
+index aa11946..064db80 100644
 --- a/src/freedreno/vulkan/tu_util.cc
 +++ b/src/freedreno/vulkan/tu_util.cc
 @@ -7,6 +7,9 @@

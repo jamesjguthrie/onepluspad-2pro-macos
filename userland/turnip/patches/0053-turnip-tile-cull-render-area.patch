@@ -7,10 +7,10 @@ with one single-sampled color subpass and no replay-sensitive operations.
 Keep the hardware binning pass and original tile/pipe indices.
 
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 9a0f558..49a9936 100644
+index ca4433e..d2d57e4 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -3167,6 +3167,7 @@ tu_renderpass_begin(struct tu_cmd_buffer *cmd)
+@@ -3313,6 +3313,7 @@ tu_renderpass_begin(struct tu_cmd_buffer *cmd)
     BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
                MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
  
@@ -18,7 +18,7 @@ index 9a0f558..49a9936 100644
     cmd->state.fdm_enabled = cmd->state.pass->has_fdm;
  
     cmd->state.fdm_any_subsampled = false;
-@@ -4013,6 +4014,54 @@ tu_emit_subsampled(struct tu_cmd_buffer *cmd,
+@@ -4164,6 +4165,54 @@ tu_emit_subsampled(struct tu_cmd_buffer *cmd,
     free(dst);
  }
  
@@ -73,7 +73,7 @@ index 9a0f558..49a9936 100644
  template <chip CHIP>
  static void
  tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
-@@ -4061,6 +4110,8 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+@@ -4212,6 +4261,8 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
     if (has_fdm)
        tiles = tu_calc_tile_config(cmd, vsc, fdm, fdm_offsets);
  
@@ -82,20 +82,19 @@ index 9a0f558..49a9936 100644
     /* Create gmem stores now (at EndRenderPass time)) because they needed to
      * know whether to allow their conditional execution, which was tied to a
      * state that was known only at the end of the renderpass.  They will be
-@@ -4120,7 +4171,12 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
-                   if (tile->merged_tile || !tile->visible_views)
-                      continue;
+@@ -4267,6 +4318,11 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
                 } else {
+                   _tile = tu_calc_tile(cmd, tx1 + tx, ty, pipe,
+                                        1u << (slot_row + tx), fdm, fdm_offsets);
 +                  /* Rendering must stay within renderArea. Skip only
 +                   * tile replay after the pass-wide binning commands.
 +                   */
-                   tu_calc_bin_visibility(cmd, tile, fdm_offsets);
 +                  if (cull_disjoint_tiles && !tile->visible_views)
 +                     continue;
-                   tu_identity_frag_area(cmd, tile);
                 }
  
-@@ -6358,6 +6414,9 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
+                tile->hw_bin_scale =
+@@ -6521,6 +6577,9 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
     struct tu_render_pass_state *dst = &cmd->state.rp;
     dst->xfb_used |= src->xfb_used;
     dst->has_tess |= src->has_tess;
@@ -105,7 +104,7 @@ index 9a0f558..49a9936 100644
     dst->has_prim_generated_query_in_rp |= src->has_prim_generated_query_in_rp;
     dst->has_vtx_stats_query_in_rp |= src->has_vtx_stats_query_in_rp;
     dst->has_zpass_done_sample_count_write_in_rp |= src->has_zpass_done_sample_count_write_in_rp;
-@@ -7498,6 +7557,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -7678,6 +7737,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
     bool suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
     cmd->state.suspending = suspending;
     cmd->state.resuming = resuming;
@@ -113,7 +112,7 @@ index 9a0f558..49a9936 100644
  
     if (!resuming && cmd->device->dbg_renderpass_stomp_cs) {
        tu_cs_emit_call(&cmd->cs, cmd->device->dbg_renderpass_stomp_cs);
-@@ -10897,6 +10957,8 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
+@@ -11148,6 +11208,8 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
  
     cmd->state.predication_active = true;
@@ -123,7 +122,7 @@ index 9a0f558..49a9936 100644
     /* Conditional rendering inside a renderpass predicates only some of its draws,
      * which hangs hw binning with some a630_sqe.fw versions (see predicated_binning_quirk).
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
-index c38e3c0..dec5f18 100644
+index 521ef52..a9ef42d 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
 @@ -320,6 +320,9 @@ struct tu_render_pass_state
@@ -142,13 +141,13 @@ index c38e3c0..dec5f18 100644
     bool occlusion_query_may_be_running;
 +   uint32_t active_queries;
  
-    bool trace_draws_enabled;
-    enum tu_pipeline_type trace_draws_pipeline_type;
+    /* The occlusion query begun outside of a render pass, if any, and how its
+     * samples are counted.
 diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
-index c389b67..ca32cb1 100644
+index a982a57..43bad04 100644
 --- a/src/freedreno/vulkan/tu_query_pool.cc
 +++ b/src/freedreno/vulkan/tu_query_pool.cc
-@@ -1465,6 +1465,10 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
+@@ -1471,6 +1471,10 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
     assert(query < pool->size);
  
@@ -159,7 +158,7 @@ index c389b67..ca32cb1 100644
     switch (pool->vk.query_type) {
     case VK_QUERY_TYPE_OCCLUSION:
        /* In freedreno, there is no implementation difference between
-@@ -2078,6 +2082,8 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
+@@ -2244,6 +2248,8 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
     assert(query < pool->size);
  
@@ -168,7 +167,7 @@ index c389b67..ca32cb1 100644
     switch (pool->vk.query_type) {
     case VK_QUERY_TYPE_OCCLUSION:
        emit_end_occlusion_query<CHIP>(cmdbuf, pool, query);
-@@ -2119,6 +2125,9 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+@@ -2285,6 +2291,9 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
     VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
  
@@ -179,7 +178,7 @@ index c389b67..ca32cb1 100644
      * the user gets the last one if we use GMEM. There isn't really much
      * better we can do, and this seems to be what the blob does too.
 diff --git a/src/freedreno/vulkan/tu_tile_config.cc b/src/freedreno/vulkan/tu_tile_config.cc
-index 6ccb954..497de50 100644
+index 6a9c140..efd3a39 100644
 --- a/src/freedreno/vulkan/tu_tile_config.cc
 +++ b/src/freedreno/vulkan/tu_tile_config.cc
 @@ -196,10 +196,10 @@ tu_calc_frag_area(struct tu_cmd_buffer *cmd,

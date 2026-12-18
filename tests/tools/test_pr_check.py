@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Tests for tools/pr-check --plan, template design-issue line and oversized-change gate."""
+"""Tests for tools/pr-check."""
+import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -67,6 +69,7 @@ def run_git(repo, *args):
 
 def init_sample_repo(tmp):
     repo = Path(tmp)
+    repo.mkdir(exist_ok=True)
     run_git(repo, 'init', '-q', '-b', 'main')
     run_git(repo, 'config', 'user.name', 'Test User')
     run_git(repo, 'config', 'user.email', 'test@example.invalid')
@@ -104,8 +107,8 @@ def make_pr_body(design_line):
 
 
 class PrCheckTests(unittest.TestCase):
-    def run_check(self, cwd, *args):
-        return subprocess.run([sys.executable, str(PR_CHECK), *args], cwd=cwd,
+    def run_check(self, cwd, *args, env=None):
+        return subprocess.run([sys.executable, str(PR_CHECK), *args], cwd=cwd, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def test_plan_passes_when_four_questions_answered(self):
@@ -133,6 +136,34 @@ class PrCheckTests(unittest.TestCase):
             res = self.run_check(REPO, '--plan', str(empty))
             self.assertEqual(res.returncode, 1)
             self.assertIn('FAIL plan Q2 (origin & layer)', res.stdout)
+
+    def test_ai_section_names_the_models_that_took_part(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            d = repo / 'mod/a'
+            d.mkdir(parents=True)
+            (d / 'item.txt').write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\nok\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'mod: add a fixture file', '-m', 'Exercise the AI disclosure gate.',
+                    '-m', 'Co-Authored-By: Claude Sonnet 4.5 <noreply@anthropic.com>')
+            body = Path(tmp) / 'body.md'
+
+            def check(ai, review=''):
+                text = make_pr_body('设计 issue / Design issue: not needed, one file').replace(
+                    '## AI 协助 / AI assistance\n\nnone\n', f'## AI 协助 / AI assistance\n\n{ai}\n')
+                body.write_text(text.replace('ACCEPT in a fresh session.', review or 'ACCEPT in a fresh session.'),
+                                encoding='utf-8')
+                return self.run_check(repo, '--base', 'main', '--pr-body', str(body), '--no-tests').stdout
+
+            self.assertIn('FAIL ai AI 协助 / AI assistance: says no AI was used, but commits carry', check('无 / None'))
+            self.assertIn('FAIL ai AI 协助 / AI assistance: name each model with its exact version', check('Claude'))
+            self.assertIn('does not name Claude Sonnet 4.5', check('GPT-5.2 for the review'))
+            self.assertNotIn('FAIL ai', check('Claude Sonnet 4.5 wrote the change and ran the self-review'))
+
+            run_git(repo, 'commit', '-q', '--amend', '-m', 'mod: add a fixture file', '-m', 'No trailer.')
+            self.assertIn('the T1-T6 self-review', check('None', '| T1. Numbers | `OK` | from board.toml |'))
+            self.assertNotIn('FAIL ai', check('None'))
 
     def test_template_design_line_and_oversized_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -739,6 +770,129 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('swept_one.c', res.stdout)
             self.assertIn('named.c', res.stdout)
             self.assertNotIn('orphan.c', res.stdout)
+
+    def test_docs_gate_reports_what_the_range_breaks_and_release_what_is_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            (repo / 'VERSION').write_text('0.2.0\n', encoding='utf-8')
+            for name in ('CHANGELOG.md', 'CHANGELOG.en.md'):
+                (repo / name).write_text('<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->\n# Log\n\n## 0.1.0\n',
+                                         encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: a version')
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            spdx = '<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->\n'
+            (repo / 'docs/guide.md').write_text(spdx + '# 指南\n\n## 步骤\n\n[构建](BUILD.md)\n', encoding='utf-8')
+            (repo / 'docs/guide.en.md').write_text(spdx + '# Guide\n\n[Build](BUILD.md)\n<!-- Check: the step -->\n'
+                                                   'See v0.1.0.\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'docs: a guide')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertIn('FAIL docs docs/guide.md:6: missing link target BUILD.md', res.stdout)
+            self.assertIn('FAIL docs docs/guide.md / docs/guide.en.md: heading levels differ', res.stdout)
+            # What the base already had (CONTRIBUTING's links into files the fixture lacks) is not this range's.
+            self.assertNotIn('CONTRIBUTING.en.md', res.stdout)
+            self.assertNotIn('FAIL release', res.stdout)
+
+            res = self.run_check(repo, '--base', 'main', '--no-tests', '--release')
+            self.assertIn('FAIL release docs/guide.en.md:5: review marker "Check: the step"', res.stdout)
+            self.assertIn('FAIL release docs/guide.en.md:6: pinned release tag v0.1.0', res.stdout)
+            self.assertIn('FAIL release CHANGELOG.md: newest entry is 0.1.0, but VERSION is 0.2.0', res.stdout)
+            self.assertIn('FAIL release CHANGELOG.en.md: newest entry is 0.1.0', res.stdout)
+
+    def test_container_tag_follows_its_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            recipe = repo / 'tools/build-support/Dockerfile'
+            recipe.parent.mkdir(parents=True)
+            recipe.write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\nFROM scratch\n', encoding='utf-8')
+            lock = repo / 'pins/kernel-build.lock.toml'
+
+            def pin(text):
+                tag = hashlib.sha256(text.encode()).hexdigest()[:16]
+                lock.write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\n[container]\n'
+                                f'image = "erhai-macos-build:{tag}"\n', encoding='utf-8')
+
+            pin(recipe.read_text(encoding='utf-8'))
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: a build container')
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            recipe.write_text(recipe.read_text(encoding='utf-8') + 'ENV LANG=C.UTF-8\n', encoding='utf-8')
+            run_git(repo, 'commit', '-q', '-a', '-m', 'build: run the container in a UTF-8 locale')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertIn('FAIL pins ', res.stdout)
+            self.assertIn('pins/kernel-build.lock.toml: [container] image', res.stdout)
+
+            pin(recipe.read_text(encoding='utf-8'))
+            run_git(repo, 'commit', '-q', '-a', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_test_inputs_are_the_checkers_and_their_commits_each_tested_commits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream = Path(tmp) / 'upstream'
+            upstream.mkdir()
+            run_git(upstream, 'init', '-q', '-b', 'main')
+            commits = []
+            for value in ('42', '43'):
+                (upstream / 'value').write_text(value + '\n', encoding='utf-8')
+                run_git(upstream, 'add', '.')
+                run_git(upstream, '-c', 'user.name=U', '-c', 'user.email=u@example.invalid', 'commit', '-q', '-m', value)
+                commits.append(subprocess.run(['git', '-C', upstream, 'rev-parse', 'HEAD'], capture_output=True,
+                                              text=True).stdout.strip())
+            repo = init_sample_repo(Path(tmp) / 'repo')
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            lock = repo / 'pins/metal2vulkan.lock.toml'
+
+            def pin(commit, value):
+                lock.write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\n[source]\n'
+                                f'url = "{upstream.as_uri()}"\ncommit = "{commit}"\n', encoding='utf-8')
+                (repo / 'pins/expected').write_text(f'# SPDX-License-Identifier: BSD-2-Clause-Patent\n{value}\n',
+                                                    encoding='utf-8')
+
+            (repo / 'tests').mkdir()
+            reader = 'commit=$(sed -n \'s/^commit = \\"\\\\(.*\\\\)\\"/\\\\1/p\' pins/metal2vulkan.lock.toml)\\n' \
+                     'test \\"$(git -C \\"$METAL2VULKAN_SOURCE\\" show $commit:value)\\" = \\"$(tail -1 pins/expected)\\"'
+            # No [input] here: how an input is obtained is the checker's, which commit to fetch the tested commit's.
+            (repo / 'tests/host-tests.toml').write_text(
+                '# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                f'[[test]]\nname = "pinned"\npaths = ["pins/"]\nneeds = ["METAL2VULKAN_SOURCE"]\nrun = "{reader}"\n'
+                '[[test]]\nname = "apple"\npaths = ["pins/"]\nneeds = ["BUILD"]\nrun = "ls $BUILD"\n'
+                '[[test]]\nname = "mac"\npaths = ["pins/"]\nneeds = ["METAL_SDK"]\nrun = "ls $METAL_SDK"\n'
+                '[[test]]\nname = "unused"\npaths = ["x/"]\nneeds = ["METAL_SDK"]\nrun = "true"\n'
+                '[[test]]\nname = "undescribed"\npaths = ["x/"]\nneeds = ["NONE"]\nrun = "ls $NONE"\n',
+                encoding='utf-8')
+            pin(commits[0], '42')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'tests: read the value of the source')
+            pin(commits[1], '43')
+            run_git(repo, 'commit', '-q', '-a', '-m', 'pins: move to the next value')
+            env = {**os.environ, 'XDG_CACHE_HOME': str(Path(tmp) / 'cache')}
+            for name in ('METAL2VULKAN_SOURCE', 'BUILD', 'METAL_SDK'):
+                env.pop(name, None)
+            res = self.run_check(repo, '--base', 'main', env=env)
+            self.assertTrue((Path(tmp) / 'cache/onepluspad-2pro-macos/METAL2VULKAN_SOURCE.git').is_dir())
+            self.assertNotIn('pinned', res.stdout)
+            self.assertIn('(2 host test runs)', res.stdout)
+            self.assertIn('NOTE tests apple: skipped at', res.stdout)
+            self.assertIn('NOTE tests mac: skipped at', res.stdout)
+            self.assertIn('FAIL tests unused: needs METAL_SDK, but neither its run nor a script it names reads',
+                          res.stdout)
+            self.assertIn('FAIL tests undescribed: needs NONE, which tools/pr-check does not describe', res.stdout)
+
+            res = self.run_check(repo, '--base', 'main', '--release', env=env)
+            self.assertIn('FAIL tests apple: skipped at', res.stdout)
+            self.assertIn('NOTE tests mac: skipped at', res.stdout)
+
+            pin('f' * 40, '43')
+            run_git(repo, 'commit', '-q', '-a', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', env=env)
+            self.assertIn(f'FAIL tests {self.head(repo)}:METAL2VULKAN_SOURCE: cannot fetch the pinned input',
+                          res.stdout)
+
+    def head(self, repo):
+        return subprocess.run(['git', '-C', repo, 'rev-parse', '--short=7', 'HEAD'], capture_output=True,
+                              text=True).stdout.strip()
 
 
 if __name__ == '__main__':

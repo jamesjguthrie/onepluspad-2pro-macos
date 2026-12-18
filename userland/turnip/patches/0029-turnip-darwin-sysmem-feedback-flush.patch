@@ -1,7 +1,7 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af tooling/metal/turnip-a830/mesa/0007-turnip-darwin-sysmem-feedback-flush.patch
 Authors: Leo Zhang, 2026-11-12
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: TU_DEBUG bit 38 is GMEM_WARMUP upstream, so nofbflush and fbflushall take bits 39 and 40; the helpers follow the reworked tu_flush_dynamic_input_attachments (b280f8885).
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: TU_DEBUG bit 38 is GMEM_WARMUP upstream, so nofbflush and fbflushall take bits 39 and 40; the helpers follow the reworked tu_flush_dynamic_input_attachments (b280f8885).
 
 turnip: darwin, in a sysmem pass a draw that reads the attachments it renders to waits for the earlier draws' writes
 
@@ -24,10 +24,10 @@ read the attachments they render to (first: <what made it one>): in a sysmem pas
 pipeline (every draw of these passes). Against the tree after 0001-0006. MIT, as the files.
 
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 2939889..ca36121 100644
+index 70c096c..54f7e8b 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -8656,6 +8656,59 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
+@@ -8841,6 +8841,59 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
     }
  }
  
@@ -87,7 +87,7 @@ index 2939889..ca36121 100644
  template <chip CHIP>
  static VkResult
  tu6_draw_common(struct tu_cmd_buffer *cmd,
-@@ -8715,6 +8768,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8900,6 +8953,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
  
     tu_emit_cache_flush_renderpass<CHIP>(cmd);
  
@@ -100,7 +100,7 @@ index 2939889..ca36121 100644
                    MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
 diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
-index e217520..5e3d45d 100644
+index 53ca1f2..e175e17 100644
 --- a/src/freedreno/vulkan/tu_util.cc
 +++ b/src/freedreno/vulkan/tu_util.cc
 @@ -63,6 +63,8 @@ static const struct debug_control tu_debug_options[] = {

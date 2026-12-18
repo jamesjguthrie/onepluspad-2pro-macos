@@ -70,7 +70,7 @@
 #include "AppleDmaReadback.h"
 #include "HostTrace.h"
 #include "NubInterrupt.h"
-#include "SmmuStream.h"
+#include "Sm8750SmmuStream.h"
 #include "ChargerPmic.h"
 #include "Sm8750Irq.h"
 #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
@@ -579,8 +579,8 @@ bool smmuSetup(uint32_t mode)
   const uint64_t deadline = nowMs() + 100;
   const auto expired = [deadline] { return nowMs() >= deadline; };
   if (mode == 1) {
-    const sm8750usb::SmmuPlan p = sm8750usb::planSmmuStream(kUsbStream, kSmmuBytes, smmuRd);
-    const char *failure = sm8750usb::applySmmuStream(p, kUsbStream, smmuRd, smmuWr, expired);
+    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(kUsbStream, kSmmuBytes, smmuRd);
+    const char *failure = sm8750smmu::applySmmuStream(p, kUsbStream, smmuRd, smmuWr, expired);
     note("smmu: stream %#x: %s (groups %u banks %u; slot %u bank %u%s; smr %08x s2cr %08x)", kUsbStream,
          failure ? failure : p.keep ? "kept: it already bypasses" : "through a bypass bank (non-coherent: our rings are non-cacheable)",
          p.groups, p.banks, p.slot, p.bank, p.reuse ? ", the existing entry" : "", p.slot < 128 ? smmuRd(0x800 + 4 * p.slot) : 0,

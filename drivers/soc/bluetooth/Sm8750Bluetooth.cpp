@@ -41,10 +41,10 @@ void *operator new(size_t, void *) noexcept;
 #include "GeniUart.h"
 #include "HciH4.h"
 #include "QcaCodec.h"
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 
 using namespace sm8750bt;
-using sm8750power::Window;
+using sm8750spmi::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
@@ -180,12 +180,12 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
   wr32(windowBase(w) + offset, value);
 }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-sm8750power::Arbiter gArbiter;
+const sm8750spmi::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+sm8750spmi::Arbiter gArbiter;
 
 bool mapSpmi()
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes))
     return false;
@@ -205,7 +205,7 @@ BtEn gBtEn;
 
 BtEn readBtEn()
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   BtEn b;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
@@ -578,7 +578,7 @@ int wcnVrm(void *, const char *resource, const Sm8750WcnVrmCmd *cmds, unsigned c
 
 int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts)
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (!mapSpmi()) return -19;
   const Apid found = spmiFindApid(gIo, gArbiter, ppid);
   if (found.apid < 0) return -19;
@@ -593,7 +593,7 @@ int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mo
 
 int wcnPmicType(void *, uint16_t ppid, uint8_t *type)
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (!mapSpmi()) return -19;
   const Apid found = spmiFindApid(gIo, gArbiter, ppid);
   if (found.apid < 0) return -19;
@@ -631,7 +631,7 @@ int hwBtEnInfo(void *, BtEnInfo *out)
 
 int hwPmicRead(void *, uint8_t reg, uint8_t *value, unsigned bytes)
 {
-  using namespace sm8750power;
+  using namespace sm8750spmi;
   if (!gBtEn.found || !mapSpmi()) return -19;
   return spmiRead(gIo, gBtEn.apid, reg, value, bytes) == ReadResult::ok ? 0 : -5;
 }
@@ -864,7 +864,7 @@ class Sm8750Bluetooth : public IOService {
   int fBootError = EAGAIN;
   IOService *fRadio = nullptr;
   uint64_t fNextStats = 0;
-  uint64_t fTxPackets = 0, fRxPackets = 0, fCompletions = 0, fLeReports = 0;
+  uint64_t fTxPackets = 0, fRxPackets = 0, fCompletions = 0, fLeReports = 0, fShimRxDelivered = 0;
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
   // Disconnection Complete; the first few are logged with status/handle/reason only (never an address).
   uint64_t fLeConnections = 0, fLeLengthChanges = 0, fLePhyUpdates = 0, fDisconnections = 0, fLinkEventsLogged = 0;
@@ -1085,13 +1085,17 @@ void Sm8750Bluetooth::pump()
     if (!attached) fShim->resetSession();
     fSessionActive = attached;
   }
+  auto deliverToTty = [&](const uint8_t *buf, size_t len) -> size_t {
+    const size_t n = qbt_transport_receive(buf, uint32_t(len));
+    fShimRxDelivered += n;
+    return n;
+  };
   auto drainShimRx = [&]() {
     if (fShim->rxFramer.pos != 0 || !fShim->rxAvailable()) return;
-    (void)fShim->drainRx([](const uint8_t *buf, size_t len) -> size_t {
-      return qbt_transport_receive(buf, uint32_t(len));
-    });
+    (void)fShim->drainRx(deliverToTty);
   };
   auto flush = [&]() {
+    (void)fShim->drainHeldRx(deliverToTty);
     drainShimRx();
     if (p.rawHave > fObserved) {
       fRxDecoder.feed(gStream + fObserved, p.rawHave - fObserved, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
@@ -1190,6 +1194,7 @@ void Sm8750Bluetooth::pump()
     setProperty("sm8750-bt-h4-le-ready-synth", fShim->leReadySynth, 64);
     setProperty("sm8750-bt-vsc-count", fShim->vscCount, 64);
     setProperty("sm8750-bt-h4-le-pb-fixed", fShim->leAclPbFixed, 64);
+    setProperty("sm8750-bt-h4-adv-rand-replayed", fShim->advRandReplayed, 64);
     fUartIrq.publish(this);
     setProperty("sm8750-bt-h4-backpressure", p.backpressurePolls, 64);
     const auto &framing = fRxDecoder.stats();
@@ -1377,17 +1382,22 @@ void Sm8750Bluetooth::run()
     bool slept = false, fastYield = false;
     if (fTransport && !fBootError && gB.up && !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE)) {
       const uint32_t obs = fUartIrq.wake.load();
-      const uint64_t rxBefore = gB.port.rxBytes, txBefore = fTxPackets;
+      const uint64_t rxBefore = gB.port.rxBytes, txBefore = fTxPackets, shimBefore = fShimRxDelivered;
       pump();
       const bool rxPending = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
+      const bool attached = qbt_transport_active();
+      const bool txWork = attached && fShim->hasTxWork();
       const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
-                        !gB.port.rawHave && !qbt_transport_tx_pending() && !drainPending;
+                        !gB.port.rawHave && !qbt_transport_tx_pending() &&
+                        !txWork && !fShim->hasDrainableRx() && !drainPending;
       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
       const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
                          (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+      // Never put stalled/backpressured shim RX buffers into fastYield: let IOSleep(1) pace retries.
       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
+                             fShimRxDelivered != shimBefore || txWork ||
                              fWant || fPowerRequest || fSuspended ||
                              fUartIrq.wake.load() != obs ||
                              (rxNow && gB.port.rawHave < gB.port.rawCap));

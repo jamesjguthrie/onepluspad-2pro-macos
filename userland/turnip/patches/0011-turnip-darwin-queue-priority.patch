@@ -1,10 +1,10 @@
 SPDX-License-Identifier: MIT
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 patches/mesa/turnip-darwin-queue-priority.patch
 Authors: HuJK, 2026-10-27 to 2026-10-29
-Rebased onto Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811: applies unchanged.
+Rebased onto Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1: applies unchanged.
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index 80edd55..8b226ac 100644
+index e9072c9..fbbb2e9 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -314,8 +314,11 @@ darwin_queue_wait_fence(struct tu_queue *queue, uint32_t fence, uint64_t timeout
@@ -20,7 +20,7 @@ index 80edd55..8b226ac 100644
     return 0;
  }
  
-@@ -1589,7 +1592,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -1581,7 +1584,7 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->is_perf_cntr_selectable = false;
     device->has_cached_coherent_memory = !!(info->flags & NativeAdrenoDeviceCachedCoherent);
     device->has_host_import = !!(dw.params.flags & NativeAdrenoParamsHostImport);

@@ -4,8 +4,8 @@
 // Sm8750Thermal and Sm8750Gpu are sent (start, close and open on battery and on power, plugging and unplugging with the cover
 // closed, a boot with the cover closed, the ErhaiKeyboard conflict, the power key, gpio95 with its hold-off, Low Power Mode on and
 // off, Sm8750Thermal's passive trip around the shared GPU ceiling, Sm8750Gpu's own slot for us (client 1: no arbitration), a missing
-// Sm8750Thermal call), the display's messages in place of the 5 s tick (and its fallback), the profile through Sm8750Thermal's
-// Governor.h to its CPU caps, and machdep.sm8750_sleep's parse and its read resolved (EPERM: the boot arguments; ENOENT: absent).
+// Sm8750Thermal call), the display's messages in place of the 5 s tick (and its fallback), the profile Sm8750Thermal is left
+// with, and machdep.sm8750_sleep's parse and its read resolved (EPERM: the boot arguments; ENOENT: absent).
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. policy_host.cpp -o /tmp/policy_host && /tmp/policy_host
 #include "Policy.h"
 #include <cstdio>
@@ -565,9 +565,8 @@ static void ownGpuSlot()
   CHECK(run(ob, oi).find("gpu:342000@1") != std::string::npos);
 }
 
-// The power profile reaching Sm8750Thermal's CPU caps (docs/policy.md 5.2): what Sm8750Policy sends, through Sm8750Thermal's own
-// Governor.h (profilePower, the source the governor is handed), gives the battery caps exactly when Sm8750Policy decided Power Saver
-// and the external-power caps exactly when it decided Balanced. Sm8750Thermal measures the same ExternalConnected (unknown = battery).
+// The profile Sm8750Thermal is left with after each turn: its Low Power Mode CPU ceiling (mode 1) exactly when Sm8750Policy decided
+// Power Saver, whatever the power source.
 static void profileReachesThermal()
 {
   static_assert(kThermalAuto == 0 && kThermalSaver == 1 && kThermalBalanced == 2, "Sm8750Policy thermal profile wire IDs");
@@ -594,15 +593,13 @@ static void profileReachesThermal()
                   mode = a.a[i].value;
                   e.profileDone(a.a[i].value, Result::taken);
                 }
-              const Power handed = mode == kThermalSaver ? Power::battery
-                                 : mode == kThermalBalanced ? Power::external : p;
               const View v = view(c, in, true);
-              CHECK((handed == Power::external) == (v.profile == Profile::balanced));
+              CHECK((mode == kThermalSaver) == (v.profile == Profile::saver));
             };
             turn(start, lpm0);
             turn(power, lpm);
           }
-  // Without Sm8750Thermal's call (unsupported: sm8750-cpufreq < 2): never asked again, the caps by the power source.
+  // A Sm8750Thermal without the call: never asked again, no CPU ceiling.
   Engine u(actLid());
   Inputs in = base();
   in.lpm = true;

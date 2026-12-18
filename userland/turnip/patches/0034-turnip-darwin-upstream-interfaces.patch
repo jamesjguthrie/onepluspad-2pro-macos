@@ -1,5 +1,5 @@
 SPDX-License-Identifier: MIT
-Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+Against Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 with the patches before it in this series.
 
 Turnip darwin: follow the upstream driver interfaces the imported backend predates.
 
@@ -10,7 +10,7 @@ device's window after device_init, which the darwin backend has already set. tu_
 count (the budget is a vk_memory_budget shared by instances, a5b7ecdf7).
 
 diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
-index e7402b9..2d63b76 100644
+index d597bc7..8e80a4e 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -1182,11 +1182,13 @@ darwin_past_bo_limit(struct tu_device *dev, uint64_t size, const char *what)
@@ -37,7 +37,7 @@ index e7402b9..2d63b76 100644
  {
     /* Darwin has no dmabuf; the later equivalent is an IOSurface import. */
     return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
-@@ -1865,9 +1867,7 @@ darwin_device_init(struct tu_device *dev)
+@@ -1857,9 +1859,7 @@ darwin_device_init(struct tu_device *dev)
        dev->physical_device->max_bo_size = darwin_object_limit();
     }
     darwin_limits_device = dev->physical_device;
@@ -48,7 +48,7 @@ index e7402b9..2d63b76 100644
     struct darwin_retire_state *retire = (struct darwin_retire_state *)
        vk_zalloc(&dev->vk.alloc, sizeof(*retire), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
     if (!retire) {
-@@ -2024,7 +2024,7 @@ darwin_device_check_status(struct tu_device *device)
+@@ -2016,7 +2016,7 @@ darwin_device_check_status(struct tu_device *device)
  static VkResult
  darwin_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
                         struct tu_sparse_vma *out_vma, uint64_t *out_iova,
@@ -57,7 +57,7 @@ index e7402b9..2d63b76 100644
  {
     if (flags & TU_SPARSE_VMA_MAP_ZERO)
        return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
-@@ -2146,7 +2146,6 @@ tu_knl_darwin_load(struct tu_instance *instance)
+@@ -2138,7 +2138,6 @@ tu_knl_darwin_load(struct tu_instance *instance)
     device->sync_types[2] = NULL;
  
     device->heap.size = tu_get_system_heap_size(device);

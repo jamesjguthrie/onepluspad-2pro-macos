@@ -24,13 +24,14 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include "SpmiObserver.h"
+#include "Sm8750SpmiObserver.h"
 #include "Buttons.h"
 #include "HidReports.h"
 #include "PowerKey.h"
 #include <Sm8750PowerContract.h>
 
 using namespace erhaibuttons;
+using namespace sm8750spmi;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last start stage reached, negative when it failed there.
@@ -111,8 +112,6 @@ uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + o
 void ioWr(void *, Window w, uint32_t offset, uint32_t value) { wr32(windowBase(w) + offset, value); }
 void ioDelay(void *, unsigned us) { IODelay(us); }
 const Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-
-const char *resultName(ReadResult r) { return r == ReadResult::ok ? "ok" : r == ReadResult::error ? "error" : "timeout"; }
 
 }  // namespace
 

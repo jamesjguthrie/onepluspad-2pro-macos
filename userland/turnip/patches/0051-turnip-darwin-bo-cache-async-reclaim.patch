@@ -1,5 +1,5 @@
 SPDX-License-Identifier: MIT
-Against Mesa 6faf5977d56fb4d7b859a6047590e30b2573f811 with the patches before it in this series.
+Against Mesa 5595ee94083734fd7d065b17fe5495110f9cbfe1 with the patches before it in this series.
 
 Sampling WindowServer at 120 Hz showed 202/206 active Turnip samples in BO cache
 aging, CPU mapping, and retire->lock contention (63 in darwin_cache_age ->
@@ -16,6 +16,8 @@ BOs (<= 1 MiB) warm while actively allocating (still returning all BOs once idle
 or under pressure/reclaim), and prefer matching CPU-view state in
 darwin_cache_get().
 
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index e3cf5dc..31722e2 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
 @@ -315,6 +315,7 @@ struct darwin_retire_state {
