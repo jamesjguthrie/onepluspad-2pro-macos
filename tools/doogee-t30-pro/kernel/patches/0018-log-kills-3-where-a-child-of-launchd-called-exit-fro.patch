@@ -1,0 +1,30 @@
+SPDX-License-Identifier: APSL-2.0
+
+log-kills=3: where a child of launchd called exit from
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index f77a22c..fe17ee6 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1636,6 +1636,7 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ }
+ 
+ extern const uint32_t log_kills;   /* kern_sig.c; 2: also how each child of launchd ends, its boot tasks among them */
++extern void log_user_crash(const char *name, int pid, int signum, uint64_t code, uint64_t subcode);   /* sleh.c */
+ 
+ /*
+  * NOTE: exit_with_reason drops a reference on the passed exit_reason
+@@ -1672,6 +1673,10 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 
+ 	if (log_kills > 1 && p->p_ppid == 1) {
+ 		printf("log-kills: exit %s[%d] status %d signal %d\n", p->p_comm, proc_getpid(p), WEXITSTATUS(rv), WTERMSIG(rv));
++		if (log_kills > 2 && p == current_proc()) {
++			/* 3: also where the exiting thread called exit from (its registers and frames; printed as a "crash" with signal 0, code = status) */
++			log_user_crash(p->p_comm, proc_getpid(p), 0, (uint64_t)WEXITSTATUS(rv), 0);
++		}
+ 	}
+ 
+ 	/*
+-- 
+2.53.0
+

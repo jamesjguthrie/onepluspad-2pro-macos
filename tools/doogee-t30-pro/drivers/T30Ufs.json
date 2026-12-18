@@ -1,0 +1,10 @@
+{
+  "name": "T30Ufs", "bundle": "org.t30.driver.T30Ufs", "version": "1.0.0",
+  "start": "_native_kext_start", "stop": "_native_kext_stop",
+  "libraries": {"com.apple.iokit.IOStorageFamily": "1.0.0", "com.apple.kpi.bsd": "18.0.0", "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0", "com.apple.kpi.mach": "18.0.0", "com.apple.kpi.private": "18.0.0", "com.apple.kpi.unsupported": "18.0.0"},
+  "personalities": {"T30Ufs": {"CFBundleIdentifier": "org.t30.driver.T30Ufs", "IOClass": "T30Ufs", "IOProviderClass": "IOResources",
+    "IOResourceMatch": "IOBSD", "IOProbeScore": 1000, "IOMatchCategory": "T30Ufs"}},
+  "vtable": {"class": "T30Ufs", "base": "IOBlockStorageDevice", "base_kext": "com.apple.iokit.IOStorageFamily", "slots": 326, "ignore_slots": [16]},
+  "copyright": "BSD-2-Clause-Patent"
+}

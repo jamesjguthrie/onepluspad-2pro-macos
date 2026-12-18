@@ -1,0 +1,52 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64e-compat: a range of shared cache code that is never rewritten
+
+corecrypto hashes its own code in the FIPS self-test that launchd requires. Emulate its missing instructions instead of patching them:
+boot arguments arm64e-compat-keep and arm64e-compat-keep-size, as addresses in the cache file. The slide is added.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 2be9962..58594cc 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1204,6 +1204,12 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+  * single-instruction equivalent exists. TUNABLE arm64e-compat (default on).
+  */
+ TUNABLE(bool, virt_arm64e_compat, "arm64e-compat", true);
++/*
++ * Code that is emulated and never rewritten, for a library that checks a hash of its own code: the shared cache's corecrypto, whose FIPS
++ * self-test launchd requires. Address and size, as in the cache file; the shared region's slide is added.
++ */
++TUNABLE(uint64_t, virt_arm64e_compat_keep, "arm64e-compat-keep", 0);
++TUNABLE(uint64_t, virt_arm64e_compat_keep_size, "arm64e-compat-keep-size", 0);
+ TUNABLE(bool, virt_arm64e_compat_log, "arm64e-compat-log", false);
+ 
+ static uint64_t
+@@ -1379,11 +1385,23 @@ virt_compat_emulate(arm_saved_state_t *state, uint32_t instr)
+ 
+ /*
+  * Code in a page that also holds its program's Mach-O header and load commands. exec reads and verifies those pages again for every
+- * start, through the same cached file page that virt_compat_patch would change, so they have to stay as signed.
++ * start, through the same cached file page that virt_compat_patch would change, so they have to stay as signed. So does the range
++ * arm64e-compat-keep.
+  */
+ static bool
+ virt_compat_header_page(uint64_t pc)
+ {
++	if (virt_arm64e_compat_keep_size) {
++		/* A forked child has no slide of its own until it execs, but runs in its parent's shared region. */
++		static uint32_t known_slide;
++		uint32_t slide = current_task()->task_shared_region_slide;
++		if (slide != (uint32_t)-1) {
++			known_slide = slide;
++		}
++		if (pc - (virt_arm64e_compat_keep + known_slide) < virt_arm64e_compat_keep_size) {
++			return true;
++		}
++	}
+ 	if (pc >= SHARED_REGION_BASE_ARM64 && pc < SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64) {
+ 		return false;
+ 	}
+-- 
+2.53.0
+

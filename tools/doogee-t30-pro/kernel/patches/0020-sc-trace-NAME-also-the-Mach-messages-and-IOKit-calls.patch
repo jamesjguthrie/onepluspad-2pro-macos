@@ -1,0 +1,341 @@
+SPDX-License-Identifier: APSL-2.0
+
+sc-trace=NAME: also the Mach messages and IOKit calls of those processes
+
+Messages: id, size, the text in their first 2 KiB, and the destination
+(launchd service name, receiving process or kernel object). IOKit: matching,
+properties with their values, paths, opens and method selectors, with results.
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 6fea96a..e30f688 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -90,7 +90,36 @@ extern int mach_trap_count;
+ TUNABLE(bool, virt_syscall_err_log, "syscall-err-log", false);
+ static char virt_sc_trace_name[96];   /* comma-separated process names */
+ static int virt_sc_trace_state;
+-static int virt_sc_trace_all;     /* boot-arg sc-trace-all=1: also the calls that succeed */   /* 0: boot-arg not read yet, 1: off, 2: on */
++static int virt_sc_trace_all;
++/* sc-trace=NAME,...: is the current process one of them? Also used by the Mach message and IOKit traces (ipc_kmsg.c, mach_msg.c, IOUserClient.cpp). */
++extern int sc_trace_current(void);
++int
++sc_trace_current(void)
++{
++	if (virt_sc_trace_state == 0) {
++		virt_sc_trace_state = PE_parse_boot_argn("sc-trace", virt_sc_trace_name, sizeof(virt_sc_trace_name)) ? 2 : 1;
++		(void)PE_parse_boot_argn("sc-trace-all", &virt_sc_trace_all, sizeof(virt_sc_trace_all));
++	}
++	if (virt_sc_trace_state != 2) {
++		return 0;
++	}
++	proc_t p = current_proc();
++	if (p == PROC_NULL) {
++		return 0;
++	}
++	for (const char *n = virt_sc_trace_name; *n;) {
++		size_t l = 0;
++		while (n[l] && n[l] != ',') {
++			l++;
++		}
++		if (l && l <= 16 && strncmp(p->p_comm, n, l) == 0 && (l == 16 || p->p_comm[l] == 0)) {
++			return 1;
++		}
++		n += l + (n[l] == ',');
++	}
++	return 0;
++}
++     /* boot-arg sc-trace-all=1: also the calls that succeed */   /* 0: boot-arg not read yet, 1: off, 2: on */
+ 
+ void
+ unix_syscall(
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index e92c3a1..abba66d 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -139,6 +139,32 @@ extern "C" {
+ #include <vm/vm_map_xnu.h>
+ } /* extern "C" */
+ 
++/* sc-trace=NAME: the IOKit calls of those processes, with their arguments and results (bring-up diagnostic, systemcalls.c decides who) */
++extern "C" int sc_trace_current(void);
++extern "C" kern_return_t is_io_registry_entry_get_property_bin_buf(io_object_t, io_name_t, io_name_t, uint32_t, mach_vm_address_t, mach_vm_size_t *, io_buf_ptr_t *, mach_msg_type_number_t *);
++extern "C" kern_return_t is_io_connect_method(io_connect_t, uint32_t, io_scalar_inband64_t, mach_msg_type_number_t, io_struct_inband_t, mach_msg_type_number_t,
++    mach_vm_address_t, mach_vm_size_t, io_struct_inband_t, mach_msg_type_number_t *, io_scalar_inband64_t, mach_msg_type_number_t *, mach_vm_address_t, mach_vm_size_t *);
++static const char *
++iot_class(OSObject *o)
++{
++	return o ? o->getMetaClass()->getClassName() : "-";
++}
++static void
++iot_bytes(char *out, size_t outsz, const void *data, size_t len)
++{
++	const unsigned char *b = (const unsigned char *)data;
++	size_t t = 0;
++	for (size_t i = 0; i < len && t + 4 < outsz; i++) {
++		if (b[i] >= 0x20 && b[i] < 0x7f && b[i] != '\'') {
++			out[t++] = (char)b[i];
++		} else {
++			t += snprintf(out + t, outsz - t, "\\%02x", b[i]);
++		}
++	}
++	out[t < outsz ? t : outsz - 1] = 0;
++}
++
++
+ struct IOMachPortHashList;
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+@@ -2870,7 +2896,7 @@ is_io_service_get_matching_services_ool(
+ 
+ /* Routine io_service_get_matching_services_bin */
+ kern_return_t
+-is_io_service_get_matching_services_bin(
++is_io_service_get_matching_services_bin_untraced(
+ 	mach_port_t main_port,
+ 	io_struct_inband_t matching,
+ 	mach_msg_type_number_t matchingCnt,
+@@ -2956,7 +2982,7 @@ is_io_service_get_matching_service_ool(
+ 
+ /* Routine io_service_get_matching_service_bin */
+ kern_return_t
+-is_io_service_get_matching_service_bin(
++is_io_service_get_matching_service_bin_untraced(
+ 	mach_port_t main_port,
+ 	io_struct_inband_t matching,
+ 	mach_msg_type_number_t matchingCnt,
+@@ -3480,7 +3506,7 @@ is_io_registry_iterator_exit_entry(
+ 
+ /* Routine io_registry_entry_from_path */
+ kern_return_t
+-is_io_registry_entry_from_path(
++is_io_registry_entry_from_path_untraced(
+ 	mach_port_t main_port,
+ 	io_string_t path,
+ 	io_object_t *registry_entry )
+@@ -3756,7 +3782,7 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ 
+ /* Routine io_registry_entry_get_property */
+ kern_return_t
+-is_io_registry_entry_get_property_bytes(
++is_io_registry_entry_get_property_bytes_untraced(
+ 	io_object_t registry_entry,
+ 	io_name_t property_name,
+ 	io_struct_inband_t buf,
+@@ -4062,7 +4088,7 @@ is_io_registry_entry_get_properties_bin(
+ 
+ /* Routine io_registry_entry_get_property_bin_buf */
+ kern_return_t
+-is_io_registry_entry_get_property_bin_buf(
++is_io_registry_entry_get_property_bin_buf_untraced(
+ 	io_object_t registry_entry,
+ 	io_name_t plane,
+ 	io_name_t property_name,
+@@ -4466,7 +4492,7 @@ native_sandbox_grant(IOService * service)
+ }
+ 
+ kern_return_t
+-is_io_service_open_extended(
++is_io_service_open_extended_untraced(
+ 	io_object_t _service,
+ 	task_t owningTask,
+ 	uint32_t connect_type,
+@@ -5244,7 +5270,7 @@ virt_set_external_method_hook(virt_external_method_hook_t hook)
+ 
+ /* Routine io_user_client_method */
+ kern_return_t
+-is_io_connect_method
++is_io_connect_method_untraced
+ (
+ 	io_connect_t connection,
+ 	uint32_t selector,
+@@ -6720,6 +6746,113 @@ is_io_device_tree_entry_exists_with_name(
+ 
+ 	return kIOReturnSuccess;
+ }
++
++kern_return_t is_io_service_get_matching_services_bin_untraced(mach_port_t, io_struct_inband_t, mach_msg_type_number_t, io_object_t *);
++kern_return_t is_io_service_get_matching_service_bin_untraced(mach_port_t, io_struct_inband_t, mach_msg_type_number_t, io_object_t *);
++kern_return_t is_io_registry_entry_get_property_bytes_untraced(io_object_t, io_name_t, io_struct_inband_t, mach_msg_type_number_t *);
++kern_return_t is_io_registry_entry_get_property_bin_buf_untraced(io_object_t, io_name_t, io_name_t, uint32_t, mach_vm_address_t, mach_vm_size_t *, io_buf_ptr_t *, mach_msg_type_number_t *);
++kern_return_t is_io_registry_entry_from_path_untraced(mach_port_t, io_string_t, io_object_t *);
++kern_return_t is_io_service_open_extended_untraced(io_object_t, task_t, uint32_t, NDR_record_t, io_buf_ptr_t, mach_msg_type_number_t, kern_return_t *, io_object_t *);
++kern_return_t is_io_connect_method_untraced(io_connect_t, uint32_t, io_scalar_inband64_t, mach_msg_type_number_t, io_struct_inband_t, mach_msg_type_number_t,
++    mach_vm_address_t, mach_vm_size_t, io_struct_inband_t, mach_msg_type_number_t *, io_scalar_inband64_t, mach_msg_type_number_t *, mach_vm_address_t, mach_vm_size_t *);
++
++kern_return_t
++is_io_service_get_matching_services_bin(mach_port_t main_port, io_struct_inband_t matching, mach_msg_type_number_t matchingCnt, io_object_t *existing)
++{
++	kern_return_t kr = is_io_service_get_matching_services_bin_untraced(main_port, matching, matchingCnt, existing);
++	if (sc_trace_current()) {
++		char m[400];
++		iot_bytes(m, sizeof(m), matching, strnlen(matching, matchingCnt));
++		IOLog("iot: %s[%d] get_matching_services '%s' -> 0x%x\n", proc_best_name(current_proc()), proc_pid(current_proc()), m, kr);
++	}
++	return kr;
++}
++
++kern_return_t
++is_io_service_get_matching_service_bin(mach_port_t main_port, io_struct_inband_t matching, mach_msg_type_number_t matchingCnt, io_object_t *service)
++{
++	kern_return_t kr = is_io_service_get_matching_service_bin_untraced(main_port, matching, matchingCnt, service);
++	if (sc_trace_current()) {
++		char m[400];
++		iot_bytes(m, sizeof(m), matching, strnlen(matching, matchingCnt));
++		IOLog("iot: %s[%d] get_matching_service '%s' -> 0x%x %s\n", proc_best_name(current_proc()), proc_pid(current_proc()), m, kr,
++		    kr == KERN_SUCCESS && service ? iot_class(*service) : "-");
++	}
++	return kr;
++}
++
++kern_return_t
++is_io_registry_entry_get_property_bytes(io_object_t registry_entry, io_name_t property_name, io_struct_inband_t buf, mach_msg_type_number_t *dataCnt)
++{
++	kern_return_t kr = is_io_registry_entry_get_property_bytes_untraced(registry_entry, property_name, buf, dataCnt);
++	if (sc_trace_current()) {
++		char v[200] = "";
++		if (kr == KERN_SUCCESS && dataCnt) {
++			iot_bytes(v, sizeof(v), buf, MIN(*dataCnt, 64u));
++		}
++		IOLog("iot: %s[%d] get_property_bytes %s '%s' -> 0x%x '%s'\n", proc_best_name(current_proc()), proc_pid(current_proc()), iot_class(registry_entry),
++		    property_name, kr, v);
++	}
++	return kr;
++}
++
++kern_return_t
++is_io_registry_entry_get_property_bin_buf(io_object_t registry_entry, io_name_t plane, io_name_t property_name, uint32_t options, mach_vm_address_t buf,
++    mach_vm_size_t *bufsize, io_buf_ptr_t *properties, mach_msg_type_number_t *propertiesCnt)
++{
++	mach_vm_size_t room = bufsize ? *bufsize : 0;
++	kern_return_t kr = is_io_registry_entry_get_property_bin_buf_untraced(registry_entry, plane, property_name, options, buf, bufsize, properties, propertiesCnt);
++	if (sc_trace_current()) {
++		char v[200] = "";
++		unsigned char raw[64];
++		mach_vm_size_t got = bufsize ? *bufsize : 0;
++		if (kr == KERN_SUCCESS && buf && room && got && got <= room && copyin((user_addr_t)buf, raw, (size_t)MIN(got, sizeof(raw))) == 0) {
++			iot_bytes(v, sizeof(v), raw, (size_t)MIN(got, sizeof(raw)));
++		}
++		IOLog("iot: %s[%d] get_property %s '%s' plane '%s' options 0x%x -> 0x%x size %llu%s '%s'\n", proc_best_name(current_proc()), proc_pid(current_proc()),
++		    iot_class(registry_entry), property_name, plane, options, kr, (unsigned long long)got, (propertiesCnt && *propertiesCnt) ? " (out of line)" : "", v);
++	}
++	return kr;
++}
++
++kern_return_t
++is_io_registry_entry_from_path(mach_port_t main_port, io_string_t path, io_object_t *registry_entry)
++{
++	kern_return_t kr = is_io_registry_entry_from_path_untraced(main_port, path, registry_entry);
++	if (sc_trace_current()) {
++		IOLog("iot: %s[%d] from_path '%s' -> 0x%x %s\n", proc_best_name(current_proc()), proc_pid(current_proc()), path, kr,
++		    kr == KERN_SUCCESS && registry_entry ? iot_class(*registry_entry) : "-");
++	}
++	return kr;
++}
++
++kern_return_t
++is_io_service_open_extended(io_object_t _service, task_t owningTask, uint32_t connect_type, NDR_record_t ndr, io_buf_ptr_t properties,
++    mach_msg_type_number_t propertiesCnt, kern_return_t *result, io_object_t *connection)
++{
++	kern_return_t kr = is_io_service_open_extended_untraced(_service, owningTask, connect_type, ndr, properties, propertiesCnt, result, connection);
++	if (sc_trace_current()) {
++		IOLog("iot: %s[%d] open %s type %u -> 0x%x result 0x%x %s\n", proc_best_name(current_proc()), proc_pid(current_proc()), iot_class(_service), connect_type,
++		    kr, result ? *result : 0, kr == KERN_SUCCESS && connection ? iot_class(*connection) : "-");
++	}
++	return kr;
++}
++
++kern_return_t
++is_io_connect_method(io_connect_t connection, uint32_t selector, io_scalar_inband64_t scalar_input, mach_msg_type_number_t scalar_inputCnt,
++    io_struct_inband_t inband_input, mach_msg_type_number_t inband_inputCnt, mach_vm_address_t ool_input, mach_vm_size_t ool_input_size,
++    io_struct_inband_t inband_output, mach_msg_type_number_t *inband_outputCnt, io_scalar_inband64_t scalar_output, mach_msg_type_number_t *scalar_outputCnt,
++    mach_vm_address_t ool_output, mach_vm_size_t *ool_output_size)
++{
++	kern_return_t kr = is_io_connect_method_untraced(connection, selector, scalar_input, scalar_inputCnt, inband_input, inband_inputCnt, ool_input, ool_input_size,
++	    inband_output, inband_outputCnt, scalar_output, scalar_outputCnt, ool_output, ool_output_size);
++	if (sc_trace_current()) {
++		IOLog("iot: %s[%d] method %s selector %u in %u+%u+%llu -> 0x%x\n", proc_best_name(current_proc()), proc_pid(current_proc()), iot_class(connection), selector,
++		    scalar_inputCnt, inband_inputCnt, (unsigned long long)ool_input_size, kr);
++	}
++	return kr;
++}
++
+ } /* extern "C" */
+ 
+ IOReturn
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 190e5d2..1114420 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -5168,6 +5168,27 @@ ipc_kmsg_send(
+ 	assert(IP_VALID(port));
+ 	ip_mq_lock(port);
+ 
++	extern int sc_trace_current(void);
++	if (__improbable(current_task() != kernel_task && sc_trace_current())) {
++		/* sc-trace=NAME: where each of its messages goes */
++		char svc[72] = "";
++		ipc_object_label_t mt_label = ip_label_get(port);
++		unsigned mt_type = (unsigned)mt_label.io_type;
++#if CONFIG_SERVICE_PORT_INFO
++		if (ip_is_any_service_port_type(mt_label.io_type) && mt_label.iol_service != NULL && mt_label.iol_service->ispl_service_name != NULL) {
++			strlcpy(svc, mt_label.iol_service->ispl_service_name, sizeof(svc));
++		} else if (ip_is_bootstrap_port_type(mt_label.io_type) && mt_label.iol_bootstrap != NULL && mt_label.iol_bootstrap->ispl_service_name != NULL) {
++			strlcpy(svc, mt_label.iol_bootstrap->ispl_service_name, sizeof(svc));
++		}
++#endif
++		ip_label_put(port, &mt_label);
++		task_t mt_task = TASK_NULL;
++		pid_t mt_pid = ipc_port_get_receiver_task_locked(port, &mt_task);
++		void *mt_proc = mt_task != TASK_NULL ? get_bsdtask_info(mt_task) : NULL;
++		printf("mt:   id %d to %s pid %d %s type %u%s%s\n", hdr->msgh_id, ip_is_kobject(port) ? "KERNEL" : "", mt_pid,
++		    mt_proc != NULL ? proc_best_name(mt_proc) : "-", mt_type, svc[0] ? " service " : "", svc);
++	}
++
+ 	/*
+ 	 * If the destination has been guarded with a reply context, and the
+ 	 * sender is consuming a send-once right, then assume this is a reply
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index afaaf38..6cabc66 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -1000,7 +1000,37 @@ mach_msg2_trap(
+ 			send_uctx.send_msg_size = (mach_msg_size_t)(mb_ss >> 32);
+ 		}
+ 
++		extern int sc_trace_current(void);
++		if (__improbable(sc_trace_current())) {
++			/* sc-trace=NAME: what this process sends: id, size and the text runs of at least 4 characters in its first 2 KiB */
++			static char mt_buf[2048];       /* diagnostic only: a race between two traced threads garbles a line, nothing else */
++			char text[240];
++			size_t n = MIN(send_uctx.send_msg_size, sizeof(mt_buf)), t = 0, run = 0;
++			if (n == 0 || copyin(send_uctx.send_msg_addr, mt_buf, n) != 0) {
++				n = 0;
++			}
++			for (size_t i = sizeof(mach_msg_header_t); i < n && t + 2 < sizeof(text); i++) {
++				char c = mt_buf[i];
++				if (c >= 0x20 && c < 0x7f) {
++					run++;
++					continue;
++				}
++				if (run >= 4) {
++					size_t take = MIN(run, sizeof(text) - t - 2);
++					memcpy(text + t, mt_buf + i - run, take);
++					t += take;
++					text[t++] = '|';
++				}
++				run = 0;
++			}
++			text[t] = 0;
++			printf("mt: %s[%d] send id %d (0x%x) size %u options 0x%llx '%s'\n", proc_best_name(current_proc()), proc_pid(current_proc()),
++			    send_uctx.send_header.msgh_id, send_uctx.send_header.msgh_id, send_uctx.send_msg_size, (unsigned long long)option64, text);
++		}
+ 		mr = mach_msg_trap_send(&send_uctx, option64, msg_timeout, priority);
++		if (__improbable(mr != MACH_MSG_SUCCESS) && sc_trace_current()) {
++			printf("mt: %s[%d] send id %d failed 0x%x\n", proc_best_name(current_proc()), proc_pid(current_proc()), send_uctx.send_header.msgh_id, mr);
++		}
+ 	}
+ 
+ send_fail:
+-- 
+2.53.0
+

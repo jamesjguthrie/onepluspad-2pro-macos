@@ -1,0 +1,235 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64: restart through the MediaTek watchdog, start without macOS volumes
+
+mtk-wdt=, mtk-reset-after= and mtk-panic-hold= end a test with a software restart instead of a watchdog time-out, after which
+the T30 Pro preloader got stuck. owner-volumes=0 skips the Preboot and Data mounts, for a small test root disk.
+
+
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index f050d20..94163ac 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8787,19 +8787,26 @@ load_init_program(proc_t p)
+ 
+ #if DEVELOPMENT || DEBUG
+ 	user_addr_t init_envp = USER_ADDR_NULL;
++	/* owner-volumes=0: start from the root disk alone, without macOS's Preboot and Data volumes */
++	uint32_t owner_volumes = 1;
++	(void)PE_parse_boot_argn("owner-volumes", &owner_volumes, sizeof(owner_volumes));
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
++	if (owner_volumes) {
+ 	boot_progress_stage("Preboot mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+ 	boot_progress_stage("Preboot mount returned");
+ 	printf("owner: Preboot %s at /System/Volumes/Preboot: %d (stage %d)\n", native_owner_cache_device_path, cache_error,
+ 	    native_owner_cache_stage);
+ 	if (cache_error) panic("offline owner Preboot mount failed: %d", cache_error);
++	}
+ #endif
+ #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	if (owner_volumes) {
+ 	boot_progress_stage("Data mount enter");
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ 	boot_progress_stage("Data mount returned");
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
++	}
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+ 	boot_progress_stage("temporary watchdog launch policy enter");
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 44d6dcf..d9dc383 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -973,6 +973,7 @@ ml_read_psci_conduit(void)
+ #include <kern/thread_call.h>
+ #include <kern/processor.h>
+ #include <arm64/sm8750_pm.h>
++#include <arm64/mtk_reset.h>
+ #include "sm8750_guard_policy.h"
+ #include "erhai_halt_policy.h"
+ #include "sm8750_orderly_policy.h"
+@@ -1071,6 +1072,12 @@ sm8750_psci_reset(void)
+ 	}
+ }
+ 
++void
++ml_psci_system_reset(void)
++{
++	sm8750_psci_reset();
++}
++
+ static void
+ erhai_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ {
+@@ -1754,6 +1761,9 @@ sm8750_pe_halt_restart(unsigned int type)
+ 	sm8750_restart_begin("PE_halt_restart", 0);
+ 	printf("erhai-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
+ 	    sm8750_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
++	if (fn == SM8750_PSCI_SYSTEM_RESET) {
++		mtk_reset_now();
++	}
+ 	__builtin_arm_dsb(0xf);
+ 	const int32_t ret = sm8750_psci_call(fn);
+ 	printf("erhai-psci-halt: PSCI %s returned %d\n", name, ret);
+diff --git a/osfmk/arm64/mtk_reset.c b/osfmk/arm64/mtk_reset.c
+new file mode 100644
+index 0000000..b480d27
+--- /dev/null
++++ b/osfmk/arm64/mtk_reset.c
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * MediaTek watchdog (TOPRGU): end an unattended test with a software restart, not a watchdog time-out.
++ *
++ *   mtk-wdt=ADDRESS         physical address of the watchdog; without it nothing here does anything
++ *   mtk-reset-after=SECONDS feed the watchdog until this uptime, then restart (0 or absent: the watchdog is not fed)
++ *   mtk-panic-hold=SECONDS  how long a panic stays on the screen before the restart (default 20)
++ *
++ * After a time-out, MediaTek's preloader tries to keep the old memory contents, and on the T30 Pro it got stuck doing
++ * that. The restart register is the one Linux's mtk_wdt.c writes. If it does nothing, PSCI SYSTEM_RESET follows.
++ */
++#include <kern/clock.h>
++#include <kern/startup.h>
++#include <kern/thread_call.h>
++#include <arm/machine_routines.h>
++#include <arm64/mtk_reset.h>
++#include <arm64/proc_reg.h>
++#include <mach/mach_time.h>
++#include <pexpert/pexpert.h>
++
++#define WDT_RST         0x08
++#define WDT_RST_KEY     0x1971u
++#define WDT_SWRST       0x14
++#define WDT_SWRST_KEY   0x1209u
++#define FEED_SECONDS    5
++
++static vm_offset_t wdt;
++static uint64_t reset_after_ns;
++static uint32_t panic_hold = 20;
++static thread_call_t tick_call;
++
++static void
++wdt_write(unsigned reg, uint32_t v)
++{
++	*(volatile uint32_t *)(wdt + reg) = v;
++	__builtin_arm_dsb(0xf);
++}
++
++void
++mtk_reset_now(void)
++{
++	if (wdt == 0) {
++		return;
++	}
++	for (int i = 0; i < 10; i++) {
++		wdt_write(WDT_SWRST, WDT_SWRST_KEY);
++		delay(100000);
++	}
++}
++
++void
++mtk_reset_after_panic(void)
++{
++	if (wdt == 0) {
++		return;
++	}
++	/* Interrupts are off here: count on the hardware counter alone. */
++	for (uint32_t s = 0; s < panic_hold; s++) {
++		wdt_write(WDT_RST, WDT_RST_KEY);
++		delay(1000000);
++	}
++	mtk_reset_now();
++	ml_psci_system_reset();
++}
++
++static void
++tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	uint64_t now, deadline;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++	if (now >= reset_after_ns) {
++		printf("mtk-reset-after: %llu s reached, restarting\n", reset_after_ns / NSEC_PER_SEC);
++		delay(200000);
++		mtk_reset_now();
++		printf("mtk-reset-after: still running, PSCI SYSTEM_RESET\n");
++		ml_psci_system_reset();
++		return;         /* the watchdog is not fed any more */
++	}
++	wdt_write(WDT_RST, WDT_RST_KEY);
++	uint64_t wait = reset_after_ns - now;
++	if (wait > FEED_SECONDS * NSEC_PER_SEC) {
++		wait = FEED_SECONDS * NSEC_PER_SEC;
++	}
++	nanoseconds_to_absolutetime(wait, &deadline);
++	thread_call_enter_delayed(tick_call, mach_absolute_time() + deadline);
++}
++
++static void
++mtk_reset_init(void)
++{
++	uint64_t base = 0;
++	uint32_t secs = 0;
++	if (!PE_parse_boot_argn("mtk-wdt", &base, sizeof(base)) || base == 0 || (base & 0xfff) != 0) {
++		return;
++	}
++	wdt = ml_io_map(base, 0x1000);
++	(void)PE_parse_boot_argn("mtk-panic-hold", &panic_hold, sizeof(panic_hold));
++	(void)PE_parse_boot_argn("mtk-reset-after", &secs, sizeof(secs));
++	printf("mtk-reset: watchdog at %#llx, restart after %u s, after a panic %u s\n", base, secs, panic_hold);
++	if (secs != 0) {
++		reset_after_ns = (uint64_t)secs * NSEC_PER_SEC;
++		tick_call = thread_call_allocate_with_options(tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
++		tick(NULL, NULL);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, mtk_reset_init);
+diff --git a/osfmk/arm64/mtk_reset.h b/osfmk/arm64/mtk_reset.h
+new file mode 100644
+index 0000000..a087bb5
+--- /dev/null
++++ b/osfmk/arm64/mtk_reset.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef MTK_RESET_H
++#define MTK_RESET_H
++/* Each returns at once without mtk-wdt=, so every other machine keeps its own way to restart. */
++void mtk_reset_now(void);
++void mtk_reset_after_panic(void);
++void ml_psci_system_reset(void);
++#endif
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index f2137e8..fd70018 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -70,6 +70,7 @@ osfmk/arm/machine_routines_common.c		standard
+ osfmk/arm64/lock_ticket_pv.c		optional config_pv_ticket
+ osfmk/arm64/machine_routines.c		standard
+ osfmk/arm64/sm8750_pm.c		standard
++osfmk/arm64/mtk_reset.c		standard
+ osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
+ osfmk/arm64/machine_task.c		standard
+ osfmk/arm/machine_routines_apple.c	optional nos_arm_asm
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 3124346..4c9bf50 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -266,6 +266,7 @@ const char *debugger_panic_str = NULL;
+ va_list *debugger_panic_args = NULL;
+ #if defined(__arm64__) && defined(XNU_VM_GUEST)
+ #include <arm64/erhai_reset_cause.h>
++#include <arm64/mtk_reset.h>
+ extern void erhai_reset_cause_set(uint8_t cause);
+ extern void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *args);
+ #endif
+@@ -1377,6 +1378,9 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++#if defined(__arm64__)
++	mtk_reset_after_panic();
++#endif
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */

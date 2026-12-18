@@ -1,0 +1,56 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64e-compat: run an instruction again that another thread has rewritten
+
+A thread can be interrupted between its undefined instruction trap and the
+kernel's read of the instruction. If another thread runs the same code in
+between, the kernel finds the replacement, which it took for an undefined
+instruction and killed the program. When that was launchd's FIPS self-test,
+the system panicked.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index cb41e61..f5f86f5 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1444,6 +1444,22 @@ virt_compat_step(arm_saved_state_t *state, uint32_t instr, uint32_t replacement)
+ 	return true;
+ }
+ 
++/*
++ * One of virt_compat_replacement's results. Every CPU has these, so if one is found where an undefined instruction trapped, another thread
++ * rewrote it between the trap and the read of it.
++ */
++static bool
++virt_compat_is_replacement(uint32_t instr)
++{
++	return instr == 0xD503201F || instr == 0xD5033FDF ||            /* NOP, ISB */
++	       (instr & 0xFFFFFFE0) == 0xAA1F03E0 || (instr & 0xFFFFFFE0) == 0xD2800000 ||      /* MOV Xd, XZR and #0 */
++	       (instr & 0xFFDFFC1F) == 0xD61F0000 || instr == 0xD65F03C0 ||     /* BR, BLR, RET */
++	       (instr & 0xFFC00000) == 0xF9400000 || (instr & 0xFFE00400) == 0xF8400000 ||      /* LDR, LDUR */
++	       (instr & 0xFFE00C00) == 0xF8400C00 ||                    /* LDR pre-index */
++	       (instr & 0x3FFFFC00) == 0x08DFFC00 || (instr & 0x3FFFFC00) == 0x089FFC00 ||      /* LDAR, STLR */
++	       (instr & 0xFFFFFFE0) == 0xD53BE040 || (instr & 0xFFFFFFE0) == 0xD53BE020;        /* MRS Xt, CNTVCT_EL0 and CNTPCT_EL0 */
++}
++
+ static bool
+ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ {
+@@ -1465,6 +1481,15 @@ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ 	if (virt_compat_emulate(state, instr)) {
+ 		return true;
+ 	}
++	if (virt_compat_is_replacement(instr)) {
++		static _Atomic uint32_t races;
++		uint32_t n = os_atomic_inc(&races, relaxed);
++		if (n <= 8 || virt_arm64e_compat_log) {
++			printf("arm64e-compat: %s[%d] pc 0x%llx already rewritten to %08x, run again (%u)\n", proc_best_name(current_proc()),
++			    proc_pid(current_proc()), get_saved_state_pc(state), instr, n);
++		}
++		return true;
++	}
+ 	printf("arm64e-compat: %s[%d] undefined instruction %08x at pc 0x%llx\n", proc_best_name(current_proc()),
+ 	    proc_pid(current_proc()), instr, get_saved_state_pc(state));
+ 	return false;
+-- 
+2.53.0
+

@@ -1,0 +1,163 @@
+SPDX-License-Identifier: APSL-2.0
+
+log-kills=1: print where a program crashed or is stuck
+
+Registers and frames at a fatal exception. SIGABRT or SIGINFO sent to another
+process prints the frames of all its threads and its workqueue counters.
+
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index ae41ebf..422f5b0 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -2049,6 +2049,8 @@ build_signal_reason(int signum, const char *procname)
+  */
+ /* log-kills=1: say why a process is killed (os_reason namespaces and codes: bsd/sys/reason.h). */
+ TUNABLE(uint32_t, log_kills, "log-kills", 0);
++extern void log_workqueue(struct proc *p);   /* pthread_workqueue.c */
++extern void log_user_stacks(task_t task, const char *name, int pid, int signum);   /* sleh.c */
+ 
+ static void
+ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum, os_reason_t signal_reason)
+@@ -2086,6 +2088,10 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+ 		    current_proc()->p_comm, proc_getpid(current_proc()), signal_reason ? signal_reason->osr_namespace : -1,
+ 		    signal_reason ? signal_reason->osr_code : 0);
+ 	}
++	if ((signum == SIGABRT || signum == SIGINFO) && log_kills && p != PROC_NULL && p != current_proc() && proc_task(p) != TASK_NULL) {
++		log_workqueue(p);
++		log_user_stacks(proc_task(p), p->p_comm, proc_getpid(p), signum);
++	}
+ 	if (signum == SIGKILL && p == initproc) {
+ 		if (signal_reason == NULL) {
+ 			panic_plain("unexpected SIGKILL of %s %s (no reason provided)",
+diff --git a/bsd/pthread/pthread_workqueue.c b/bsd/pthread/pthread_workqueue.c
+index cb27db6..9218110 100644
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -5331,3 +5331,20 @@ workq_init(void)
+ 	thread_deallocate_daemon_register_queue(&workq_deallocate_queue,
+ 	    workq_deallocate_queue_invoke);
+ }
++
++/* log-kills=1: the thread pool of a program that is sent SIGINFO or SIGABRT: are there requests that got no thread? */
++extern void log_workqueue(struct proc *p);
++void
++log_workqueue(struct proc *p)
++{
++	struct workqueue *wq = proc_get_wqptr(p);
++
++	if (wq == NULL) {
++		return;
++	}
++	wq_thactive_t act = os_atomic_load_wide(&wq->wq_thactive, relaxed);
++	printf("log-kills: pool %s[%d] flags 0x%x requests %u threads %u idle %u scheduled %u constrained %u dying %u cooperative-best %u active 0x%llx%016llx\n",
++	    proc_best_name(p), proc_getpid(p), (uint32_t)os_atomic_load(&wq->wq_flags, relaxed), wq->wq_reqcount, wq->wq_nthreads, wq->wq_thidlecount,
++	    wq->wq_threads_scheduled, wq->wq_constrained_threads_scheduled, wq->wq_thdying_count, wq->wq_cooperative_queue_best_req_qos,
++	    (uint64_t)((unsigned __int128)act >> 64), (uint64_t)act);
++}
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 1780c2a..af90566 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -107,6 +107,9 @@ ux_exception(int                        exception,
+ 	return 0;
+ }
+ 
++extern const uint32_t log_kills;   /* kern_sig.c */
++extern void log_user_crash(const char *name, int pid, int signum, uint64_t code, uint64_t subcode);   /* sleh.c */
++
+ /*
+  * Sends the corresponding UNIX signal to a thread that has triggered a Mach exception.
+  */
+@@ -174,6 +177,9 @@ handle_ux_exception(thread_t                    thread,
+ 
+ 	/* Send signal to thread */
+ 	if (ux_signal != 0) {
++		if (log_kills && thread == current_thread()) {
++			log_user_crash(p->p_comm, proc_getpid(p), ux_signal, (uint64_t)code, (uint64_t)subcode);
++		}
+ 		ut->uu_exception = exception;
+ 		//ut->uu_code = code; // filled in by threadsignal
+ 		ut->uu_subcode = subcode;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 58594cc..cb41e61 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3760,3 +3760,75 @@ sleh_panic_lockdown_should_initiate_el1_sp0_sync(uint64_t esr, uint64_t elr,
+ }
+ __SECURITY_STACK_DISALLOWED_POP
+ #endif /* CONFIG_SPTM */
++
++/* log-kills=1: where a program was when a fatal exception hit it. Runs on the thread itself. */
++extern void log_user_crash(const char *name, int pid, int signum, uint64_t code, uint64_t subcode);
++void
++log_user_crash(const char *name, int pid, int signum, uint64_t code, uint64_t subcode)
++{
++	thread_t thread = current_thread();
++	struct arm_saved_state *regs = get_user_regs(thread);
++	uint64_t frame[2], fp;
++
++	if (regs == NULL || !is_saved_state64(regs)) {
++		return;
++	}
++	printf("log-kills: crash %s[%d] signal %d code 0x%llx 0x%llx header 0x%llx pc 0x%llx lr 0x%llx sp 0x%llx\n", name, pid, signum, code, subcode,
++	    (uint64_t)get_threadtask(thread)->mach_header_vm_address, (uint64_t)get_saved_state_pc(regs), (uint64_t)get_saved_state_lr(regs), (uint64_t)get_saved_state_sp(regs));
++	for (int i = 0; i < 28; i += 4) {
++		printf("log-kills: x%d 0x%llx 0x%llx 0x%llx 0x%llx\n", i, (uint64_t)get_saved_state_reg(regs, i), (uint64_t)get_saved_state_reg(regs, i + 1),
++		    (uint64_t)get_saved_state_reg(regs, i + 2), (uint64_t)get_saved_state_reg(regs, i + 3));
++	}
++	fp = get_saved_state_fp(regs);
++	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
++		if (copyin((user_addr_t)fp, (char *)frame, sizeof(frame)) != 0) {
++			break;
++		}
++		printf("log-kills: frame %d 0x%llx\n", i, frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++}
++
++/* log-kills=1: where all threads of another program are, printed when it is sent SIGABRT or SIGINFO, which is harmless (to find out what a stuck program waits for). */
++extern void log_user_stacks(task_t task, const char *name, int pid, int signum);
++void
++log_user_stacks(task_t task, const char *name, int pid, int signum)
++{
++	struct { uint64_t pc, lr, fp; } at[16];
++	int count = 0;
++	thread_t thread;
++	vm_map_t map = get_task_map_reference(task);
++
++	if (map == VM_MAP_NULL) {
++		return;
++	}
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		struct arm_saved_state *regs = get_user_regs(thread);
++		if (regs != NULL && is_saved_state64(regs) && count < 16) {
++			at[count].pc = get_saved_state_pc(regs);
++			at[count].lr = get_saved_state_lr(regs);
++			at[count++].fp = get_saved_state_fp(regs);
++		}
++	}
++	task_unlock(task);
++	for (int t = 0; t < count; t++) {
++		uint64_t frame[2], fp = at[t].fp;
++		printf("log-kills: crash %s[%d] signal %d thread %d of %d header 0x%llx pc 0x%llx lr 0x%llx\n", name, pid, signum, t, count,
++		    (uint64_t)task->mach_header_vm_address, at[t].pc, at[t].lr);
++		for (int i = 0; i < 20 && fp != 0 && (fp & 7) == 0; i++) {
++			if (vm_map_read_user(map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++				break;
++			}
++			printf("log-kills: frame %d 0x%llx\n", i, frame[1]);
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++	}
++	vm_map_deallocate(map);
++}
+-- 
+2.53.0
+

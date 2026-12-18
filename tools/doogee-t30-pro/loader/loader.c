@@ -25,6 +25,7 @@ typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; 
 struct seg { u64 vmaddr, vmsize, off, size; };
 struct payload {
 	u64 magic, nseg, virt_base, entry, kernel_end, adt_off, adt_size, total;
+	struct { u64 base, size, slot; } extra[2];	/* root disk and trust cache; slot: where the device tree names them */
 	char cmdline[1024];
 	struct seg seg[];
 };
@@ -217,6 +218,12 @@ void loader_main(u64 dtb, u64 el, u64 base)
 		copy(p->seg[i].vmaddr + slide, (u64)p + p->seg[i].off, p->seg[i].size);
 	u64 adt = UP(p->kernel_end + slide, PAGE), ba = UP(adt + p->adt_size, PAGE);
 	copy(adt, (u64)p + p->adt_off, p->adt_size);
+	for (int n = 0; n < 2; n++) {		/* /chosen/memory-map; a slot may be only 4-byte aligned */
+		u64 v[2] = { p->extra[n].base + slide, p->extra[n].size };
+		if (!v[1]) continue;
+		for (int i = 0; i < 4; i++) ((volatile u32 *)(adt + p->extra[n].slot))[i] = ((u32 *)v)[i];
+		line2(n ? "TRUST CACHE" : "ROOT DISK", v[0], v[0] + v[1], 1, 0xffffffff);
+	}
 	volatile struct boot_args *a = (volatile struct boot_args *)ba;
 	a->revision = 2; a->version = 2;
 	a->virt_base = p->virt_base; a->phys_base = phys; a->mem_size = size; a->top = ba + PAGE;

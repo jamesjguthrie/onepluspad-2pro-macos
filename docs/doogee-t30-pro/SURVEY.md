@@ -27,7 +27,7 @@ Read-only, over adb as the unprivileged shell user, plus fastboot queries that r
 | Panel bias | RT4831, i2c 6-0011 | bound `gate_ic_i2c_rt4831` |
 | Touch | FocalTech, i2c 0-0038 | bound `fts_ts`; gt9xx and jadard nodes unbound |
 | GPU | Mali-G57 MC2; stock driver r32p1, Vulkan 1.3 | SurfaceFlinger, vkjson |
-| Storage | UFS at 0x11270000; partitions on `sdc` | `ro.boot.boot_devices` |
+| Storage | UFS 2.2, SK hynix, 238 GiB, 4 KiB blocks, controller at 0x11270000; see "Storage controller" | bootloader log, `ro.boot.boot_devices` |
 | PMIC | MT6366 | device tree, modules |
 | USB-C / charger | MT6375 (i2c 5-0034) and SC8989x (i2c 6-006a) | both bound |
 | USB data | MUSB (`musb-hdrc`) | `/sys/class/udc` |
@@ -36,6 +36,19 @@ Read-only, over adb as the unprivileged shell user, plus fastboot queries that r
 | Wi-Fi/BT/GPS | CONNSYS 0x6789, RF die MT6631, `wlan_drv_gen4m_6789` | properties, modules |
 | Accelerometer | MC3416 (sensor hub) | sensorservice |
 | Light/proximity | STK3x1x (sensor hub) | sensorservice |
+
+## Storage controller (UFS, studied 2026-12-17, read-only)
+Sources: the tablet's device tree, its own `ufs-mediatek-mod.ko` (2023 `vendor_boot_b`, disassembled), Android's sysfs, the bootloader log, and HelioDarwin (XNU on another MT6789 device)
+- Registers 0x11270000, size 0x2300, `mediatek,mt8183-ufshci`. Interrupt SPI 137 = GIC 169, level (Android shows the same)
+- No IOMMU and no `dma-coherent` in the node: physical addresses go to the controller as they are, and the driver must clean and invalidate the caches itself
+- Three units of 4 KiB blocks: LU 0 and LU 1 (4 MiB each, preloader), LU 2 (62,480,384 blocks, 238 GiB) with the GPT. After a reset each answers the first command with UNIT ATTENTION (ASC 29)
+- The bootloader runs the link at HS gear 3, rate B, and leaves clocks, power and reference clock on (the last point is seen on HelioDarwin's device, not measured here)
+- MediaTek's own steps, read from the module:
+  - Device reset: secure call 0xc2000276 with (2, 0), wait 10 us, (2, 1), wait 10 ms
+  - Reference clock: register 0x144, bit 0 request, bit 1 answer; secure call (8, 1) before switching on
+  - Before enabling the controller: resets in infracfg (0x130 bit 15, 0x140 bit 7, 0x150 bit 21; clear registers +4), then set bit 7 of register 0x140
+  - Before link start: attributes 0xd0a8 = 0, 0x155e = 0, clear bit 6 of 0xd0a6
+  - After link start: only clock gating (0xd0a6 |= 0xd, clear bit 5 of 0xd0a1); can be left out
 
 ## Firmware environment
 - Trusty and Nebula (GenieZone) nodes present; `gz` partition and modules in use
@@ -166,3 +179,58 @@ How to build it: [BUILD.md](BUILD.md). The results on the tablet are in the two 
 - Read from the loader's screen: RAM 0x40000000-0x240000000; XNU was given 0x140000000-0x23e000000 (about 4 GB), arguments at 0x1416cc000, entry 0x140541488. The reservations match the bootloader log, plus dramc pages at 0x13ffff000 and 0x23ffff000 and TEE areas at 0x23f200000-0x23fe20000
 - The bootloader's "Orange State" text overlays the framebuffer about two thirds of the way down and stays there (XNU and the loader do not draw it)
 - Not tested yet: the interrupt controller and timer under XNU (the panic comes before they are needed), the other seven CPUs, the A76 cores, memory below 4 GiB
+
+## Kernel collection, in emulation (2026-12-15)
+
+This and the following sections record each step as it was first done, with what was true that day. The current state is in the [README](../../README.md).
+
+Not run on the tablet yet.
+
+- Beyond ARMv8.2 the 36 kexts of the project's desktop list use only pointer authentication, plus SHA-3 (EOR3) in FairPlayIOKit. corecrypto also has SHA-3 and SHA-512 code, which it selects from the CPU's ID registers, and the DIT and SB instructions. The list was made by disassembly; its dependencies were not all checked
+- `tools/doogee-t30-pro/collection/armv82.py` replaces each of these (not SHA-3/SHA-512) with one ARMv8.2 instruction in place. 47 encodings were compared with the assembler's
+- XNU without pointer authentication stops relocating at the first signed pointer in a chain, without a message, so all of them are written unsigned
+- corecrypto's hash of its own code is recomputed after the rewrite, as the project already does after relocating it. All self-tests pass, 20 of 20 runs
+- AppleImage4 needs `crypto-hash-method` (and gets a zero `boot-manifest-hash`) in the device tree: there is no Apple boot manifest
+- With 11 kexts, the kernel finishes `bsd_init` and waits for a root disk: 8 of 8 runs on Cortex-A55 and 8 of 8 on Cortex-A76, with QEMU's interrupt controller and timer
+
+### On the tablet (2026-12-15, filmed)
+
+- The same collection starts on the T30 Pro, goes through `bsd_init` and ends at "Waiting on ... IOMedia", as in QEMU. So the real GICv3 and timer work under XNU, on the one CPU that is used
+- After the watchdog restart the preloader hung in its "DDR reserve" path (it tries to keep memory contents over a watchdog restart) and restarted every 25 s, for about 13 minutes. It then started Android on slot b without help; why it ended is not known. Slot data and partitions were intact
+
+## Root disk and clean restart (2026-12-15)
+
+- With `com.apple.filesystems.apfs` added (13 kexts) XNU mounts a 24 MB APFS memory disk (`rd=md0`) as root and runs a small static program of our own as process 1. The program is listed in a trust cache that the loader passes to XNU; code signing stays on
+- 16 of 16 runs (8 Cortex-A55, 8 Cortex-A76) print from that program and then restart on the timer. A deliberate panic restarts too. The values written to the watchdog were read back: 0x1971 (feed), 0x1209 (restart)
+- On the tablet (one run, filmed): the same program printed 18 lines, the timer restarted the tablet at 90 s through the watchdog register (the PSCI fallback was not reached), and Android came back 152 s after the restart command, without the preloader loop
+
+## Apple's command-line programs (emulation 2026-12-15, tablet 2026-12-16)
+
+On the tablet (one run, filmed): all 9 commands ran to the end, as in QEMU. Every exit code that can be read in the video is 0; one is covered by leftover bootloader text. Android came back 165 s after the restart command. The bootloader starts a `boot_a` whose content is larger than the stock image, with the AVB data moved behind it.
+
+- `echo`, `uname`, `ls`, `bash` and `sh` from macOS 27.3 run unmodified on an emulated Cortex-A55 and Cortex-A76 without pointer authentication: 8 of 8 boots, every command finishes with code 0. Signature checks stay on
+- XNU did not write relocated authenticated pointers back when built without pointer authentication (`vm_shared_region_slide_page_v5`), so no shared cache with that format could work
+- Replacing instructions in the shared page of a file broke the next start of small programs, whose header shares a page with code. Those pages are now left alone and the instructions emulated
+- About 39 MB of the 7.2 GB shared cache is enough for these programs. Missing blocks are holes in the files; XNU refuses a page in a hole. Checking the whole cache took 72 s in QEMU, 0.4 s when the holes are skipped
+
+## Apple's launchd (2026-12-16)
+
+On the tablet (one run, filmed): as in emulation. launchd starts the test service, which exits with code 0 after 66 ms; Android came back 180 s after the restart command.
+
+- The unmodified launchd of macOS 27.3 runs as process 1, starts a test service through `xpcproxy` and sees it exit with code 0: 8 of 8 boots (4 Cortex-A55, 4 Cortex-A76), signature checks on
+- It starts in its restore mode, in which it skips most boot tasks (fsck, mount and others). A normal macOS start is therefore not shown by this
+- dyld's early step libignition is switched off (`dyld_flags=8`), because the test disk has no Preboot volume or cryptexes. XNU did not pass that boot argument on to dyld; a small patch does
+
+### Normal boot mode, in emulation only (2026-12-16)
+
+- With a registered disk that has macOS's volumes, launchd finishes its boot tasks ("Early boot complete") and starts a test service: 8 of 8 boots (4 Cortex-A55, 4 Cortex-A76), signature checks on, no missing block touched. Not run on the tablet
+- 19 optional boot tasks are skipped because their programs are not on the test disk, among them rootless-init and prng_seedctl
+- Replacing instructions in corecrypto's code broke the hash it takes of itself in the FIPS self-test. Those instructions are now emulated and the code stays as signed
+- Apple's syslogd and notifyd run unmodified and work: messages reach system.log and the database, a notification gets from one process to another. 8 of 8 boots, in emulation only. launchd starts a service as Apple's only if its files carry the "restricted" flag, as on a Mac
+
+### logd, in emulation only (2026-12-16)
+
+- Apple's logd and logd_helper run unmodified: a message sent with `logger` is read back with `log show`, with the kernel's messages. 8 of 8 boots (4 Cortex-A55, 4 Cortex-A76), signature checks on, no missing block touched. Not run on the tablet
+- A short program that logs while logd_helper is still starting stays unreadable ("compose failure") until it logs again; the test therefore waits 15 s. The cause inside logd_helper is not known
+- XNU's AMP scheduler gave utility and background work a width of 0 when the device tree has performance cores only, as ours does for now. Such workqueue requests never got a thread, and `log show` waited forever. It now uses the performance cores' count (`tools/doogee-t30-pro/kernel/patches/0010`)
+- logd needs an existing `/Library/Preferences`, and for the shared cache a 183 MB file of format texts in `/private/var/db/uuidtext/dsc`. On a Mac logd_helper makes that file from the whole cache; `tools/doogee-t30-pro/userland/uuidtext.py` makes the same file, checked byte for byte against one written by Apple's helper for another cache

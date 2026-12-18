@@ -1,0 +1,52 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64e-compat: emulate EOR3 (FEAT_SHA3) in user programs
+
+The A55 and A76 lack SHA-3. fairplayd (945) and CoreFP (1283) use EOR3 in
+signed code, so each one is emulated on its trap from the thread's saved
+vector registers, without rewriting. A counter logs at powers of ten.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c7c4c80..dff4672 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1363,6 +1363,26 @@ virt_compat_emulate(arm_saved_state_t *state, uint32_t instr)
+ 			virt_compat_set_xreg(ss, rt, value, false);
+ 		}
+ 		__builtin_arm_dmb(DMB_ISH);
++	} else if ((instr & 0xFFE08000) == 0xCE000000) {
++		/*
++		 * EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B (FEAT_SHA3, ARMv8.2 optional; the A55 and A76 lack it): Vd = Vn ^ Vm ^ Va.
++		 * Signed programs (fairplayd, CoreFP) use it in loops, so it is emulated on every trap, never rewritten. The exception
++		 * entry saved all 32 vector registers of the thread here, and the return loads them from here.
++		 */
++		arm_neon_saved_state_t *neon = current_thread()->machine.uNeon;
++		if (neon == NULL || !is_neon_saved_state64(neon)) {
++			return false;
++		}
++		uint128_t *q = neon_state64(neon)->v.q;
++		q[instr & 0x1F] = q[(instr >> 5) & 0x1F] ^ q[(instr >> 16) & 0x1F] ^ q[(instr >> 10) & 0x1F];
++		static _Atomic uint64_t eor3s;
++		uint64_t n = os_atomic_inc(&eor3s, relaxed);
++		for (uint64_t p = 1; p <= n && p <= 10000000000000ull; p *= 10) {
++			if (n == p) {
++				printf("arm64e-compat: EOR3 emulated %llu times, last %s[%d] pc 0x%llx %08x\n", n, proc_best_name(current_proc()),
++				    proc_pid(current_proc()), get_saved_state_pc(state), instr);
++			}
++		}
+ 	} else {
+ 		return false;
+ 	}
+@@ -1502,6 +1522,9 @@ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ 	if (!virt_arm64e_compat || !PSR64_IS_USER64(get_saved_state_cpsr(state))) {
+ 		return false;
+ 	}
++	if ((instr & 0xFFE08000) == 0xCE000000) {          /* EOR3: emulated every time, no rewriting, so no page lookup or lock */
++		return virt_compat_emulate(state, instr);
++	}
+ 	const uint64_t pc = get_saved_state_pc(state);
+ 	if (virt_compat_header_page(pc)) {
+ 		uint32_t replacement = virt_compat_replacement(instr);
+-- 
+2.53.0
+

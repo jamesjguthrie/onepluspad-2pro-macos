@@ -1,0 +1,55 @@
+SPDX-License-Identifier: APSL-2.0
+
+sc-trace=NAME: also kernel-side service look-ups made on those processes threads
+
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 9d9d208..7a009e4 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include <IOKit/system.h>
+ #include <IOKit/IOService.h>
++extern "C" int sc_trace_current(void);   /* bsd/dev/arm/systemcalls.c */
+ #include <libkern/OSDebug.h>
+ #include <libkern/c++/OSAllocation.h>
+ #include <libkern/c++/OSContainers.h>
+@@ -6422,6 +6423,10 @@ IOService::copyMatchingService( OSDictionary * matching )
+ 	    kIOServiceMatchedState, kIONotifyOnce );
+ 
+ 	UNLOCKNOTIFY();
++	if (sc_trace_current()) {
++		IOLog("iot: %s[%d] kernel copyMatchingService -> %s\n", proc_best_name(current_proc()), proc_pid(current_proc()),
++		    service ? service->getMetaClass()->getClassName() : "none");
++	}
+ 
+ 	return service;
+ }
+@@ -6830,7 +6835,12 @@ IOService *
+ IOService::waitForMatchingService( OSDictionary * matching,
+     uint64_t timeout)
+ {
+-	return IOService::waitForMatchingServiceWithToken(matching, timeout, NULL);
++	IOService * found = IOService::waitForMatchingServiceWithToken(matching, timeout, NULL);
++	if (sc_trace_current()) {
++		IOLog("iot: %s[%d] kernel waitForMatchingService (timeout %llu) -> %s\n", proc_best_name(current_proc()), proc_pid(current_proc()),
++		    (unsigned long long)timeout, found ? found->getMetaClass()->getClassName() : "none");
++	}
++	return found;
+ }
+ 
+ IOService *
+@@ -6963,6 +6973,10 @@ IOService::serviceMatching( const char * name,
+ 	if (!str) {
+ 		return NULL;
+ 	}
++	if (sc_trace_current()) {
++		/* sc-trace=NAME: a kernel-side look-up made on that process's thread (a kext serving one of its calls) */
++		IOLog("iot: %s[%d] kernel serviceMatching '%s'\n", proc_best_name(current_proc()), proc_pid(current_proc()), name);
++	}
+ 
+ 	table = serviceMatching( str, table );
+ 	str->release();
+-- 
+2.53.0
+

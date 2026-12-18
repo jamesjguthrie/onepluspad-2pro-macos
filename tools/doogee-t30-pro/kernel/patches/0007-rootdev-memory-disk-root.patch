@@ -1,0 +1,24 @@
+SPDX-License-Identifier: APSL-2.0
+
+bsd_init: take rootdev=md0 for a memory disk root too
+
+IOKit accepts rd= and rootdev= alike, bsd_rooted_ramdisk() only knew rd=. launchd takes the text rd=md0 for a restore environment and
+skips its boot tasks, so a normal start from a memory disk needs the other name. Other root devices are not affected.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5362b32..811ab73 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -458,7 +458,8 @@ bsd_rooted_ramdisk(void)
+ 		panic("failed to allocate devpath string!");
+ 	}
+ 
+-	if (PE_parse_boot_argn("rd", dev_path, MAXPATHLEN)) {
++	/* as IORamDiskBSDRoot() and IOFindBSDRoot(): rootdev= is the other name of rd= */
++	if (PE_parse_boot_argn("rd", dev_path, MAXPATHLEN) || PE_parse_boot_argn("rootdev", dev_path, MAXPATHLEN)) {
+ 		if (strncmp(dev_path, RAMDEV, strlen(RAMDEV)) == 0) {
+ 			is_ramdisk = true;
+ 		}
+-- 
+2.53.0
+

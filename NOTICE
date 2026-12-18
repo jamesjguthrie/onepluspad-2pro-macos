@@ -827,3 +827,23 @@ Apple inputs (never included)
   (pins/kernel-build.lock.toml). They stay in the external cache and build
   directories. Only their names, download locations and digests are
   recorded in this repository.
+
+Doogee T30 Pro port (tools/doogee-t30-pro, docs/doogee-t30-pro)
+  Original code BSD-2-Clause-Patent; kernel/patches are changes to XNU
+  (APSL-2.0). Third-party parts:
+  - collection/armv82.py (BSD-2-Clause-Patent AND MIT): the method and most
+    of the instruction table come from ProjectMalum's malum-xlate,
+    https://github.com/Cam396/ProjectMalum, Copyright (c) 2026 cam396,
+    licensed under the MIT License (LICENSES/MIT.txt).
+  - kernel/driver-patches/ArmCpu-flexible-smp.patch (MIT): an unchanged
+    copy from Droid-VM/macOS-DroidVM
+    601924803eba35831bd1b67be7073251e9256655.
+  - drivers/LogCursor.h comes from this repository's OnePlus code.
+  - userland/unzbm.c is built against the LZBITMAP decoder of the pinned
+    linux-apfs-rw, which is not included here.
+  - HelioDarwin (https://github.com/squeeeezy/HelioDarwin, XNU on another
+    MT6789 device) was read as a reference for the storage driver; no code
+    was copied from it.
+  The kernel collections, boot images and disk images that these scripts
+  make contain Apple's files and parts of the tablet's own firmware: build
+  them yourself and do not pass them on.

@@ -1,0 +1,268 @@
+SPDX-License-Identifier: APSL-2.0
+
+Run Apple arm64e programs and a partial shared cache on a CPU without pointer authentication
+
+vm_shared_region: write relocated authenticated pointers back when the kernel has no ptrauth.
+ubc: cs-native4k-holes=1 lets signed files have blocks left out; using one is refused (=2: emulator only, logged and read as zeros).
+arm64e-compat: emulate instead of patching in pages that hold a Mach-O header, so the next exec still finds them as signed.
+log-kills=1: print why a process is killed and where its load failed.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 94163ac..076be92 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1920,6 +1920,7 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
+  *		activators should not be given the opportunity to attempt
+  *		to activate the image.
+  */
++extern const uint32_t log_kills;   /* kern_sig.c */
+ static int
+ exec_mach_imgact(struct image_params *imgp)
+ {
+@@ -2084,6 +2085,9 @@ grade:
+ 
+ 		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
+ 		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_BAD_MACHO, 0, 0);
++		if (log_kills) {
++			printf("log-kills: exec %s: load_machfile %d, errno %d\n", imgp->ip_strings ? imgp->ip_strings : "?", lret, error);
++		}
+ 		if (lret == LOAD_BADMACHO_UPX) {
+ 			set_proc_name(imgp, p);
+ 			exec_failure_reason = os_reason_create(OS_REASON_EXEC, EXEC_EXIT_REASON_UPX);
+@@ -2150,6 +2154,9 @@ grade:
+ 	 * Setup runtime mitigations.
+ 	 */
+ 	if ((error = imgact_setup_runtime_mitigations(imgp, &load_result, current_task(), new_task, map, p)) != 0) {
++		if (log_kills) {
++			printf("log-kills: exec: runtime mitigations, errno %d\n", error);
++		}
+ 		set_proc_name(imgp, p);
+ 		exec_failure_reason = os_reason_create(OS_REASON_EXEC, EXEC_EXIT_REASON_BAD_MACHO);
+ 		if (bootarg_execfailurereports) {
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index c25ed3f..ae41ebf 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -2047,6 +2047,9 @@ build_signal_reason(int signum, const char *procname)
+  *
+  * Other ignored signals are discarded immediately.
+  */
++/* log-kills=1: say why a process is killed (os_reason namespaces and codes: bsd/sys/reason.h). */
++TUNABLE(uint32_t, log_kills, "log-kills", 0);
++
+ static void
+ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum, os_reason_t signal_reason)
+ {
+@@ -2078,6 +2081,11 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+ #endif /* SIGNAL_DEBUG */
+ 
+ 	/* catch unexpected initproc kills early for easier debuggging */
++	if (signum == SIGKILL && log_kills && p != PROC_NULL) {
++		printf("log-kills: %s[%d] by %s[%d]: namespace %d code 0x%llx\n", p->p_comm, proc_getpid(p),
++		    current_proc()->p_comm, proc_getpid(current_proc()), signal_reason ? signal_reason->osr_namespace : -1,
++		    signal_reason ? signal_reason->osr_code : 0);
++	}
+ 	if (signum == SIGKILL && p == initproc) {
+ 		if (signal_reason == NULL) {
+ 			panic_plain("unexpected SIGKILL of %s %s (no reason provided)",
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 243a3c8..e15c727 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -205,6 +205,9 @@ static const load_result_t load_result_null = {
+ 	.dynlinker_mach_header = MACH_VM_MIN_ADDRESS,
+ 	.dynlinker_fd = -1,
+ };
++extern const uint32_t log_kills;
++static inline load_return_t load_fail_note(int line) { if (log_kills) { printf("log-kills: LOAD_FAILURE at mach_loader.c:%d\n", line); } return LOAD_FAILURE; }
++#define LOAD_FAILURE load_fail_note(__LINE__)
+ 
+ /*
+  * Prototypes of static functions.
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 5fbcc23..47491e8 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -43,6 +43,7 @@
+ #include <sys/mman.h>
+ #include <sys/mount_internal.h>
+ #include <sys/vnode_internal.h>
++#include <sys/fsctl.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/ucred.h>
+ #include <sys/proc_internal.h>
+@@ -5930,6 +5931,20 @@ cs_native4k_note_skip(uint64_t limit)
+ 	}
+ }
+ 
++/*
++ * cs-native4k-holes=1 (T30 Pro test disks, default 0): a signed file may have blocks left out. A 16 KiB block that reads as all zero
++ * but was not signed as zero gets no page digests: its table entries stay zero, which no page matches, so using such a page is
++ * refused as an invalid page. Blocks with content are verified as always, and a wrong one still fails the whole signature.
++ * cs-native4k-holes=2 is only for finding out, in an emulator, which blocks a disk needs: such a page is logged and read as zeros.
++ */
++static TUNABLE(uint32_t, cs_native4k_holes, "cs-native4k-holes", 0);
++
++static bool
++cs_native4k_all_zero(const uint8_t *data, size_t length)
++{
++	return length != 0 && data[0] == 0 && memcmp(data, data + 1, length - 1) == 0;
++}
++
+ struct cs4k_job {
+ 	vnode_t vp;
+ 	kauth_cred_t cred;
+@@ -6121,7 +6136,9 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 	}
+ 	const uint64_t started = mach_absolute_time();
+ 	uint32_t participants = 1;
+-	const bool parallel = cs_native4k_threads > 1 || cs_native4k_read_kib != 0;
++	const bool parallel = !cs_native4k_holes && (cs_native4k_threads > 1 || cs_native4k_read_kib != 0);
++	uint8_t zero_digest[CS_HASH_MAX_SIZE];
++	bool zero_known = false;   /* zero_digest: of a whole block of zeros */
+ 	if (parallel) {
+ 		/* k27 0067: the same pass, in parallel and in large reads (above); its result is the loop's below */
+ 		error = cs4k_prepare_parallel(vp, blob, storage, limit, &participants);
+@@ -6155,10 +6172,28 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 			error = EBADEXEC;
+ 			goto out;
+ 		}
+-		md->cs_init(&ctx);
+-		md->cs_update(&ctx, buffer, length);
+-		md->cs_final(digest, &ctx);
++		const bool hole = cs_native4k_holes && length == 16384 && cs_native4k_all_zero(buffer, length);
++		if (hole && zero_known) {
++			memcpy(digest, zero_digest, sizeof(digest));
++		} else {
++			md->cs_init(&ctx);
++			md->cs_update(&ctx, buffer, length);
++			md->cs_final(digest, &ctx);
++		}
++		if (hole && !zero_known) {
++			memcpy(zero_digest, digest, sizeof(digest));
++			zero_known = true;
++		}
+ 		if (bcmp(expected, digest, md->cs_size)) {
++			if (hole) {
++				/* left out: the zeroed table entries refuse its pages; go on at the block with the next data */
++				off_t data = position + (off_t)length;
++				if (VNOP_IOCTL(vp, FSIOC_FIOSEEKDATA, (caddr_t)&data, 0, vfs_context_current()) == 0 &&
++				    data > position + (off_t)length) {
++					offset = ((uint64_t)(data - blob->csb_base_offset) & ~16383ULL) - 16384;
++				}
++				continue;
++			}
+ 			os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+ 			error = EBADEXEC;
+ 			goto out;
+@@ -6308,6 +6343,14 @@ cs_validate_hash(
+ 					return FALSE;
+ 				}
+ 				hash = blob->csb_native4k_hashes + index * hashtype->cs_size;
++				if (cs_native4k_holes == 2 && hash[0] == 0 && cs_native4k_all_zero(hash, hashtype->cs_size) &&
++				    cs_native4k_all_zero(data, PAGE_SIZE)) {
++					printf("cs_native4k: hole %02x%02x%02x%02x 0x%llx\n", blob->csb_cdhash[0], blob->csb_cdhash[1],
++					    blob->csb_cdhash[2], blob->csb_cdhash[3], (uint64_t)offset);
++					*bytes_processed = PAGE_SIZE;
++					*tainted = 0;
++					return TRUE;
++				}
+ 				native4k_cached = TRUE;
+ 				os_atomic_inc(&cs_native4k_page_checks, relaxed);
+ 			} else
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 4dfd0a0..2be9962 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1,3 +1,5 @@
++#include <mach/shared_region.h>
++#include <mach-o/loader.h>
+ #include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
+@@ -1375,6 +1377,55 @@ virt_compat_emulate(arm_saved_state_t *state, uint32_t instr)
+ 	return true;
+ }
+ 
++/*
++ * Code in a page that also holds its program's Mach-O header and load commands. exec reads and verifies those pages again for every
++ * start, through the same cached file page that virt_compat_patch would change, so they have to stay as signed.
++ */
++static bool
++virt_compat_header_page(uint64_t pc)
++{
++	if (pc >= SHARED_REGION_BASE_ARM64 && pc < SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64) {
++		return false;
++	}
++	for (uint64_t back = 0, page = pc & ~(uint64_t)PAGE_MASK; back < 0x10000 && back <= page; back += PAGE_SIZE) {
++		struct mach_header_64 header;
++		if (copyin(page - back, &header, sizeof(header))) {
++			return false;
++		}
++		if (header.magic == MH_MAGIC_64) {
++			return sizeof(header) + (uint64_t)header.sizeofcmds > back;
++		}
++	}
++	return false;
++}
++
++/* Do what virt_compat_replacement's instruction would do, without writing it. Loads are left to virt_compat_emulate. */
++static bool
++virt_compat_step(arm_saved_state_t *state, uint32_t instr, uint32_t replacement)
++{
++	arm_saved_state64_t *ss = saved_state64(state);
++	uint64_t pc = get_saved_state_pc(state);
++	if (replacement == 0xD503201F) {                        /* NOP */
++	} else if (replacement == 0xD5033FDF) {                 /* ISB */
++		__builtin_arm_isb(ISB_SY);
++	} else if ((replacement & 0xFFFFFFE0) == 0xAA1F03E0 || (replacement & 0xFFFFFFE0) == 0xD2800000) {      /* MOV Xd, #0 */
++		virt_compat_set_xreg(ss, replacement & 0x1F, 0, false);
++	} else if ((replacement & 0xFF9FFC1F) == 0xD61F0000) {  /* BR, BLR, RET */
++		uint64_t target = virt_compat_xreg(ss, (replacement >> 5) & 0x1F, false);
++		if ((replacement & 0x00600000) == 0x00200000) {
++			ss->lr = pc + 4;
++		}
++		set_saved_state_pc(state, target);
++		return true;
++	} else if ((instr & 0x3FFFFC00) == 0x38BFC000) {        /* LDAPR: as LDAPUR with a zero offset */
++		return virt_compat_emulate(state, (instr & 0xC00003FF) | 0x19400000);
++	} else {
++		return false;
++	}
++	add_saved_state_pc(state, 4);
++	return true;
++}
++
+ static bool
+ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ {
+@@ -1382,7 +1433,11 @@ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ 		return false;
+ 	}
+ 	uint32_t replacement = virt_compat_replacement(instr);
+-	if (replacement != 0 && virt_compat_patch(state, replacement)) {
++	if (replacement != 0 && virt_compat_header_page(get_saved_state_pc(state))) {
++		if (virt_compat_step(state, instr, replacement)) {
++			return true;
++		}
++	} else if (replacement != 0 && virt_compat_patch(state, replacement)) {
+ 		if (virt_arm64e_compat_log) {
+ 			printf("arm64e-compat: %s[%d] pc 0x%llx %08x -> %08x\n", proc_best_name(current_proc()),
+ 			    proc_pid(current_proc()), get_saved_state_pc(state), instr, replacement);
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 8457c73..b46ff98 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -3632,6 +3632,9 @@ vm_shared_region_slide_page_v5(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* __has_feature(ptrauth_calls) */
++			/* No pointer authentication: the plain pointer still has to replace the encoded one. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists
+-- 
+2.53.0
+

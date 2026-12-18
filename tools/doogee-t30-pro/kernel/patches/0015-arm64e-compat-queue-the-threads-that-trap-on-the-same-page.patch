@@ -1,0 +1,166 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64e-compat: queue the threads that trap on the same page
+
+The PV lock is a bit without a queue. With eight CPUs rewriting one page, a
+CPU could lose the race for it until the lock timeout panicked (seen in QEMU).
+Threads now queue on a mutex per page first, and those that come too late for
+an instruction see the replacement there and never take the PV lock.
+
+arm64e-compat-queue=0 turns the queue off, arm64e-compat-times=1 prints the
+longest waits and the longest time the lock was held.
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 2cdbdd8..ea31f50 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -8975,6 +8975,26 @@ arm_fast_fault(
+  * the lock), and the page cannot be freed either. The decision is made from what is in the page then, not from what trapped.
+  * *found is the instruction that was there. Two threads that trap on the same instruction: the second one finds the replacement.
+  */
++TUNABLE(bool, pmap_rewrite_times, "arm64e-compat-times", false);
++
++/* arm64e-compat-times=1: print each new longest wait for the PV lock and each new longest time it was held, from 10 us on and 25% longer than the last one */
++static void
++pmap_rewrite_time(_Atomic uint64_t *longest, uint64_t ticks, const char *what, const uint64_t *steps)
++{
++	uint64_t old = os_atomic_load(longest, relaxed), ns;
++	absolutetime_to_nanoseconds(ticks, &ns);
++	while (ns > old + old / 4 && ns >= 10 * NSEC_PER_USEC) {
++		if (os_atomic_cmpxchgv(longest, old, ns, &old, relaxed)) {
++			printf("arm64e-compat-times: PV lock %s %llu us", what, ns / NSEC_PER_USEC);
++			if (steps != NULL) {    /* unmap and TLB, write, clean, instruction cache; then the number of interrupts in all of it */
++				printf(" (ticks: %llu %llu %llu %llu, interrupts %llu)", steps[1] - steps[0], steps[2] - steps[1], steps[3] - steps[2], steps[4] - steps[3], steps[5]);
++			}
++			printf("\n");
++			break;
++		}
++	}
++}
++
+ pmap_rewrite_result_t
+ pmap_rewrite_user_instruction(pmap_t pmap, vm_map_address_t va, uint32_t (*replacement)(uint32_t), uint32_t *found)
+ {
+@@ -8985,6 +9005,7 @@ pmap_rewrite_user_instruction(pmap_t pmap, vm_map_address_t va, uint32_t (*repla
+ 	pt_entry_t spte;
+ 	pmap_paddr_t pa;
+ 	unsigned int pai;
++	uint64_t asked, got, freed, steps[6] = { 0 };
+ 
+ 	pmap_lock(pmap, PMAP_LOCK_SHARED);
+ 	pt_entry_t * const ptep = pmap_pte(pmap, va & ~(page_size - 1));
+@@ -9000,7 +9021,10 @@ pmap_rewrite_user_instruction(pmap_t pmap, vm_map_address_t va, uint32_t (*repla
+ 			return PMAP_REWRITE_NONE;
+ 		}
+ 		pai = pa_index(pa);
++		asked = mach_absolute_time();
+ 		pvh_lock(pai);
++		got = mach_absolute_time();
++		steps[5] = getCpuDatap()->cpu_stat.irq_ex_cnt;
+ 		if (*(volatile pt_entry_t *)ptep == spte) {
+ 			break;
+ 		}
+@@ -9011,8 +9035,10 @@ pmap_rewrite_user_instruction(pmap_t pmap, vm_map_address_t va, uint32_t (*repla
+ 	const uint32_t old = *kva, new = replacement(old);
+ 	*found = old;
+ 	if (new != 0) {
++		steps[0] = mach_absolute_time();
+ 		(void)arm_force_fast_fault_with_flush_range((ppnum_t)atop(pa), VM_PROT_NONE,
+ 		    PMAP_OPTIONS_FF_LOCKED | PMAP_OPTIONS_FF_WIRED | PMAP_OPTIONS_FF_USER, NULL);
++		steps[1] = mach_absolute_time();
+ #if defined(PVH_FLAG_EXEC)
+ 		const bool need_ap_twiddle = pvh_get_flags(pai_to_pvh(pai)) & PVH_FLAG_EXEC;
+ 		if (need_ap_twiddle) {
+@@ -9020,6 +9046,7 @@ pmap_rewrite_user_instruction(pmap_t pmap, vm_map_address_t va, uint32_t (*repla
+ 		}
+ #endif /* defined(PVH_FLAG_EXEC) */
+ 		*kva = new;
++		steps[2] = mach_absolute_time();
+ 		CleanPoU_DcacheRegion((vm_offset_t)kva, sizeof(*kva));
+ #if defined(PVH_FLAG_EXEC)
+ 		if (need_ap_twiddle) {
+@@ -9027,10 +9054,19 @@ pmap_rewrite_user_instruction(pmap_t pmap, vm_map_address_t va, uint32_t (*repla
+ 		}
+ #endif /* defined(PVH_FLAG_EXEC) */
+ 		/* All of it: it may alias by virtual address. Done on every CPU before the page can be mapped again. */
++		steps[3] = mach_absolute_time();
+ 		InvalidatePoU_Icache();
++		steps[4] = mach_absolute_time();
+ 	}
+ 	pvh_unlock(pai);
++	freed = mach_absolute_time();
++	steps[5] = getCpuDatap()->cpu_stat.irq_ex_cnt - steps[5];
+ 	pmap_unlock(pmap, PMAP_LOCK_SHARED);
++	if (pmap_rewrite_times) {
++		static _Atomic uint64_t wait, held;
++		pmap_rewrite_time(&wait, got - asked, "waited for", NULL);
++		pmap_rewrite_time(&held, freed - got, "held", steps);
++	}
+ 	return new != 0 ? PMAP_REWRITE_DONE : PMAP_REWRITE_NONE;
+ }
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index b30431b..c7c4c80 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1450,6 +1450,48 @@ virt_compat_is_replacement(uint32_t instr)
+ 	       (instr & 0xFFFFFFE0) == 0xD53BE040 || (instr & 0xFFFFFFE0) == 0xD53BE020;        /* MRS Xt, CNTVCT_EL0 and CNTPCT_EL0 */
+ }
+ 
++/*
++ * Threads that trap on the same page queue here. The PV lock, which pmap_rewrite_user_instruction takes, is a bit without a queue: with
++ * eight CPUs rewriting one page, one of them could wait for it for a second, and the kernel panicked. Most of those threads come too late
++ * for an instruction anyway: they see that here and never take the PV lock. A trap from user mode may sleep and fault; the page fault code
++ * does not use these locks.
++ */
++#define VIRT_COMPAT_GATES 16
++static LCK_GRP_DECLARE(virt_compat_grp, "arm64e-compat");
++static lck_mtx_t virt_compat_gate[VIRT_COMPAT_GATES];
++TUNABLE(bool, virt_arm64e_compat_queue, "arm64e-compat-queue", true);
++
++static void
++virt_compat_gate_init(void)
++{
++	for (int i = 0; i < VIRT_COMPAT_GATES; i++) {
++		lck_mtx_init(&virt_compat_gate[i], &virt_compat_grp, LCK_ATTR_NULL);
++	}
++}
++STARTUP(LOCKS, STARTUP_RANK_MIDDLE, virt_compat_gate_init);
++
++static pmap_rewrite_result_t
++virt_compat_rewrite(uint64_t pc, uint32_t *instr)
++{
++	lck_mtx_t * const gate = &virt_compat_gate[(pc >> PAGE_SHIFT) % VIRT_COMPAT_GATES];
++	pmap_rewrite_result_t result = PMAP_REWRITE_NONE;
++	uint32_t now;
++
++	if (virt_arm64e_compat_queue) {
++		lck_mtx_lock(gate);
++		if (copyin(pc, &now, sizeof(now)) == 0 && now != *instr && virt_compat_is_replacement(now)) {
++			lck_mtx_unlock(gate);
++			*instr = now;
++			return PMAP_REWRITE_NONE;
++		}
++	}
++	result = pmap_rewrite_user_instruction(vm_map_pmap(current_map()), pc, virt_compat_replacement, instr);
++	if (virt_arm64e_compat_queue) {
++		lck_mtx_unlock(gate);
++	}
++	return result;
++}
++
+ /*
+  * instr was read without a lock and can be out of date. That does not matter where nothing is ever rewritten (virt_compat_header_page);
+  * everywhere else pmap_rewrite_user_instruction reads the instruction again and replaces it while no CPU can run it.
+@@ -1467,7 +1509,7 @@ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ 			return true;
+ 		}
+ 	} else {
+-		switch (pmap_rewrite_user_instruction(vm_map_pmap(current_map()), pc, virt_compat_replacement, &instr)) {
++		switch (virt_compat_rewrite(pc, &instr)) {
+ 		case PMAP_REWRITE_DONE:
+ 			if (virt_arm64e_compat_log) {
+ 				printf("arm64e-compat: %s[%d] pc 0x%llx %08x -> %08x\n", proc_best_name(current_proc()),
+-- 
+2.53.0
+

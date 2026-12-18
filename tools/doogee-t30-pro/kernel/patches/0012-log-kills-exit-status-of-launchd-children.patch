@@ -1,0 +1,33 @@
+SPDX-License-Identifier: APSL-2.0
+
+log-kills=2: print how each child of launchd ends
+
+launchd does not log the exit codes of its boot tasks.
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 8318eaf..f77a22c 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1635,6 +1635,8 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ 	return exit_with_reason(p, rv, retval, thread_can_terminate, perf_notify, jetsam_flags, OS_REASON_NULL);
+ }
+ 
++extern const uint32_t log_kills;   /* kern_sig.c; 2: also how each child of launchd ends, its boot tasks among them */
++
+ /*
+  * NOTE: exit_with_reason drops a reference on the passed exit_reason
+  */
+@@ -1668,6 +1670,10 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	ut = get_bsdthread_info(self);
+ 	(void)retval;
+ 
++	if (log_kills > 1 && p->p_ppid == 1) {
++		printf("log-kills: exit %s[%d] status %d signal %d\n", p->p_comm, proc_getpid(p), WEXITSTATUS(rv), WTERMSIG(rv));
++	}
++
+ 	/*
+ 	 * The parameter list of audit_syscall_exit() was augmented to
+ 	 * take the Darwin syscall number as the first parameter,
+-- 
+2.53.0
+

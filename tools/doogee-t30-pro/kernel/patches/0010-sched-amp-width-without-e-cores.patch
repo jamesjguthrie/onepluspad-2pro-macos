@@ -1,0 +1,34 @@
+SPDX-License-Identifier: APSL-2.0
+
+sched_amp: give utility and background work a width without E-cores
+
+With P-cores only (our device tree has one CPU, type P, for now) the width for
+utility and background was 0. The workqueue then never gave those requests a
+thread: Apple's log show waited forever. Use the P-core count instead.
+Real-time width is unchanged.
+
+diff --git a/osfmk/kern/sched_amp_common.c b/osfmk/kern/sched_amp_common.c
+index ba68df4..319c00e 100644
+--- a/osfmk/kern/sched_amp_common.c
++++ b/osfmk/kern/sched_amp_common.c
+@@ -484,6 +484,17 @@ sched_amp_qos_max_parallelism(int qos, uint64_t options)
+ 		return (options & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) ? pcluster_count : pcount;
+ 	}
+ 
++	/*
++	 * Without E-cores, utility and background threads run on the P-cores. A
++	 * width of 0 would leave their workqueue requests without a thread forever.
++	 * (sched_edge_qos_max_parallelism() covers a missing core type as well.)
++	 */
++	if (ecount == 0) {
++		ecount = pcount;
++		ecluster_count = pcluster_count;
++		pcount = pcluster_count = 0;
++	}
++
+ 	/*
+ 	 * The default AMP scheduler policy is to run utility and by
+ 	 * threads on E-Cores only.  Run-time policy adjustment unlocks
+-- 
+2.53.0
+

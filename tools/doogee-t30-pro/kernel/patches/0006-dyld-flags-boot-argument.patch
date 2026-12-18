@@ -1,0 +1,33 @@
+SPDX-License-Identifier: APSL-2.0
+
+exec: pass the dyld_flags boot argument to dyld through the comm page
+
+dyld reads its flags from the comm page, which only the sysctl updated. dyld_flags=8 makes it skip libignition, for a test root disk
+without a Preboot volume or cryptexes.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 076be92..9c69eeb 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7131,6 +7131,7 @@ exec_add_entropy_key(struct image_params *imgp,
+  */
+ #if (DEVELOPMENT || DEBUG)
+ extern uint64_t dyld_flags;
++extern void commpage_update_dyld_flags(uint64_t);
+ #endif
+ 
+ #if __has_feature(ptrauth_calls)
+@@ -8797,6 +8798,10 @@ load_init_program(proc_t p)
+ 	/* owner-volumes=0: start from the root disk alone, without macOS's Preboot and Data volumes */
+ 	uint32_t owner_volumes = 1;
+ 	(void)PE_parse_boot_argn("owner-volumes", &owner_volumes, sizeof(owner_volumes));
++	/* dyld reads its flags from the comm page; the boot argument alone never gets there. Bit 3: no libignition (no cryptexes to graft) */
++	if (dyld_flags) {
++		commpage_update_dyld_flags(dyld_flags);
++	}
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ 	if (owner_volumes) {
+ 	boot_progress_stage("Preboot mount enter");
+-- 
+2.53.0
+

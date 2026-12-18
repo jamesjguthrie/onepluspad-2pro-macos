@@ -1,0 +1,44 @@
+SPDX-License-Identifier: APSL-2.0
+
+sc-trace-all=2: also sysctl, with its numbers, the looked-up name and the answer
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 5a7b717..6fea96a 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -198,7 +198,7 @@ skip_syscall:
+ 			(void)PE_parse_boot_argn("sc-trace-all", &virt_sc_trace_all, sizeof(virt_sc_trace_all));
+ 		}
+ 		bool virt_match = false;
+-		if (virt_sc_trace_state == 2 && (virt_sc_trace_all || (error != 0 && error != ERESTART && error != EJUSTRETURN && error != EWOULDBLOCK)) && code != 202 && code != 74 && code != 169 && code != 327 && code != 336 && code != 75 && code != 73 &&
++		if (virt_sc_trace_state == 2 && (virt_sc_trace_all || (error != 0 && error != ERESTART && error != EJUSTRETURN && error != EWOULDBLOCK)) && (code != 202 || virt_sc_trace_all > 1) && code != 74 && code != 169 && code != 327 && code != 336 && code != 75 && code != 73 &&
+ 		    code != 92 && code != 6 && code != 25 && code != 24) {
+ 			/* noisy calls (sigaction/mprotect/mmap/close/...) are skipped; the list holds comma-separated names */
+ 			for (const char *n = virt_sc_trace_name; *n && !virt_match;) {
+@@ -220,7 +220,22 @@ skip_syscall:
+ 			    code == 345 || code == 220 || code == 11 || code == 12 || code == 61 || code == 73) {
+ 				(void)copyinstr((user_addr_t)uthread->uu_arg[idx], virt_p, sizeof(virt_p), &virt_l);
+ 			}
+-			printf("sc: %s %d err %d a0 %llx '%s'\n", proc->p_comm, code, error, (unsigned long long)uthread->uu_arg[0], virt_p);
++			if (code == 202) {      /* sc-trace-all=2: sysctl, its numbers; for a name look-up {0,3} the name, and its answer */
++				int mib[6] = {0};
++				u_int n = (u_int)uthread->uu_arg[1] < 6 ? (u_int)uthread->uu_arg[1] : 6;
++				(void)copyin((user_addr_t)uthread->uu_arg[0], mib, n * sizeof(int));
++				int out[4] = {0};
++				if (n >= 2 && mib[0] == 0 && mib[1] == 3) {
++					(void)copyinstr((user_addr_t)uthread->uu_arg[4], virt_p, sizeof(virt_p), &virt_l);
++				}
++				if (error == 0 && uthread->uu_arg[2] != 0) {
++					(void)copyin((user_addr_t)uthread->uu_arg[2], out, sizeof(out));
++				}
++				printf("sc: %s sysctl err %d mib %d.%d.%d.%d (%u) '%s' -> %x %x %x %x\n", proc->p_comm, error, mib[0], mib[1], mib[2], mib[3], n, virt_p,
++				    out[0], out[1], out[2], out[3]);
++			} else {
++				printf("sc: %s %d err %d a0 %llx '%s'\n", proc->p_comm, code, error, (unsigned long long)uthread->uu_arg[0], virt_p);
++			}
+ 		}
+ 	}
+ 
+-- 
+2.53.0
+

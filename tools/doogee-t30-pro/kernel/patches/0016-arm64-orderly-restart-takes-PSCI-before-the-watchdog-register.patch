@@ -1,0 +1,33 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64: an orderly restart takes PSCI before the MediaTek watchdog register
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index d9dc383..640c929 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1761,12 +1761,20 @@ sm8750_pe_halt_restart(unsigned int type)
+ 	sm8750_restart_begin("PE_halt_restart", 0);
+ 	printf("erhai-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
+ 	    sm8750_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
+-	if (fn == SM8750_PSCI_SYSTEM_RESET) {
++	/*
++	 * After a panic the watchdog restart comes first, as before. An orderly restart takes PSCI first, as Linux does
++	 * (its PSCI restart handler outranks the watchdog's): the T30 Pro did not honour a reboot mode set in the watchdog's
++	 * non-reset register (sysctl kern.t30_restart_into) after a bare watchdog restart.
++	 */
++	if (fn == SM8750_PSCI_SYSTEM_RESET && panic_active()) {
+ 		mtk_reset_now();
+ 	}
+ 	__builtin_arm_dsb(0xf);
+ 	const int32_t ret = sm8750_psci_call(fn);
+ 	printf("erhai-psci-halt: PSCI %s returned %d\n", name, ret);
++	if (fn == SM8750_PSCI_SYSTEM_RESET) {
++		mtk_reset_now();      /* PSCI did not restart: the watchdog register then */
++	}
+ 	return ret != 0 ? ret : -1;
+ }
+ 
+-- 
+2.53.0
+

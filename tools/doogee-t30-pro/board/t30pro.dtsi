@@ -18,8 +18,9 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		timebase-frequency = <13000000>;
-		// "P" although this is an A55: with a single CPU, XNU allocates one accounting slot, and only type P uses slot 0.
-		cpu@0 { device_type = "cpu"; compatible = "arm,cortex-a55", "ARM,v8"; reg = <0>; unixnu,cluster-type = "P"; };
+		// make-adt.py: 1 CPU of type P, or CPUS=N KINDS=EEEEEEPP (cpu0-5 are A55, cpu6-7 A76; affinity N << 8 on the tablet, N in QEMU).
+		// At least one must be "P": with only one type XNU allocates one accounting slot, and type E always uses the second (memory fault).
+		CPU_NODES
 	};
 #ifdef QEMU_VIRT
 	psci { compatible = "arm,psci-1.0"; method = "hvc"; };

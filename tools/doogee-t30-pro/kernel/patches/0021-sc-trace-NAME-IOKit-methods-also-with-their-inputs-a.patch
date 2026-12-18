@@ -1,0 +1,39 @@
+SPDX-License-Identifier: APSL-2.0
+
+sc-trace=NAME: IOKit methods also with their inputs and outputs
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index abba66d..7e12793 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6847,8 +6847,27 @@ is_io_connect_method(io_connect_t connection, uint32_t selector, io_scalar_inban
+ 	kern_return_t kr = is_io_connect_method_untraced(connection, selector, scalar_input, scalar_inputCnt, inband_input, inband_inputCnt, ool_input, ool_input_size,
+ 	    inband_output, inband_outputCnt, scalar_output, scalar_outputCnt, ool_output, ool_output_size);
+ 	if (sc_trace_current()) {
++		char in[200] = "", out[200] = "", ool[200] = "";
++		unsigned char raw[64];
++		iot_bytes(in, sizeof(in), inband_input, MIN(inband_inputCnt, 48u));
++		if (kr == KERN_SUCCESS && inband_outputCnt) {
++			iot_bytes(out, sizeof(out), inband_output, MIN(*inband_outputCnt, 64u));
++		}
++		if (kr == KERN_SUCCESS && ool_output && ool_output_size && *ool_output_size &&
++		    copyin((user_addr_t)ool_output, raw, (size_t)MIN(*ool_output_size, sizeof(raw))) == 0) {
++			iot_bytes(ool, sizeof(ool), raw, (size_t)MIN(*ool_output_size, sizeof(raw)));
++		}
+ 		IOLog("iot: %s[%d] method %s selector %u in %u+%u+%llu -> 0x%x\n", proc_best_name(current_proc()), proc_pid(current_proc()), iot_class(connection), selector,
+ 		    scalar_inputCnt, inband_inputCnt, (unsigned long long)ool_input_size, kr);
++		for (unsigned i = 0; i < scalar_inputCnt && i < 8; i++) {
++			IOLog("iot:   scalar in %u 0x%llx\n", i, (unsigned long long)scalar_input[i]);
++		}
++		IOLog("iot:   inband in '%s'\n", in);
++		for (unsigned i = 0; kr == KERN_SUCCESS && scalar_outputCnt && i < *scalar_outputCnt && i < 8; i++) {
++			IOLog("iot:   scalar out %u 0x%llx\n", i, (unsigned long long)scalar_output[i]);
++		}
++		IOLog("iot:   inband out %u '%s', ool out %llu '%s'\n", inband_outputCnt ? *inband_outputCnt : 0, out,
++		    (unsigned long long)(ool_output_size ? *ool_output_size : 0), ool);
+ 	}
+ 	return kr;
+ }
+-- 
+2.53.0
+

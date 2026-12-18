@@ -1,0 +1,10 @@
+{
+  "name": "T30RamDisk", "bundle": "org.t30.driver.T30RamDisk", "version": "1.0.0",
+  "start": "_native_kext_start", "stop": "_native_kext_stop",
+  "libraries": {"com.apple.iokit.IOStorageFamily": "1.0.0", "com.apple.kpi.bsd": "18.0.0", "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0", "com.apple.kpi.mach": "18.0.0", "com.apple.kpi.private": "18.0.0", "com.apple.kpi.unsupported": "18.0.0"},
+  "personalities": {"T30RamDisk": {"CFBundleIdentifier": "org.t30.driver.T30RamDisk", "IOClass": "T30RamDisk", "IOProviderClass": "IOResources",
+    "IOResourceMatch": "IOBSD", "IOProbeScore": 1000, "IOMatchCategory": "T30RamDisk"}},
+  "vtable": {"class": "T30RamDisk", "base": "IOBlockStorageDevice", "base_kext": "com.apple.iokit.IOStorageFamily", "slots": 326, "ignore_slots": [16]},
+  "copyright": "BSD-2-Clause-Patent"
+}

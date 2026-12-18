@@ -1,0 +1,48 @@
+SPDX-License-Identifier: APSL-2.0
+
+ubc: cs-native4k-touched=1 notes which blocks of signed files are used (emulator)
+
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 47491e8..9eb7efc 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5938,6 +5938,11 @@ cs_native4k_note_skip(uint64_t limit)
+  * cs-native4k-holes=2 is only for finding out, in an emulator, which blocks a disk needs: such a page is logged and read as zeros.
+  */
+ static TUNABLE(uint32_t, cs_native4k_holes, "cs-native4k-holes", 0);
++/* cs-native4k-touched=1 (emulator): note which 16 KiB blocks of signed files are used; the emulator reads the list from memory. */
++static TUNABLE(uint32_t, cs_native4k_touched_on, "cs-native4k-touched", 0);
++#define CS_NATIVE4K_TOUCHED_MAX 65536
++uint64_t *cs_native4k_touched;   /* allocated at first use: the collection has no room for it in __DATA. First 4 bytes of the cdhash, then the block number */
++_Atomic uint32_t cs_native4k_touched_count;
+ 
+ static bool
+ cs_native4k_all_zero(const uint8_t *data, size_t length)
+@@ -6343,6 +6348,24 @@ cs_validate_hash(
+ 					return FALSE;
+ 				}
+ 				hash = blob->csb_native4k_hashes + index * hashtype->cs_size;
++				if (cs_native4k_touched_on && cs_native4k_touched == NULL) {
++					uint64_t *list = kalloc_data(CS_NATIVE4K_TOUCHED_MAX * sizeof(*list), Z_WAITOK | Z_ZERO);
++					if (list != NULL && !os_atomic_cmpxchg(&cs_native4k_touched, NULL, list, release)) {
++						kfree_data(list, CS_NATIVE4K_TOUCHED_MAX * sizeof(*list));
++					}
++				}
++				if (cs_native4k_touched_on && cs_native4k_touched != NULL) {
++					static uint64_t last;
++					uint64_t e = (uint64_t)blob->csb_cdhash[0] << 56 | (uint64_t)blob->csb_cdhash[1] << 48 |
++					    (uint64_t)blob->csb_cdhash[2] << 40 | (uint64_t)blob->csb_cdhash[3] << 32 | (uint32_t)(offset >> 14);
++					if (e != last) {
++						uint32_t at = os_atomic_inc_orig(&cs_native4k_touched_count, relaxed);
++						last = e;
++						if (at < CS_NATIVE4K_TOUCHED_MAX) {
++							cs_native4k_touched[at] = e;
++						}
++					}
++				}
+ 				if (cs_native4k_holes == 2 && hash[0] == 0 && cs_native4k_all_zero(hash, hashtype->cs_size) &&
+ 				    cs_native4k_all_zero(data, PAGE_SIZE)) {
+ 					printf("cs_native4k: hole %02x%02x%02x%02x 0x%llx\n", blob->csb_cdhash[0], blob->csb_cdhash[1],
+-- 
+2.53.0
+

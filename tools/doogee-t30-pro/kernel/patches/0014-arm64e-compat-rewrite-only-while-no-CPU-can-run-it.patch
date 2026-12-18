@@ -1,0 +1,283 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64e-compat: rewrite instructions only while no CPU can run them
+
+Instructions were replaced in pages that other threads could be running,
+without a lock. The Arm architecture does not allow that for most
+instructions, the decision was made from an unlocked read that could be out of
+date or half old and half new, and the page could have been freed meanwhile.
+With four CPUs that killed programs in every boot, also with the previous
+change, which only recognised a finished replacement.
+
+pmap_rewrite_user_instruction takes the PV lock, makes every user mapping of
+the page fault, removes the translations from all CPUs, and only then reads,
+decides and writes. No thread can get the page back before the lock is
+released. The slide of the code that is never rewritten now comes from the
+task's own shared region instead of a static variable.
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index edee2ce..2cdbdd8 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -8312,6 +8312,10 @@ arm_force_fast_fault_with_flush_range(
+ 
+ 		assert(va >= pmap->min && va < pmap->max);
+ 
++		if ((options & PMAP_OPTIONS_FF_USER) && pmap == kernel_pmap) {
++			goto fff_skip_pve_pass1;
++		}
++
+ 		/* update pmap stats and ledgers */
+ 		const bool is_internal = ppattr_pve_is_internal(pai, pve_p, pve_ptep_idx);
+ 		const bool is_altacct = ppattr_pve_is_altacct(pai, pve_p, pve_ptep_idx);
+@@ -8964,6 +8968,72 @@ arm_fast_fault(
+ 	return result;
+ }
+ 
++/*
++ * Replace one instruction of a user program, in the page itself, for every program that maps it. The Arm architecture does not allow most
++ * instructions to be changed while another CPU may be executing them, so first every user mapping of the page is made to fault and the old
++ * translations are removed from all CPUs. Until the PV lock is released no thread can get the page back (arm_fast_fault and pmap_enter need
++ * the lock), and the page cannot be freed either. The decision is made from what is in the page then, not from what trapped.
++ * *found is the instruction that was there. Two threads that trap on the same instruction: the second one finds the replacement.
++ */
++pmap_rewrite_result_t
++pmap_rewrite_user_instruction(pmap_t pmap, vm_map_address_t va, uint32_t (*replacement)(uint32_t), uint32_t *found)
++{
++	if (pmap == kernel_pmap || (va & 3) != 0 || va < pmap->min || va >= pmap->max) {
++		return PMAP_REWRITE_NONE;
++	}
++	const uint64_t page_size = pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO;
++	pt_entry_t spte;
++	pmap_paddr_t pa;
++	unsigned int pai;
++
++	pmap_lock(pmap, PMAP_LOCK_SHARED);
++	pt_entry_t * const ptep = pmap_pte(pmap, va & ~(page_size - 1));
++	while (true) {
++		spte = ptep == PT_ENTRY_NULL ? ARM_PTE_EMPTY : *(volatile pt_entry_t *)ptep;
++		if (spte == ARM_PTE_EMPTY || ARM_PTE_IS_COMPRESSED(spte, ptep) || !(spte & ARM_PTE_AF)) {
++			pmap_unlock(pmap, PMAP_LOCK_SHARED);
++			return PMAP_REWRITE_NOT_MAPPED;
++		}
++		pa = pte_to_pa(spte);
++		if (!pa_valid(pa)) {
++			pmap_unlock(pmap, PMAP_LOCK_SHARED);
++			return PMAP_REWRITE_NONE;
++		}
++		pai = pa_index(pa);
++		pvh_lock(pai);
++		if (*(volatile pt_entry_t *)ptep == spte) {
++			break;
++		}
++		pvh_unlock(pai);
++	}
++
++	volatile uint32_t * const kva = (volatile uint32_t *)(phystokv(pa) + (va & (page_size - 1)));
++	const uint32_t old = *kva, new = replacement(old);
++	*found = old;
++	if (new != 0) {
++		(void)arm_force_fast_fault_with_flush_range((ppnum_t)atop(pa), VM_PROT_NONE,
++		    PMAP_OPTIONS_FF_LOCKED | PMAP_OPTIONS_FF_WIRED | PMAP_OPTIONS_FF_USER, NULL);
++#if defined(PVH_FLAG_EXEC)
++		const bool need_ap_twiddle = pvh_get_flags(pai_to_pvh(pai)) & PVH_FLAG_EXEC;
++		if (need_ap_twiddle) {
++			pmap_set_ptov_ap(pai, AP_RWNA, FALSE);
++		}
++#endif /* defined(PVH_FLAG_EXEC) */
++		*kva = new;
++		CleanPoU_DcacheRegion((vm_offset_t)kva, sizeof(*kva));
++#if defined(PVH_FLAG_EXEC)
++		if (need_ap_twiddle) {
++			pmap_set_ptov_ap(pai, AP_RONA, FALSE);
++		}
++#endif /* defined(PVH_FLAG_EXEC) */
++		/* All of it: it may alias by virtual address. Done on every CPU before the page can be mapped again. */
++		InvalidatePoU_Icache();
++	}
++	pvh_unlock(pai);
++	pmap_unlock(pmap, PMAP_LOCK_SHARED);
++	return new != 0 ? PMAP_REWRITE_DONE : PMAP_REWRITE_NONE;
++}
++
+ void
+ pmap_copy_page(
+ 	ppnum_t psrc,
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 67d6767..b0536f6 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -906,6 +906,14 @@ extern void CleanPoC_DcacheRegion_Force_nopreempt(vm_offset_t va, size_t length)
+ #define pmap_unlock_bit(l, i)           hw_unlock_bit(l, i)
+ #endif /* XNU_MONITOR */
+ 
++/* T30 (arm64e-compat): replace an instruction of a user program while no CPU can run it */
++typedef enum {
++	PMAP_REWRITE_DONE,
++	PMAP_REWRITE_NONE,              /* replacement() has nothing for the instruction that is there now */
++	PMAP_REWRITE_NOT_MAPPED,
++} pmap_rewrite_result_t;
++extern pmap_rewrite_result_t pmap_rewrite_user_instruction(pmap_t pmap, vm_map_address_t va, uint32_t (*replacement)(uint32_t), uint32_t *found);
++
+ #if DEVELOPMENT || DEBUG
+ extern kern_return_t pmap_test_text_corruption(pmap_paddr_t);
+ #endif /* DEVELOPMENT || DEBUG */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index f5f86f5..b30431b 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -69,6 +69,7 @@
+ #include <vm/vm_fault.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map_xnu.h>
++#include <vm/vm_shared_region_xnu.h>
+ 
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+@@ -1201,7 +1202,8 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+  * and LDAPR are UNDEFINED there. Each such instruction is rewritten in place,
+  * once, to an equivalent that does not authenticate (pointers are never
+  * signed, the hint-space PAC instructions being NOPs), or emulated when no
+- * single-instruction equivalent exists. TUNABLE arm64e-compat (default on).
++ * single-instruction equivalent exists. Nothing is rewritten while a CPU could
++ * run it: pmap_rewrite_user_instruction. TUNABLE arm64e-compat (default on).
+  */
+ TUNABLE(bool, virt_arm64e_compat, "arm64e-compat", true);
+ /*
+@@ -1235,21 +1237,6 @@ virt_compat_set_xreg(arm_saved_state64_t *ss, unsigned reg, uint64_t value, bool
+ 	}
+ }
+ 
+-static bool
+-virt_compat_patch(arm_saved_state_t *state, uint32_t replacement)
+-{
+-	pmap_paddr_t pa = pmap_find_pa(vm_map_pmap(current_map()), get_saved_state_pc(state));
+-	if (pa == 0 || !pmap_valid_address(pa)) {
+-		return false;
+-	}
+-	volatile uint32_t *kva = (volatile uint32_t *)phystokv(pa);
+-	*kva = replacement;
+-	CleanPoU_DcacheRegion((vm_offset_t)kva, sizeof(uint32_t));
+-	/* The instruction cache may alias by virtual address: invalidate all of it (inner shareable). */
+-	InvalidatePoU_Icache();
+-	return true;
+-}
+-
+ static uint32_t
+ virt_compat_replacement(uint32_t instr)
+ {
+@@ -1392,13 +1379,16 @@ static bool
+ virt_compat_header_page(uint64_t pc)
+ {
+ 	if (virt_arm64e_compat_keep_size) {
+-		/* A forked child has no slide of its own until it execs, but runs in its parent's shared region. */
+-		static uint32_t known_slide;
++		/* A forked child has no slide of its own until it execs, but has its parent's shared region. */
+ 		uint32_t slide = current_task()->task_shared_region_slide;
+-		if (slide != (uint32_t)-1) {
+-			known_slide = slide;
++		if (slide == (uint32_t)-1) {
++			vm_shared_region_t region = vm_shared_region_get(current_task());
++			if (region != NULL) {
++				slide = region->sr_slide;
++				vm_shared_region_deallocate(region);
++			}
+ 		}
+-		if (pc - (virt_arm64e_compat_keep + known_slide) < virt_arm64e_compat_keep_size) {
++		if (slide != (uint32_t)-1 && pc - (virt_arm64e_compat_keep + slide) < virt_arm64e_compat_keep_size) {
+ 			return true;
+ 		}
+ 	}
+@@ -1446,7 +1436,7 @@ virt_compat_step(arm_saved_state_t *state, uint32_t instr, uint32_t replacement)
+ 
+ /*
+  * One of virt_compat_replacement's results. Every CPU has these, so if one is found where an undefined instruction trapped, another thread
+- * rewrote it between the trap and the read of it.
++ * got here first and its rewriting is complete.
+  */
+ static bool
+ virt_compat_is_replacement(uint32_t instr)
+@@ -1460,38 +1450,50 @@ virt_compat_is_replacement(uint32_t instr)
+ 	       (instr & 0xFFFFFFE0) == 0xD53BE040 || (instr & 0xFFFFFFE0) == 0xD53BE020;        /* MRS Xt, CNTVCT_EL0 and CNTPCT_EL0 */
+ }
+ 
++/*
++ * instr was read without a lock and can be out of date. That does not matter where nothing is ever rewritten (virt_compat_header_page);
++ * everywhere else pmap_rewrite_user_instruction reads the instruction again and replaces it while no CPU can run it.
++ */
+ static bool
+ virt_arm64e_compat_handle(arm_saved_state_t *state, uint32_t instr)
+ {
+ 	if (!virt_arm64e_compat || !PSR64_IS_USER64(get_saved_state_cpsr(state))) {
+ 		return false;
+ 	}
+-	uint32_t replacement = virt_compat_replacement(instr);
+-	if (replacement != 0 && virt_compat_header_page(get_saved_state_pc(state))) {
+-		if (virt_compat_step(state, instr, replacement)) {
++	const uint64_t pc = get_saved_state_pc(state);
++	if (virt_compat_header_page(pc)) {
++		uint32_t replacement = virt_compat_replacement(instr);
++		if (replacement != 0 && virt_compat_step(state, instr, replacement)) {
+ 			return true;
+ 		}
+-	} else if (replacement != 0 && virt_compat_patch(state, replacement)) {
+-		if (virt_arm64e_compat_log) {
+-			printf("arm64e-compat: %s[%d] pc 0x%llx %08x -> %08x\n", proc_best_name(current_proc()),
+-			    proc_pid(current_proc()), get_saved_state_pc(state), instr, replacement);
++	} else {
++		switch (pmap_rewrite_user_instruction(vm_map_pmap(current_map()), pc, virt_compat_replacement, &instr)) {
++		case PMAP_REWRITE_DONE:
++			if (virt_arm64e_compat_log) {
++				printf("arm64e-compat: %s[%d] pc 0x%llx %08x -> %08x\n", proc_best_name(current_proc()),
++				    proc_pid(current_proc()), pc, instr, virt_compat_replacement(instr));
++			}
++			return true;
++		case PMAP_REWRITE_NOT_MAPPED:
++			return true;                            /* run it again: the fault brings the page back */
++		case PMAP_REWRITE_NONE:
++			break;
++		}
++		if (virt_compat_is_replacement(instr)) {
++			static _Atomic uint32_t second;
++			uint32_t n = os_atomic_inc(&second, relaxed);
++			if (n <= 8 || virt_arm64e_compat_log) {
++				printf("arm64e-compat: %s[%d] pc 0x%llx another thread was first (%08x), run again (%u)\n",
++				    proc_best_name(current_proc()), proc_pid(current_proc()), pc, instr, n);
++			}
++			return true;
+ 		}
+-		return true;
+ 	}
+ 	if (virt_compat_emulate(state, instr)) {
+ 		return true;
+ 	}
+-	if (virt_compat_is_replacement(instr)) {
+-		static _Atomic uint32_t races;
+-		uint32_t n = os_atomic_inc(&races, relaxed);
+-		if (n <= 8 || virt_arm64e_compat_log) {
+-			printf("arm64e-compat: %s[%d] pc 0x%llx already rewritten to %08x, run again (%u)\n", proc_best_name(current_proc()),
+-			    proc_pid(current_proc()), get_saved_state_pc(state), instr, n);
+-		}
+-		return true;
+-	}
+ 	printf("arm64e-compat: %s[%d] undefined instruction %08x at pc 0x%llx\n", proc_best_name(current_proc()),
+-	    proc_pid(current_proc()), instr, get_saved_state_pc(state));
++	    proc_pid(current_proc()), instr, pc);
+ 	return false;
+ }
+ 
+diff --git a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
+index 8b6f647..57815cb 100644
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -832,6 +832,7 @@ extern const pmap_t     kernel_pmap;            /* The kernel's map */
+ #define PMAP_OPTIONS_TRANSLATED_ALLOW_EXECUTE 0x4000 /* Honor execute for translated processes */
+ #if defined(__arm__) || defined(__arm64__)
+ #define PMAP_OPTIONS_FF_LOCKED  0x8000
++#define PMAP_OPTIONS_FF_USER    0x200000        /* T30: arm_force_fast_fault leaves the kernel's own mappings alone */
+ #define PMAP_OPTIONS_FF_WIRED   0x10000
+ #endif
+ #define PMAP_OPTIONS_XNU_USER_DEBUG 0x20000
+-- 
+2.53.0
+

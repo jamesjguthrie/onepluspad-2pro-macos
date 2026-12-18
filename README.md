@@ -3,7 +3,7 @@
 
 An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet with a MediaTek Helio G99 (MT6789).
 
-> **There is nothing to install.** The tablet starts Apple's kernel and a few of Apple's command-line programs, then restarts into Android. There is no desktop, touch, storage, USB or network. Everything here is for development, has been tried on one tablet only, and can leave a tablet unable to start.
+> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's kernel and a text-only macOS from its own storage, with all eight CPUs, a live log and a root command line over USB. There is no desktop, touch, network or sound. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
 
 **This is a fork of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)**, which runs macOS on the OnePlus Pad 2 Pro. That project did the groundwork this one stands on: the XNU patches for non-Apple hardware, the kernel build and the kernel collection linker. This fork branched off at its v0.10.3. Its own README is kept in [English](docs/oneplus-pad-2-pro/README.en.md) and [Chinese](docs/oneplus-pad-2-pro/README.md). **Never flash its images to a Doogee**, and please do not report Doogee problems to that project.
 
@@ -11,22 +11,24 @@ An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet wit
 
 ## Status
 
-As of 16 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
+As of 18 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 
 | What | In the emulator (QEMU) | On the tablet |
 | --- | --- | --- |
-| XNU starts, with Apple's own kernel extensions | ✅ 16 of 16 starts | ✅ Filmed |
-| Mounts an APFS memory disk and restarts cleanly into Android | ✅ 16 of 16 starts | ✅ Filmed, one run |
-| Apple's `echo`, `uname`, `ls`, `bash` and `sh` | ✅ 8 of 8 starts | ✅ Filmed, one run |
-| Apple's `launchd` starts a test service (restore mode) | ✅ 8 of 8 starts | ✅ Filmed, one run |
-| `launchd` finishes its normal start-up, with 19 optional tasks skipped | ✅ 8 of 8 starts | ❌ Not tried: disk image too large |
-| `syslogd` and `notifyd` | ✅ 8 of 8 starts | ❌ Not tried |
-| `logd`, read back with `log show` | ✅ 8 of 8 starts | ❌ Not tried |
-| Desktop, touch, internal storage, USB, network, sound | ❌ | ❌ |
+| XNU with Apple's own kernel extensions | ✅ | ✅ |
+| All eight CPUs (six Cortex-A55, two Cortex-A76) | ✅ 8 CPUs | ✅ |
+| Starts from the tablet's own storage (our UFS driver, reading and writing) | ✅ | ✅ 228 GiB APFS disk in `userdata` |
+| `launchd` in normal mode, 13 of 19 optional start-up tasks | ✅ 8 of 8 starts | ✅ |
+| `syslogd`, `notifyd`, `logd`, `configd`, `opendirectoryd`, `taskgated` | ✅ 8 of 8 starts each | ✅ Their tests pass |
+| Live kernel log and a root command line over USB | ✅ | ✅ |
+| Restart into the bootloader's fastboot from macOS | ✅ | ✅ |
+| Storage flushed at shutdown | ✅ | ✅ |
+| Storage chip powered down after that flush | ✅ | ❌ Not tried yet |
+| Desktop, touch, network, sound, battery, sleep | ❌ | ❌ |
 
-Emulator results are split evenly between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on.
+Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from one or two starts.
 
-**Not all of this is in the repository yet.** Published so far is what the first three milestones below need: the survey, the first test program, the loader and three kernel patches. You cannot reproduce the later results from this repository today.
+**All the code behind these results is now in the repository**, under [`tools/doogee-t30-pro/`](tools/doogee-t30-pro/). It is the code as it runs here, not yet a build kit: see [Building](#building).
 
 ## Milestones
 
@@ -35,15 +37,16 @@ Emulator results are split evenly between an emulated Cortex-A55 and Cortex-A76,
 | ✅ | **Survey and access**: identify the hardware, unlock the bootloader, read the partitions for backup ([survey](docs/doogee-t30-pro/SURVEY.md)) | Yes |
 | ✅ | **First code**: our own test program starts from `boot_a` and draws on the screen | Yes |
 | ✅ | **First XNU start**: Apple's kernel, built without pointer authentication, starts on the tablet ([build](docs/doogee-t30-pro/BUILD.md)) | Yes |
-| ✅ | **Kernel extensions**: Apple's extensions, rewritten for these cores, start and pass `corecrypto`'s self-tests | Not yet |
-| ✅ | **Root disk**: APFS memory disk, and a timed restart into Android | Not yet |
-| ✅ | **Apple's programs**: command-line tools with the shared cache, on the tablet | Not yet |
-| ✅ | **`launchd`**: starts services, on the tablet in restore mode and in the emulator in normal mode | Not yet |
-| ✅ | **First services**: `syslogd`, `notifyd` and `logd`, in the emulator | Not yet |
-| 🟡 | **Full start-up**: the programs of the 19 start-up tasks that are still skipped. **This is next** | |
-| ⬜ | **All eight cores**: one core is used today | |
-| ⬜ | **Internal storage**: a UFS driver, needed before the larger system can start on the tablet at all | |
-| ⬜ | **USB and touch** | |
+| ✅ | **Kernel extensions**: Apple's extensions, rewritten for these cores, start and pass `corecrypto`'s self-tests | Yes |
+| ✅ | **Root disk**: APFS memory disk, and a clean restart | Yes |
+| ✅ | **Apple's programs**: command-line tools with the shared cache | Yes |
+| ✅ | **`launchd`** in normal mode, with most start-up tasks | Yes |
+| ✅ | **First services**: `syslogd`, `notifyd`, `logd`, `configd`, `opendirectoryd`, `taskgated` | Yes |
+| ✅ | **All eight cores**, after removing a race in the kernel's instruction rewriting | Yes |
+| ✅ | **Internal storage**: a UFS driver; macOS starts from `userdata` and is the tablet's default start | Yes |
+| ✅ | **USB**: a live log and a root command line, as USB serial ports | Yes |
+| 🟡 | **Storage safety**: flush at shutdown (done), power-down of the chip (emulator only), repair after link errors, behaviour after a panic. **This is next** | |
+| ⬜ | **Touch** and a USB keyboard | |
 | ⬜ | **Desktop** with software rendering | |
 | ⬜ | **Remaining hardware**: graphics acceleration, display control, Wi-Fi, Bluetooth, sound, battery and sleep | |
 
@@ -51,37 +54,40 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 
 ## Known issues
 
-**Blocking**
+**Read this before trying anything**
 
-- **The system no longer fits the boot partition.** The boot partition holds 64 MB. The emulator's disk image is 236 MB with `syslogd` and 646 MB with `logd`. Without a storage driver the tablet can only start what fits in the boot image.
-- **One core only.** The device tree describes a single core. Background work in XNU is meant for efficiency cores, so with none present it never ran and programs hung. This is fixed in our kernel, but real multi-core start-up is untested.
-- **The emulator is not the tablet.** QEMU has none of the MediaTek hardware. The newest results say nothing about how the tablet behaves.
+- **Android is replaced.** macOS takes the whole `userdata` partition and slot a becomes the default start; slot b is made unbootable, because Android would format `userdata` and erase macOS. Getting Android back needs fastboot and your own backup of the tablet's partitions (`tools/flash/android-restore.sh`). The way into fastboot without a working system: from off, hold Volume Up and power, choose "Fastboot Mode" with Volume Up, confirm with Volume Down.
+- **The command line over USB has no password.** Anyone with a cable is root.
+- **One tablet.** Nothing has been tried on a second T30 Pro or on other firmware.
 
 **Open faults**
 
-- **Restart loop.** After one test the tablet restarted every 25 seconds for about 13 minutes with a dark screen, then recovered by itself. The loop has not come back since restarts go through the MediaTek watchdog, but that is only a few runs.
+- **No repair after a storage error.** After a fatal link error the driver stops using the controller, so the disk is gone until the next start. The driver polls instead of using the interrupt.
+- **A panic or watchdog restart does not flush the storage.** APFS should go back to its last checkpoint; this has not been tested.
+- **Restart loop.** After a watchdog restart the tablet can restart every 25 seconds for about 13 minutes with a dark screen, then recover by itself. Orderly restarts go through PSCI and have not done this.
+- **A panic's text is only on the screen.** The saved log (the last 8 MiB of the disk) does not catch it.
+- **The hardware UUID is a placeholder**, the same for every tablet.
 - **Early log messages can be unreadable.** If a short program logs while `logd_helper` is still starting, `log show` prints `<compose failure [UUID]>` until that program logs again. The cause is not known.
-- **`log stats` prints `(null)`** in place of its numbers. Not investigated.
 - **Slow cryptography.** `corecrypto` checks its own code, so its missing instructions are emulated one at a time. Its self-test takes about 13 seconds in the emulator.
-- **No crash log from the tablet.** The bootloader does not save one, so results are read from video of the screen.
 
-**By design, for now**
+**By design**
 
 - **Less protection than on a Mac.** These cores have no pointer authentication, and the instructions for it are removed or ignored. Do not use this for anything that needs to be secure.
-- **`libignition`, an early start-up step, is switched off**, because the test disk does not have the volumes it expects.
+- **FairPlay cannot work.** It needs keys that exist only inside Apple's chips. Its daemon and kernel extension load and do nothing useful.
 - **Graphics will need new work.** The Mali-G57 cannot use the OnePlus port's Adreno driver. Mesa's PanVK is the candidate and has not been tried.
 
 ## How it works
 
-- **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches and a few more.
-- **Kernel extensions.** Apple's binaries are rewritten one instruction for one on the developer's own computer, following [ProjectMalum](https://github.com/Cam396/ProjectMalum), which targets the Cortex-A76 in the Raspberry Pi 5.
-- **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication instructions as it reaches them, using the OnePlus project's `arm64e-compat`.
-- **Start-up.** A small loader takes the place of the Linux kernel in the tablet's own boot image. Android stays in the other slot.
-- **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Storage, USB, power, display, touch, Wi-Fi and sound need MediaTek drivers.
+- **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches and 22 of our own ([`kernel/patches`](tools/doogee-t30-pro/kernel/patches/)).
+- **Kernel extensions.** Apple's binaries are rewritten one instruction for one on the developer's own computer, following [ProjectMalum](https://github.com/Cam396/ProjectMalum). SHA-3 instructions, which have no single replacement, are moved into small stubs ([`collection/`](tools/doogee-t30-pro/collection/)).
+- **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication and SHA-3 instructions as it reaches them, using the OnePlus project's `arm64e-compat`. Only the pages of the shared cache that the tested programs use are on the disk ([`userland/`](tools/doogee-t30-pro/userland/)).
+- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk.
+- **Start-up.** A small loader takes the place of the Linux kernel in the tablet's own boot image, in `boot_a`. The system disk is in `userdata` ([`rootdisk/`](tools/doogee-t30-pro/rootdisk/)).
+- **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Power, display, touch, Wi-Fi and sound need MediaTek drivers.
 
 ## Building
 
-[BUILD.md](docs/doogee-t30-pro/BUILD.md) builds the first published kernel and runs it in QEMU. It stops in a panic early in start-up; that is expected for that version. The Doogee files are in [`tools/doogee-t30-pro/`](tools/doogee-t30-pro/) and [`docs/doogee-t30-pro/`](docs/doogee-t30-pro/). The rest of the repository comes from the OnePlus project.
+[BUILD.md](docs/doogee-t30-pro/BUILD.md) builds the first published kernel and runs it in QEMU. The later code is published as it runs on the developer's machines and is **not yet a build kit**: the scripts expect an x86_64 Linux build host with Docker and this repository's OnePlus build tree, a Mac for Apple's disk tools, and Apple's files that you obtain yourself. The tablet scripts in [`tools/flash/`](tools/doogee-t30-pro/tools/flash/) expect your own partition backup (`BACKUP=`). Read each script before running it.
 
 Unlocking the bootloader erases the tablet, and a wrong write can make it unusable. Keep a verified backup of every partition before writing anything.
 
@@ -97,7 +103,7 @@ This section is a summary, not legal advice. The SPDX identifier in each file de
 | Changes to XNU | [APSL-2.0](LICENSES/APSL-2.0.txt) |
 | Code taken from Linux and VoodooInput (OnePlus drivers and tools) | [GPL-2.0-only](LICENSES/GPL-2.0-only.txt) |
 | Some of the tools that make APFS disk images | [GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt) |
-| Mesa and Turnip patches | [MIT](LICENSES/MIT.txt) |
+| Mesa and Turnip patches; for the Doogee, part of `collection/armv82.py` (from ProjectMalum) and one CPU driver patch from Droid-VM | [MIT](LICENSES/MIT.txt) |
 | Smaller third-party parts (network headers, a font and others) | APSL-1.1, OFL-1.1, MIT and BSD, see [NOTICE](NOTICE) |
 | Photographs in `docs/images`, from the OnePlus project | [CC-BY-4.0](LICENSES/CC-BY-4.0.txt) |
 | OnePlus and Qualcomm firmware in `firmware/vendor/` | Belongs to its owners. The OnePlus entry records origin only and **grants no rights**. Not used for the Doogee |
@@ -116,4 +122,5 @@ If you reuse this code, keep the copyright notices and licence texts. The APSL a
 
 - [yzddmr6 and contributors](https://github.com/yzddmr6/onepluspad-2pro-macos), for the OnePlus Pad 2 Pro project this is built on, and through it UniXNU, Leo Zhang's UniXNU-xiaomipad8pro, Droid-VM, Mesa and the others in [NOTICE](NOTICE)
 - [ProjectMalum](https://github.com/Cam396/ProjectMalum) by cam396 (MIT), for the method and most of the instruction table used to rewrite kernel extensions
-- [HelioDarwin](https://github.com/squeeeezy/HelioDarwin) and the mainline Linux work on MT6789, as references for MediaTek hardware
+- [HelioDarwin](https://github.com/squeeeezy/HelioDarwin) and the mainline Linux work on MT6789, as references for MediaTek hardware; HelioDarwin's storage driver showed what to copy and what to avoid (no code was taken from it)
+- [Droid-VM](https://github.com/Droid-VM/macOS-DroidVM), for the fix that lets the other CPUs start

@@ -68,6 +68,17 @@ for name, script in (('ArmDTPlatform', 'rtc'), ('ArmCpu', 'cpu')):
         if old not in recipe:
             sys.exit(f'{script}: recipe no longer contains {old}')
         recipe = recipe.replace(old, new)
+    if name == 'ArmCpu' and 'ArmCpu-flexible-smp' not in recipe:
+        # Droid-VM's fix for other cores that hang at start: they begin with their caches off, so the page tables must be in memory.
+        # /project's copy of their recipe is older than that fix.
+        end = 'ArmCpu-spi-attach-startup; do'
+        if f'{end}\n' not in recipe or recipe.count('\ndone\n') != 1:
+            sys.exit('cpu: recipe has changed, adapt the flexible-smp step')
+        assym = board / 'osfmk/DEVELOPMENT/assym.s'
+        size = next(l.split()[2] for l in assym.read_text().splitlines() if l.startswith('#define BOOTSTRAP_TABLE_BYTES '))
+        # The size goes into the source: --platform-compile ignores -D. Their default (64 KiB) is less than this kernel's tables.
+        recipe = recipe.replace('\ndone\n', '\ndone\ngit apply --directory="$platform" /t30/driver-patches/ArmCpu-flexible-smp.patch\n'
+                                f'sed -i "1i #define ARMCPU_BOOTSTRAP_TABLE_SIZE {size}U" "$platform/ArmCpu.cpp"\n')
     if name == 'ArmDTPlatform':
         power = (WORK / 'patches/drivers/ArmDTPlatform-power-hierarchy.patch').read_text()
         adjusted = WORK / 'k27/ArmDTPlatform-power-hierarchy.patch'
