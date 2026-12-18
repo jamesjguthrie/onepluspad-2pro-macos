@@ -22,6 +22,13 @@
 //                       (tools/ufs-log.py reads it). Not there: what comes before the storage runs, if the memory of it was overwritten, and a panic's text
 //   t30-ufs-wtest=OFFSET_MIB:LENGTH_MIB   write test in this part of the window (OVERWRITES it; it must lie behind our disk), before publishing
 //   t30-ufs-stop=0      with t30-ufs-write: do not power the chip down at shutdown (only flush)
+//   t30-ufs-fault=N     test of the repair: every Nth command after the disk is published is treated as unanswered while it still runs, at most
+//                       t30-ufs-faults=K times (default 3); t30-ufs-fault-op=OPCODE counts only SCSI commands with that opcode (42 WRITE(10),
+//                       53 SYNCHRONIZE CACHE)
+//
+// After the start, a command that fails fatally (controller error or no answer within 5 s) is repaired as Linux's ufshcd does: the controller
+// is stopped first (so it writes to no memory any more), every other running command fails and is repeated by its caller, and new ones wait
+// while the whole start (chip reset, link, speed) is done again. At most kMaxRepairs times per start; after that the controller stays off.
 //
 // At an orderly shutdown or restart (systemWillShutdown, after the file systems are done) the saved log gets its last text, the chip's cache
 // is flushed, and then the chip is powered down (START STOP UNIT to the device's well-known unit, as Linux's ufshcd does at every shutdown,
@@ -54,7 +61,8 @@ constexpr uint32_t kLogSlots = 8, kLogSlot = 256, kLogBlocks = kLogSlots * kLogS
 constexpr uint32_t kPerChunk = 256;              // blocks in each 1 MiB of changes
 constexpr unsigned kSlots = 16, kStride = 2;    // see Slot::request
 constexpr uint32_t kResponseAt = 512, kSegmentsAt = 1024, kMaxSegments = (4096 - kSegmentsAt) / 16;
-constexpr uint8_t kDeviceUnit = 0xd0;            // the UFS device well-known unit (SCSI 0xc150) as a UPIU unit number
+constexpr uint8_t kDeviceUnit = 0xd0;
+constexpr uint32_t kMaxRepairs = 8;            // the UFS device well-known unit (SCSI 0xc150) as a UPIU unit number
 
 enum : uint32_t {      // registers
   CAP = 0x00, VER = 0x08, IS = 0x20, IE = 0x24, HCS = 0x30, HCE = 0x34, UECPA = 0x38, UECDL = 0x3c, UTRLBA = 0x50, UTRLBAU = 0x54, UTRLDBR = 0x58,
@@ -127,6 +135,15 @@ class T30Ufs : public IOBlockStorageDevice {
   uint32_t unflushed() const { return cached - covered; }
   volatile bool closing, logRunning;
   bool stopped;                             // the chip is (being) powered down: no command but that one; under slotLock
+  // repair: while `repairing` (under slotLock) only `repairer` may start commands. `generation` grows at each controller stop, so that a
+  // command started before it knows it was lost. `ready`: the start is done (before it, a failure ends the attempt as always)
+  IOLock *repairLock;
+  bool repairing, ready;
+  thread_t repairer;
+  volatile uint32_t generation, repairs, faultEvery, faultsLeft, faultOp, faultSeen;
+  volatile bool faultArmed;      // from the publication on
+  void repair(uint32_t lost);
+  bool unitReady();
   volatile uint32_t refused;                // commands refused after that
   void close(const char *why);
   void powerDown();
@@ -303,8 +320,11 @@ bool T30Ufs::fastLink()
 IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment *segments, unsigned count, uint8_t *response, uint32_t responseBytes)
 {
   if (dead) return kIOReturnNotReady;
+  const bool mine = repairer == current_thread();
   unsigned slot = 0;
   IOLockLock(slotLock);
+  while (repairing && !mine) IOLockSleep(slotLock, &busy, THREAD_UNINT);
+  if (dead) { IOLockUnlock(slotLock); return kIOReturnNotReady; }
   if (stopped && request[2] != kDeviceUnit) {
     IOLockUnlock(slotLock);
     if (OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&refused)) == 0) note("T30Ufs: command %#x/%#x after the power-down: refused\n", request[0], request[16]);
@@ -314,6 +334,7 @@ IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment
   while (busy >> slot & 1) slot++;
   busy |= 1u << slot;
   inFlight = inFlight + 1; if (inFlight > mostInFlight) mostInFlight = inFlight;
+  const uint32_t started = generation;
   IOLockUnlock(slotLock);
 
   // A request is 32 bytes and a cache line 64. Two requests in one line would overwrite each other's results: cleaning one writes back an
@@ -332,22 +353,34 @@ IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment
   for (unsigned i = 0; i < count; i++) flush_dcache64(segments[i].address, segments[i].lengthMinus1 + 1, TRUE);
   write(UTRLDBR, bit);
   OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&commands));
+  // test of the repair: this command is taken for lost while the controller still works on it
+  const bool fault = ready && !mine && faultEvery && faultArmed && (!faultOp || (request[0] == 1 && request[16] == faultOp)) &&
+    (static_cast<uint32_t>(OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&faultSeen))) + 1) % faultEvery == 0 && static_cast<int32_t>(OSDecrementAtomic(reinterpret_cast<volatile SInt32 *>(&faultsLeft))) > 0;
 
   IOReturn error = kIOReturnSuccess;
+  bool lost = false;      // another thread stopped the controller for a repair
   const uint64_t end = after(5000000), spin = after(150);
-  while (read(UTRLDBR) & bit) {
+  while (read(UTRLDBR) & bit || fault) {
     const uint64_t now = mach_absolute_time();
     const uint32_t is = read(IS);
-    if ((is & IS_FATAL) || now > end) { note("T30Ufs: command %#x/%#x: %s\n", request[0], request[16], is & IS_FATAL ? "fatal error" : "no answer"); error = kIOReturnTimeout; break; }
+    if (generation != started) { lost = true; error = kIOReturnAborted; break; }
+    if ((is & IS_FATAL) || now > end || fault) {
+      note("T30Ufs: command %#x/%#x: %s\n", request[0], request[16], fault ? "no answer (test)" : is & IS_FATAL ? "fatal error" : "no answer"); error = kIOReturnTimeout; break;
+    }
     if (now < spin) { IODelay(2); continue; }
     uint64_t step; clock_interval_to_deadline(100, NSEC_PER_USEC, &step);
     if (assert_wait_deadline(r, THREAD_UNINT, step) == THREAD_WAITING) thread_block(THREAD_CONTINUE_NULL);
   }
-  if (error) {
+  if (lost) {
+  } else if (error) {
     state("command failed");
-    write(UTRLCLR, ~bit); wait(UTRLDBR, bit, 0, 500000);
-    dead = true;        // no repair yet: stop using the controller, so nothing can be written to memory that is in use again
-    write(HCE, 0);
+    if (!ready) {       // during the start: end this attempt, the start tries again
+      write(UTRLCLR, ~bit); wait(UTRLDBR, bit, 0, 500000);
+      dead = true;
+      write(HCE, 0);
+    } else if (mine) {  // inside a repair: that attempt fails
+      write(UTRLCLR, ~bit); wait(UTRLDBR, bit, 0, 500000);
+    }
   } else {
     flush_dcache64(requestAt, kLine, TRUE); flush_dcache64(commandAt + kResponseAt, 512, TRUE);
     for (unsigned i = 0; i < count; i++) flush_dcache64(segments[i].address, segments[i].lengthMinus1 + 1, TRUE);
@@ -355,8 +388,58 @@ IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment
     if (response) memcpy(response, c + kResponseAt, IOMin(responseBytes, 512u));
     if (read(IS) & 4) { write(IS, 4); OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&linkErrors)); note("T30Ufs: link error corrected: %#x %#x\n", read(UECPA), read(UECDL)); }
   }
-  IOLockLock(slotLock); busy &= ~(1u << slot); inFlight = inFlight - 1; IOLockWakeup(slotLock, &busy, true); IOLockUnlock(slotLock);
-  return error;
+  if (error == kIOReturnTimeout && ready && !mine) {
+    // The controller may still be working on this slot: it stays taken until the repair has stopped the controller.
+    IOLockLock(slotLock); inFlight = inFlight - 1; IOLockUnlock(slotLock);
+    repair(started);
+    IOLockLock(slotLock); busy &= ~(1u << slot); IOLockWakeup(slotLock, &busy, false); IOLockUnlock(slotLock);
+    return kIOReturnIOError;      // the caller repeats it
+  }
+  IOLockLock(slotLock); busy &= ~(1u << slot); inFlight = inFlight - 1; IOLockWakeup(slotLock, &busy, false); IOLockUnlock(slotLock);
+  return lost ? kIOReturnIOError : error;
+}
+
+// Stop first: after HCE 0 the controller writes no memory, so the callers of lost commands may reuse their buffers.
+void T30Ufs::repair(uint32_t lost)
+{
+  IOLockLock(repairLock);
+  if (generation != lost || dead) { IOLockUnlock(repairLock); return; }      // repaired already by another thread
+  IOLockLock(slotLock); repairing = true; IOLockUnlock(slotLock);
+  write(IE, 0); write(HCE, 0);
+  const bool off = wait(HCE, 1, 0, 1000000);
+  __atomic_add_fetch(&generation, 1, __ATOMIC_ACQ_REL);
+  IOLockLock(slotLock);
+  for (int i = 0; i < 100 && inFlight; i++) IOLockSleepDeadline(slotLock, &busy, after(10000), THREAD_UNINT);
+  const uint32_t running = inFlight;
+  IOLockUnlock(slotLock);
+  const uint32_t n = __atomic_add_fetch(&repairs, 1, __ATOMIC_RELAXED);
+  const uint32_t atRisk = unflushed();     // the chip's reset may drop what its cache still holds
+  const uint64_t begin = mach_absolute_time();
+  bool up = false;
+  if (off && !running && n <= kMaxRepairs) {
+    const uint32_t keep[] = { errors, retries };
+    repairer = current_thread();
+    for (unsigned i = 0; i < 3 && !up; i++) up = bringUp(i > 0, i < 2) && unitReady();      // as at the start
+    repairer = nullptr;
+    errors = keep[0]; retries = keep[1];
+  }
+  uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
+  note("T30Ufs: repair %u: %s after %llu ms, %u writes were not flushed%s\n", n, up ? "done" : "FAILED, the controller stays off", ns / 1000000, atRisk,
+       !off ? " (it did not stop)" : running ? " (commands still running)" : n > kMaxRepairs ? " (too many)" : "");
+  IOLockLock(slotLock);
+  if (!up) { dead = true; write(HCE, 0); }
+  repairing = false; IOLockWakeup(slotLock, &busy, false);
+  IOLockUnlock(slotLock);
+  IOLockUnlock(repairLock);
+}
+
+// The first command after a reset reports the reset (UNIT ATTENTION)
+bool T30Ufs::unitReady()
+{
+  uint8_t cdb[16] = {}, sense = 0;
+  IOReturn error = kIOReturnError;
+  for (int i = 0; i < 5 && (error = scsi(cdb, 0, nullptr, 0, &sense)) && sense == 6; i++);
+  return !error;
 }
 
 // opcode 1 read descriptor, 5 read flag, 6 set flag (used for fDeviceInit only)
@@ -399,10 +482,8 @@ bool T30Ufs::findDisk()
     if (d[10] == 12 && !d[4] && n > blocks) { blocks = n; lun = i; }
   }
   if (!blocks) { note("T30Ufs: no disk found\n"); return false; }
-  uint8_t cdb[16] = {}, sense = 0;
-  IOReturn error = kIOReturnError;
-  for (int i = 0; i < 5 && (error = scsi(cdb, 0, nullptr, 0, &sense)) && sense == 6; i++);      // the first command after a reset reports the reset
-  if (error) return false;
+  if (!unitReady()) return false;
+  uint8_t cdb[16] = {};
   cdb[0] = 0x9e; cdb[1] = 0x10; setBig(cdb + 10, 32, 4);
   const Segment s = { bounce->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), 0, 31 };
   if (scsi(cdb, 32, &s, 1)) return false;
@@ -483,7 +564,7 @@ IOReturn T30Ufs::flush()
 void T30Ufs::close(const char *why)
 {
   if (!writable || closing) return;
-  note("T30Ufs: shutdown (%s): %u writes not yet flushed, %u commands, %u repeated, %u failed\n", why, unflushed(), commands, retries, errors);
+  note("T30Ufs: shutdown (%s): %u writes not yet flushed, %u commands, %u repeated, %u failed, %u repairs\n", why, unflushed(), commands, retries, errors, repairs);
   __atomic_store_n(&closing, true, __ATOMIC_RELEASE);
   for (int i = 0; i < 300 && __atomic_load_n(&logRunning, __ATOMIC_ACQUIRE); i++) IOSleep(10);
   const bool logBusy = __atomic_load_n(&logRunning, __ATOMIC_ACQUIRE);
@@ -879,6 +960,7 @@ void T30Ufs::publish()
       protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, in)) setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
   OSSafeReleaseNULL(protocol); OSSafeReleaseNULL(kind); OSSafeReleaseNULL(in);
   registerService();
+  faultArmed = true;      // the test faults count from here
   if (windowAt) nameRoot(nullptr, THREAD_AWAKENED);      // a system disk of ours
 }
 
@@ -891,14 +973,15 @@ bool T30Ufs::start(IOService *provider)
   mtk = number("t30-ufs-mtk", 1) != 0;
   uint64_t base = 0x11270000;
   PE_parse_boot_argn("t30-ufs-base", &base, sizeof(base));
-  slotLock = IOLockAlloc(); bounceLock = IOLockAlloc();
+  slotLock = IOLockAlloc(); bounceLock = IOLockAlloc(); repairLock = IOLockAlloc();
+  faultEvery = number("t30-ufs-fault", 0); faultsLeft = number("t30-ufs-faults", 3); faultOp = number("t30-ufs-fault-op", 0);
   const IOOptionBits contiguous = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
   lists = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, contiguous, kBlock * (1 + kSlots), kBlock);
   bounce = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, contiguous, kMaxSegment, kBlock);
   IODeviceMemory *range = IODeviceMemory::withRange(base, 0x2300);
   map = range ? range->map(kIOMapInhibitCache) : nullptr;
   OSSafeReleaseNULL(range);
-  if (!slotLock || !bounceLock || !lists || !bounce || !map) { note("T30Ufs: no memory\n"); return false; }
+  if (!slotLock || !bounceLock || !repairLock || !lists || !bounce || !map) { note("T30Ufs: no memory\n"); return false; }
   regs = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
   memory = static_cast<uint8_t *>(lists->getBytesNoCopy());
   memoryAt = lists->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
@@ -920,6 +1003,7 @@ bool T30Ufs::start(IOService *provider)
     return false;
   }
   note("T30Ufs: ready\n");
+  ready = true;
   thread_t thread;
   if (kernel_thread_start(checkThread, this, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   return true;

@@ -24,6 +24,7 @@ As of 18 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | Restart into the bootloader's fastboot from macOS | ✅ | ✅ |
 | Storage flushed at shutdown | ✅ | ✅ |
 | Storage chip powered down after that flush | ✅ | ✅ |
+| Storage recovers from a failed command (tested with injected faults) | ✅ | ✅ |
 | Desktop, touch, network, sound, battery, sleep | ❌ | ❌ |
 
 Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from one or two starts.
@@ -45,7 +46,7 @@ Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the tw
 | ✅ | **All eight cores**, after removing a race in the kernel's instruction rewriting | Yes |
 | ✅ | **Internal storage**: a UFS driver; macOS starts from `userdata` and is the tablet's default start | Yes |
 | ✅ | **USB**: a live log and a root command line, as USB serial ports | Yes |
-| 🟡 | **Storage safety**: flush at shutdown and power-down of the chip (done), repair after link errors, behaviour after a panic. **This is next** | |
+| 🟡 | **Storage safety**: flush at shutdown, power-down of the chip and recovery from storage errors (done), behaviour after a panic. **This is next** | |
 | ⬜ | **Touch** and a USB keyboard | |
 | ⬜ | **Desktop** with software rendering | |
 | ⬜ | **Remaining hardware**: graphics acceleration, display control, Wi-Fi, Bluetooth, sound, battery and sleep | |
@@ -62,7 +63,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 
 **Open faults**
 
-- **No repair after a storage error.** After a fatal link error the driver stops using the controller, so the disk is gone until the next start. The driver polls instead of using the interrupt.
+- **Storage errors are repaired, but a repair may lose recent writes.** After a fatal error the driver restarts the controller and the chip (about 0.1 s on the tablet) and repeats the commands that were running. Writes that the chip still held in its own cache may be lost in that reset; the log says how many. After 8 repairs in one start the disk is given up. Real errors have not been seen yet: the tests inject them. The driver polls instead of using the interrupt.
 - **A panic or watchdog restart does not flush the storage.** APFS should go back to its last checkpoint; this has not been tested.
 - **Restart loop.** After a watchdog restart the tablet can restart every 25 seconds for about 13 minutes with a dark screen, then recover by itself. Orderly restarts go through PSCI and have not done this.
 - **A panic's text is only on the screen.** The saved log (the last 8 MiB of the disk) does not catch it.
