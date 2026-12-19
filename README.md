@@ -17,7 +17,7 @@ As of 19 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | --- | --- | --- |
 | XNU with Apple's own kernel extensions | ✅ | ✅ |
 | All eight CPUs (six Cortex-A55, two Cortex-A76) | ✅ 8 CPUs | ✅ |
-| All 8 GiB of RAM | ✅ | ✅ `hw.memsize` 8196390912; not yet filled by a memory test |
+| All 8 GiB of RAM | ✅ | ✅ `hw.memsize` 8196390912; memory test: 6656 MiB, 10 passes, no errors |
 | Starts from the tablet's own storage (our UFS driver, reading and writing) | ✅ | ✅ 228 GiB APFS disk in `userdata` |
 | `launchd` in normal mode, 13 of 19 optional start-up tasks | ✅ 8 of 8 starts | ✅ |
 | `syslogd`, `notifyd`, `logd`, `configd`, `opendirectoryd`, `taskgated` | ✅ 8 of 8 starts each | ✅ Their tests pass |
@@ -71,7 +71,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **At a panic the driver asks the chip to flush its cache.** In QEMU, after a forced panic during writes, the disk checks clean and the next start passes every test, also with everything after the last flush thrown away. On the tablet a forced panic during writes came back after about 2 minutes with every test passing; files synced before the panic were all there, files still being written were gone (APFS went back to its last checkpoint). On the tablet the flush took about 1.6 ms. A watchdog restart without a panic does not flush.
 - **Restart loop.** After a watchdog restart the tablet can restart every 25 seconds for about 13 minutes with a dark screen, then recover by itself. Orderly restarts go through PSCI and have not done this.
 - **A panic's text is saved once.** The driver writes the last 60 KiB of the console to the saved log at the panic, and the next start prints it to the live log. On the tablet only the first save happens before the watchdog restart, so the text may end before the backtrace.
-- **The extra memory is not tested yet.** macOS counts all 8 GiB and takes in the 3.67 GiB below the kernel's range without complaint, but no test has yet filled and checked that memory on the tablet.
+- **The memory test covers most, not all, of the RAM.** `t30-memtest` ([`rootdisk/tests/`](tools/doogee-t30-pro/rootdisk/tests/)) wires all free memory but about 540 MiB and checks it with eight patterns: 6656 MiB, 10 passes, no errors on the tablet. The memory already in use when it starts is not tested, and a fault would be reported by virtual address only.
 - **The hardware UUID is a placeholder**, the same for every tablet.
 - **Early log messages can be unreadable.** If a short program logs while `logd_helper` is still starting, `log show` prints `<compose failure [UUID]>` until that program logs again. The cause is not known.
 - **Slow cryptography.** `corecrypto` checks its own code, so its missing instructions are emulated one at a time. Its self-test takes about 13 seconds in the emulator.
