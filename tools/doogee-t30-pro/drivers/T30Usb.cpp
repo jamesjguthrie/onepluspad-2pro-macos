@@ -246,12 +246,13 @@ void T30Usb::pretend()
     if (t[0] == 'r' && number("t30-usb-fake", 0) < 2) break;
     if (t[0] == 'r' && number("t30-usb-fake", 0) == 4) t = panicking;
     received(1, reinterpret_cast<const uint8_t *>(t), static_cast<unsigned>(strlen(t)));
-    bool result = t[0] != 'b' && t[0] != 'u';      // the long tests: wait for their last line, for at most 5 minutes without any output
+    const bool exiting = !strcmp(t, "exit\n");      // what is typed before the new shell's banner goes with the old shell
+    bool result = t[0] != 'b' && t[0] != 'u' && !exiting;      // the long tests and exit: wait for their last line, for at most 5 minutes without any output
     for (unsigned quiet = 0; quiet < (result ? 20u : 3000u);) {
       const unsigned got = next(1, out, sizeof(out));
       if (!got) { quiet++; IOSleep(100); continue; }
       quiet = 0;
-      for (unsigned i = 0; i < got; i++) { if (out[i] == '\n' || n == sizeof(line) - 1) { line[n] = 0; IOLog("T30SHELL| %s\n", line); result |= !strncmp(line, "SHELLTEST: PASSED", 17) || !strncmp(line, "SHELLTEST: FAILED", 17) || !strncmp(line, "t30shell-2", 10); n = 0; } else if (out[i] >= ' ' && out[i] < 127) line[n++] = static_cast<char>(out[i]); }
+      for (unsigned i = 0; i < got; i++) { if (out[i] == '\n' || n == sizeof(line) - 1) { line[n] = 0; IOLog("T30SHELL| %s\n", line); result |= !strncmp(line, "SHELLTEST: PASSED", 17) || !strncmp(line, "SHELLTEST: FAILED", 17) || !strncmp(line, "t30shell-2", 10) || (exiting && strnstr(line, "starts a new shell", sizeof(line))); n = 0; } else if (out[i] >= ' ' && out[i] < 127) line[n++] = static_cast<char>(out[i]); }
     }
   }
 }
