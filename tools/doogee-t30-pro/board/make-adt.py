@@ -24,7 +24,9 @@ subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-o', str(dtb), '-'], inp
 # AppleImage4 needs the boot manifest's hash method and a hash. There is no Apple boot manifest here, so the hash is zero.
 config = {'adt': {'chosen': {'u32': {'debug-enabled': 1, 'board-id': 4, 'security-domain': 1},
                              'string': {'firmware-version': 't30pro-loader', 'crypto-hash-method': 'sha2-384'},
-                             'bytes': {'boot-manifest-hash': '00' * 48}}}}
+                             'bytes': {'boot-manifest-hash': '00' * 48,
+                                       # free memory below the kernel's range (loader/loader.c fills it: 64 pairs of base, size)
+                                       'darwinboot-memory-outside': '00' * 16 * 64}}}}
 if target == 'qemu':
     # XNU finds its serial port by Apple's phandle property, named in /defaults.
     plain = devicetree.node

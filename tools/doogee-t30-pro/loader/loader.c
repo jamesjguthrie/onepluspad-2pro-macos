@@ -5,6 +5,8 @@
  *
  * It finds the largest run of memory above 4 GiB that the bootloader's device tree leaves free, copies the kernel
  * there, writes the boot arguments behind it, and jumps. Every step is drawn on the bootloader's framebuffer.
+ * The free runs below that (RAM less everything the device tree reserves, as Linux sees it) go into the Apple device tree's
+ * /chosen/darwinboot-memory-outside: the kernel makes them VM memory once its VM is up (memory-outside=0: not).
  */
 #include "font.h"
 #include "payload.h"
@@ -26,6 +28,7 @@ struct seg { u64 vmaddr, vmsize, off, size; };
 struct payload {
 	u64 magic, nseg, virt_base, entry, kernel_end, adt_off, adt_size, total;
 	struct { u64 base, size, slot; } extra[2];	/* root disk and trust cache; slot: where the device tree names them */
+	u64 outside_slot, outside_pairs;		/* /chosen/darwinboot-memory-outside in the device tree (0: none) */
 	char cmdline[1024];
 	struct seg seg[];
 };
@@ -173,6 +176,49 @@ static struct range largest(u64 floor)
 	}
 	return best;
 }
+/* The free runs of RAM below `top`, as (base, size) pairs into `slot` (4-byte aligned), at most `max`. Returns the bytes. */
+static u64 outside(u64 top, u64 slot, u64 max, u64 *runs)
+{
+	u64 total = 0, n = 0;
+	for (int i = 0; i < nram; i++) {
+		u64 at = ram[i].base, lim = ram[i].end < top ? ram[i].end : top;
+		while (at < lim) {
+			u64 next = lim, skip = 0;
+			for (int j = 0; j < nheld; j++) {
+				if (held[j].base <= at && at < held[j].end) { if (held[j].end > skip) skip = held[j].end; }
+				else if (held[j].base > at && held[j].base < next) next = held[j].base;
+			}
+			if (skip) { at = skip; continue; }
+			u64 b = UP(at, PAGE), e = next & ~(PAGE - 1);
+			if (e > b && n < max) {
+				u64 v[2] = { b, e - b };
+				for (int k = 0; k < 4; k++) ((volatile u32 *)(slot + n * 16))[k] = ((u32 *)v)[k];
+				n++; total += e - b;
+			}
+			at = next;
+		}
+	}
+	*runs = n;
+	return total;
+}
+/* A hexadecimal boot argument NAME=0x... (0 when missing). */
+static u64 arg(const char *cmd, const char *name)
+{
+	for (const char *c = cmd; *c; c++) {
+		if (c != cmd && c[-1] != ' ') continue;
+		const char *s = name, *q = c;
+		while (*s && *q == *s) { s++; q++; }
+		if (*s || *q != '=') continue;
+		q++; if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) q += 2;
+		u64 v = 0;
+		for (;; q++) {
+			int d = *q >= '0' && *q <= '9' ? *q - '0' : *q >= 'a' && *q <= 'f' ? *q - 'a' + 10 : *q >= 'A' && *q <= 'F' ? *q - 'A' + 10 : -1;
+			if (d < 0) return v;
+			v = v << 4 | (u64)d;
+		}
+	}
+	return 0;
+}
 static void discard(u64 a, u64 n)
 {
 	for (u64 e = a + n; a < e; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a));
@@ -223,6 +269,11 @@ void loader_main(u64 dtb, u64 el, u64 base)
 		if (!v[1]) continue;
 		for (int i = 0; i < 4; i++) ((volatile u32 *)(adt + p->extra[n].slot))[i] = ((u32 *)v)[i];
 		line2(n ? "TRUST CACHE" : "ROOT DISK", v[0], v[0] + v[1], 1, 0xffffffff);
+	}
+	if (p->outside_slot) {		/* the console ring the kernel keeps (pstore-console=) is not free memory either */
+		hold(arg(p->cmdline, "pstore-console") & ~(PAGE - 1), UP(arg(p->cmdline, "pstore-console-size") + PAGE, PAGE));
+		u64 runs, total = outside(m.base, adt + p->outside_slot, p->outside_pairs, &runs);
+		line2("OUTSIDE RUNS MEMORY", runs, total, 1, 0xff00ff00);
 	}
 	volatile struct boot_args *a = (volatile struct boot_args *)ba;
 	a->revision = 2; a->version = 2;

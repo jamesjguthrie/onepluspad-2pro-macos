@@ -65,12 +65,15 @@ if a.ramdisk or a.trustcache:
                 n = min(o, len(data)) - start; parts.append((at + start, n, data, start, n)); start = None
         extra.append((at, len(data), adt.index(key) + 36)); end = at + len(data)
 extra = [(0, 0, 0)] * (2 - len(extra)) + extra       # without a disk the trust cache stays the second one
-body, off, table = b'', 112 + 1024 + 32 * len(parts), b''
+# Free memory below the kernel's range: the loader writes up to 64 (base, size) pairs here (kernel: arm_vm_outside_init)
+key = b'darwinboot-memory-outside'.ljust(32, b'\0') + struct.pack('<I', 1024) + bytes(1024)
+outside = (adt.index(key) + 36, 64) if adt.count(key) == 1 else (0, 0)
+body, off, table = b'', 128 + 1024 + 32 * len(parts), b''
 for va, vs, data, fo, fs in parts:
     if va & 7: sys.exit(f'{va:#x} is not aligned')
     table += struct.pack('<4Q', va, vs, off + len(body), fs); body += data[fo:fo + fs] + bytes(-fs % 8)
 adt_off = off + len(body); body += adt + bytes(-len(adt) % 8)
-payload = struct.pack('<14Q', 0x4c50554e58303354, len(parts), virt, entry, end, adt_off, len(adt), off + len(body), *extra[0], *extra[1]) + args.ljust(1024, b'\0') + table + body
+payload = struct.pack('<16Q', 0x4c50554e58303354, len(parts), virt, entry, end, adt_off, len(adt), off + len(body), *extra[0], *extra[1], *outside) + args.ljust(1024, b'\0') + table + body
 
 C = ['clang', '--target=aarch64-none-elf', '-march=armv8-a', '-O2', '-ffreestanding', '-fno-stack-protector', '-fno-builtin',
      '-mgeneral-regs-only', '-mstrict-align', '-fpie', '-fvisibility=hidden', '-Wall', '-Werror', f'-I{work}']
@@ -82,7 +85,7 @@ size, = struct.unpack_from('<Q', code, 16); code += bytes(size - len(code))
 image = code + payload; image += bytes(-len(image) % 4096)
 struct.pack_into('<Q', image, 16, len(image))
 a.out.write_bytes(image)
-print(f'kernel {base:#x}..{end:#x} entry {entry:#x}, {len(parts)} segments, disk {extra[0][1]:#x}, image {len(image)} bytes')
+print(f'kernel {base:#x}..{end:#x} entry {entry:#x}, {len(parts)} segments, disk {extra[0][1]:#x}, image {len(image)} bytes, outside memory list {"yes" if outside[0] else "no"}')
 
 if a.stock_boot:
     st = a.stock_boot.read_bytes()
