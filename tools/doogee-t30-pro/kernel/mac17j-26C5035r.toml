@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Segment offsets of macOS 26C5035r's kernelcache.release.mac17j (the build collection/link.sh links against), as upstream
+# 0.10.3 pinned them (pins/kernel-build.lock.toml). Used when upstream's pin names another build (0.13.0: 26C62).
+build = "26C5035r"
+
+[mac17j_segments]
+__TEXT = 0x4000
+__DATA_CONST = 0xdc0000
+__LASTDATA_CONST = 0xf38000
+__TEXT_EXEC = 0x4a10000
+__KLD = 0x549c000
+__LAST = 0x54ac000
+__KLDDATA = 0x58a4000
+__DATA = 0x58ac000
+__BOOTDATA = 0x5a20000
+__PRELINK_TEXT = 0x54b8000
+__PRELINK_DATA = 0x5b04000
+__PRELINK_INFO = 0x5b08000
+__PLK_TEXT_EXEC = 0x5b0c000
+__PLK_DATA_CONST = 0x5b10000
+__PLK_LLVM_COV = 0x5b14000
+__PLK_LINKEDIT = 0x5b18000
+__LINKINFO = 0x5d3c000

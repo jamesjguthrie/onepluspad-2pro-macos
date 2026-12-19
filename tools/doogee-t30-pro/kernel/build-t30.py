@@ -27,7 +27,9 @@ if not (firehose / 'libfirehose_kernel.a').is_file():
 if not obj.is_dir():
     shutil.copytree(WORK / 'k27/iig', obj, copy_function=shutil.copy)
 
-offsets = K['PIN']['mac17j_segments']
+# Our collection links against 26C5035r (collection/link.sh): take its offsets, also when upstream's pin moved on (0.13.0: 26C62)
+offsets = K['PIN']['mac17j_segments'] if K['PIN']['desktop_collection']['build'] == '26C5035r' else \
+    tomllib.loads(Path('/t30/mac17j-26C5035r.toml').read_text())['mac17j_segments']
 layout = ' '.join(f'-Wl,-segaddr,{n},{0xfffffff007004000 + o:#x}' for n, o in offsets.items())
 cflags = ('-DXNU_NATIVE_CS_HASH_CACHE=1 -DXNU_VM_GUEST=0 -DXNU_OWNER_DATA_MOUNT=1 -DXNU_NATIVE_RAM_BLOCK=1 '
           '-DXNU_OWNER_CACHE_MOUNT=1 -DXNU_OWNER_BOOT_MANIFEST=1 -DSM8750_SLEEP_SDAM_OFFSET=0x70 '

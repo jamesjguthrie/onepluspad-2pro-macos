@@ -19,7 +19,9 @@ support = a.repo / 'tools/build-support'
 sys.path.insert(0, str(support / 'kc'))
 spec = importlib.util.spec_from_file_location('kc_build', support / 'kc/kc-build.py')
 K = importlib.util.module_from_spec(spec); spec.loader.exec_module(K)
-seg = tomllib.loads((a.repo / 'pins/kernel-build.lock.toml').read_text())['mac17j_segments']
+pin = tomllib.loads((a.repo / 'pins/kernel-build.lock.toml').read_text())      # 26C5035r: the kernelcache we link against (link.sh)
+seg = pin['mac17j_segments'] if pin['desktop_collection']['build'] == '26C5035r' else \
+    tomllib.loads((Path(__file__).resolve().parent.parent / 'kernel/mac17j-26C5035r.toml').read_text())['mac17j_segments']
 K.DATA_CONST_START, K.DATA_START = seg['__DATA_CONST'], seg['__KLDDATA']
 
 done = collections.Counter(); checks = K.kc_reloc.patch_stack_checks
