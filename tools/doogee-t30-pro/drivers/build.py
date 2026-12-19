@@ -8,8 +8,10 @@ from pathlib import Path
 name = sys.argv[1]; here = Path('/t30/drivers'); work = Path('/build/builder'); out = work / 'out/k27/drivers'
 include = out / 'include/IOKit'; include.mkdir(parents=True, exist_ok=True)
 headers = Path('/sdk/System/Library/Frameworks/Kernel.framework/Headers/IOKit')
-if not (include / 'storage').exists(): shutil.copytree(headers / 'storage', include / 'storage')
+for sub in ('storage', 'hid', 'hidsystem', 'graphics'):      # the families our drivers build on
+    if not (include / sub).exists(): shutil.copytree(headers / sub, include / sub)
 shutil.copy('/sdk/usr/include/TargetConditionals.h', include.parent / 'TargetConditionals.h')
+if not (include.parent / 'HIDDriverKit').exists(): shutil.copytree(headers.parent / 'HIDDriverKit', include.parent / 'HIDDriverKit')      # IOKit/hid/IOHIDDevice.h includes it
 source = Path('/project/tools/build-support/drivers.py').read_text()
 for old, new in (("out/x12377/build/xnu/native-obj/", 'out/x12377/build/xnu/t30-obj/'), ("OUTPUT = Path('/build/native-kexts')", f"OUTPUT = Path('{out}')")):
     if old not in source: sys.exit(f'drivers.py: no {old}')

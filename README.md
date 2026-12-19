@@ -28,7 +28,8 @@ As of 19 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | Storage chip powered down after that flush | ✅ | ✅ |
 | Storage recovers from a failed command (tested with injected faults) | ✅ | ✅ |
 | A panic's text is saved and printed at the next start | ✅ | ✅ |
-| Desktop, touch, network, sound, battery, sleep | ❌ | ❌ |
+| Touch screen: our I2C driver, read by interrupt, up to 10 fingers, as a macOS touch-screen input device | Input device only, with made-up touches | ✅ Apple's event driver accepts every report; no program receives touches yet |
+| Desktop, network, sound, battery, sleep | ❌ | ❌ |
 
 Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from one or two starts.
 
@@ -51,7 +52,8 @@ Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the tw
 | ✅ | **USB**: a live log and a root command line, as USB serial ports | Yes |
 | ✅ | **Storage safety**: flush at shutdown and at a panic, power-down of the chip, recovery from storage errors, the storage interrupt | Yes |
 | ✅ | **All 8 GiB of RAM**: the loader hands macOS the memory below the kernel's range as well | Yes |
-| ⬜ | **Touch** and a USB keyboard | |
+| ✅ | **Touch screen**: a driver for the FocalTech controller on the MediaTek I2C bus, with its interrupt, as a macOS multi-touch input device | Yes |
+| ⬜ | **USB keyboard**, and touches reaching programs | |
 | ⬜ | **Desktop** with software rendering | |
 | ⬜ | **Remaining hardware**: graphics acceleration, display control, Wi-Fi, Bluetooth, sound, battery and sleep | |
 
@@ -72,6 +74,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **Restart loop.** After a watchdog restart the tablet can restart every 25 seconds for about 13 minutes with a dark screen, then recover by itself. Orderly restarts go through PSCI and have not done this.
 - **A panic's text is saved once.** The driver writes the last 60 KiB of the console to the saved log at the panic, and the next start prints it to the live log. On the tablet only the first save happens before the watchdog restart, so the text may end before the backtrace.
 - **The memory test covers most, not all, of the RAM.** `t30-memtest` ([`rootdisk/tests/`](tools/doogee-t30-pro/rootdisk/tests/)) wires all free memory but about 540 MiB and checks it with eight patterns: 6656 MiB, 10 passes, no errors on the tablet. The memory already in use when it starts is not tested, and a fault would be reported by virtual address only.
+- **Touches do not reach programs yet.** The kernel passes them to Apple's event driver, but on macOS the window server receives them, and there is none. A program can open the device only with a plug-in (`IOHIDLib.plugin`) that is not on the disk yet; `t30-hidwatch` in [`rootdisk/tests/`](tools/doogee-t30-pro/rootdisk/tests/) waits for that
 - **The hardware UUID is a placeholder**, the same for every tablet.
 - **Early log messages can be unreadable.** If a short program logs while `logd_helper` is still starting, `log show` prints `<compose failure [UUID]>` until that program logs again. The cause is not known.
 - **Slow cryptography.** `corecrypto` checks its own code, so its missing instructions are emulated one at a time. Its self-test takes about 13 seconds in the emulator.
@@ -89,7 +92,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication and SHA-3 instructions as it reaches them, using the OnePlus project's `arm64e-compat`. Only the pages of the shared cache that the tested programs use are on the disk ([`userland/`](tools/doogee-t30-pro/userland/)).
 - **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk.
 - **Start-up.** A small loader takes the place of the Linux kernel in the tablet's own boot image, in `boot_a`. The system disk is in `userdata` ([`rootdisk/`](tools/doogee-t30-pro/rootdisk/)).
-- **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Power, display, touch, Wi-Fi and sound need MediaTek drivers.
+- **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Power, display, Wi-Fi and sound need MediaTek drivers; touch has one ([`drivers/T30Touch.cpp`](tools/doogee-t30-pro/drivers/T30Touch.cpp)).
 
 ## Building
 
