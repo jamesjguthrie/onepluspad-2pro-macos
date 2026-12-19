@@ -19,12 +19,23 @@
 //   t30-ufs-cow=MIB     accept writes to the window and keep them in memory, at most so much, until the restart; the flash chip never sees them
 //   t30-ufs-write=1     write to the window, if it holds a disk of ours and, in "super", Android's tables do not use it
 //   t30-ufs-log=1       with t30-ufs-write: save the kernel's console text (pstore-console=) in the last 8 MiB of the window, one of 8 places per start
-//                       (tools/ufs-log.py reads it). Not there: what comes before the storage runs, if the memory of it was overwritten, and a panic's text
+//                       (tools/ufs-log.py reads it). Not there: what comes before the storage runs, if the memory of it was overwritten.
+//                       A panic's text: the last 16 blocks of the place are kept for it (the console's last 60 KiB, written through at the panic)
 //   t30-ufs-wtest=OFFSET_MIB:LENGTH_MIB   write test in this part of the window (OVERWRITES it; it must lie behind our disk), before publishing
 //   t30-ufs-stop=0      with t30-ufs-write: do not power the chip down at shutdown (only flush)
 //   t30-ufs-fault=N     test of the repair: every Nth command after the disk is published is treated as unanswered while it still runs, at most
 //                       t30-ufs-faults=K times (default 3); t30-ufs-fault-op=OPCODE counts only SCSI commands with that opcode (42 WRITE(10),
 //                       53 SYNCHRONIZE CACHE)
+//   t30-ufs-irq=N       GIC interrupt number of the controller (INTID; default 169 = SPI 137, the tablet's; QEMU's PCI controller in slot 1: 36).
+//                       0: no interrupt, only polling as before
+//   t30-ufs-gicd=ADDR   (diagnosis) the GIC distributor's address: its control register and the line's pending and enable bits are shown
+//                       with the start test's interrupt line (tablet 0xc000000, QEMU virt 0x8000000)
+//   t30-ufs-spin=US     how long a command is watched by spinning before its thread sleeps (default 30 with the interrupt, 150 without)
+//
+// Waiting for a command: a short spin, then the thread sleeps until the controller's interrupt (transfer done or a fatal error) wakes it, with
+// a slow poll as a backstop (every 2 ms; every 100 us without the interrupt). If the interrupt never came during the start test, the driver
+// goes back to polling. The handler (ArmCpu's armcpu_spi_attach, primary interrupt context, before the EOI) only clears the done bit,
+// masks fatal errors (left in IS for the waiting thread, which repairs) and wakes the threads whose commands have finished.
 //
 // After the start, a command that fails fatally (controller error or no answer within 5 s) is repaired as Linux's ufshcd does: the controller
 // is stopped first (so it writes to no memory any more), every other running command fails and is repeated by its caller, and new ones wait
@@ -57,10 +68,16 @@
 #include "LogCursor.h"      // from the OnePlus project
 
 extern "C" void flush_dcache64(addr64_t address, unsigned count, int physical);
+// GIC SPIs, from the kernel's ArmCpu (the OnePlus project): weak, so that a kernel without it leaves the driver polling
+extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
+extern "C" __attribute__((weak)) uint64_t armcpu_spi_count(uint32_t intid);
+extern "C" __attribute__((weak)) volatile uint64_t armcpu_spi_unhandled;      // ArmCpu: SPIs that came without a handler, and the last one's INTID
+extern "C" __attribute__((weak)) volatile uint32_t armcpu_spi_unhandled_id;
 
 namespace {
 constexpr uint32_t kBlock = 4096, kMaxTransfer = 1 << 20, kMaxSegment = 256 << 10, kLine = 64;
 constexpr uint32_t kLogSlots = 8, kLogSlot = 256, kLogBlocks = kLogSlots * kLogSlot;      // the saved logs, 1 MiB each, at the end of the window
+constexpr uint32_t kPanicBlocks = 16;           // the end of each log's place: { "T30PANIC", start, bytes, us, saves }, then the console's last text
 constexpr uint32_t kPerChunk = 256;              // blocks in each 1 MiB of changes
 constexpr unsigned kSlots = 16, kStride = 2;    // see Slot::request
 constexpr unsigned kPanicSlot = kSlots - 1;     // only for the flush at a panic; the others share the rest
@@ -72,7 +89,7 @@ enum : uint32_t {      // registers
   CAP = 0x00, VER = 0x08, IS = 0x20, IE = 0x24, HCS = 0x30, HCE = 0x34, UECPA = 0x38, UECDL = 0x3c, UTRLBA = 0x50, UTRLBAU = 0x54, UTRLDBR = 0x58,
   UTRLCLR = 0x5c, UTRLRSR = 0x60, UTMRLBA = 0x70, UTMRLBAU = 0x74, UTMRLRSR = 0x80, UICCMD = 0x90, ARG1 = 0x94, ARG2 = 0x98, ARG3 = 0x9c,
   MTK_XOUFS = 0x140, MTK_REFCLK = 0x144,
-  IS_UPMS = 1 << 4, IS_UCCS = 1 << 10, IS_FATAL = 0x71800,      // device, UTP, controller, bus and crypto errors
+  IS_UTRCS = 1, IS_UPMS = 1 << 4, IS_UCCS = 1 << 10, IS_FATAL = 0x71800,      // device, UTP, controller, bus and crypto errors
   HCS_DEVICE = 1, HCS_LISTS = 6, HCS_UIC = 8,
 };
 enum : uint32_t { DME_GET = 1, DME_SET = 2, DME_PEER_GET = 3, DME_LINKSTARTUP = 0x16 };
@@ -153,6 +170,22 @@ class T30Ufs : public IOBlockStorageDevice {
   void powerDown();
   volatile bool panicked;
   void panicFlush();
+  // the panic's text: set up by saveLog (panicPlace last); written by polling, as the flush
+  const volatile uint32_t *panicRing;
+  uint32_t panicRingCap, panicSaves;
+  uint64_t panicNumber, panicBufferAt;
+  uint8_t *panicBytes;
+  volatile uint64_t panicPlace;
+  bool panicCommand(const uint8_t cdb[16], uint32_t bytes, unsigned &us);
+  void panicSave(const char *when);
+  // the interrupt: irqOn while IE is set and the handler attached; armed = list entries with a command whose thread may sleep
+  uint32_t irq, spinUs;
+  volatile bool irqOn;
+  volatile uint32_t armed, irqCalls, irqWakes, backstopFinds, sleeps;
+  static void interrupt(void *self) { static_cast<T30Ufs *>(self)->onInterrupt(); }
+  void onInterrupt();
+  void interruptsOn() { if (irqOn) write(IE, IS_UTRCS | IS_FATAL); }
+  void attachInterrupt();
 
   uint32_t read(uint32_t at) { uint32_t v = *reinterpret_cast<volatile uint32_t *>(regs + at); __asm__ volatile("dmb oshld" ::: "memory"); return v; }
   void write(uint32_t at, uint32_t v) { barrier(); *reinterpret_cast<volatile uint32_t *>(regs + at) = v; }
@@ -200,7 +233,9 @@ public:
   {
     if (name && name->isEqualTo("IOPlatformPanicAction")) {
       const uintptr_t m = reinterpret_cast<uintptr_t>(p2);      // p1 is the priority, p2 the message
-      if (m == kPEPanicBegin || m == kPEPanicDiagnosticsDone || m == kPEPanicSync || m == kPEPanicRestartCPU) panicFlush();
+      if (m == kPEPanicBegin || m == kPEPanicDiagnosticsDone || m == kPEPanicSync || m == kPEPanicRestartCPU || m == kPEPanicEnd) panicFlush();
+      if (m == kPEPanicSync) panicSave("sync"); else if (m == kPEPanicDiagnosticsDone) panicSave("diagnostics done");      // the text is there by now
+      else if (m == kPEPanicEnd) panicSave("end"); else if (m == kPEPanicRestartCPU) panicSave("restart");
       return kIOReturnSuccess;
     }
     return IOBlockStorageDevice::callPlatformFunction(name, wait, p1, p2, p3, p4);
@@ -299,6 +334,7 @@ bool T30Ufs::bringUp(bool resetLines, bool fast)
   if (!wait(HCS, HCS_LISTS, HCS_LISTS, 1000000) || read(UTRLBA) != static_cast<uint32_t>(memoryAt) || read(UTRLBAU) != static_cast<uint32_t>(memoryAt >> 32)) {
     state("does not take the request list"); return false;
   }
+  interruptsOn();      // in a repair (at the first start the interrupt is attached later)
   uint8_t nop[32] = {}, answer[32];
   IOReturn error = kIOReturnError;
   for (int i = 0; i < 10 && error; i++) { if (i) IOSleep(1); error = command(nop, 0, nullptr, 0, answer, sizeof(answer)); }
@@ -361,11 +397,12 @@ IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment
   bzero(c, kSegmentsAt); memcpy(c, request, 32); c[3] = static_cast<uint8_t>(slot);
   if (count) memcpy(c + kSegmentsAt, segments, count * sizeof(Segment));
   bzero(r, sizeof(*r));
-  r->control = 1u << 28 | data << 25; r->status = 0xf;
+  r->control = 1u << 28 | data << 25 | 1u << 24; r->status = 0xf;      // bit 24: raise UTRCS when done (as Linux's UTP_REQ_DESC_INT_CMD)
   r->commandLow = static_cast<uint32_t>(commandAt); r->commandHigh = static_cast<uint32_t>(commandAt >> 32);
   r->response = kResponseAt / 4 << 16 | 512 / 4; r->segments = count ? kSegmentsAt / 4 << 16 | count : 0;
   flush_dcache64(commandAt, kBlock, TRUE); flush_dcache64(requestAt, kLine, TRUE);
   for (unsigned i = 0; i < count; i++) flush_dcache64(segments[i].address, segments[i].lengthMinus1 + 1, TRUE);
+  __atomic_or_fetch(&armed, bit, __ATOMIC_ACQ_REL);
   write(UTRLDBR, bit);
   OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&commands));
   // test of the repair: this command is taken for lost while the controller still works on it
@@ -374,7 +411,7 @@ IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment
 
   IOReturn error = kIOReturnSuccess;
   bool lost = false;      // another thread stopped the controller for a repair
-  const uint64_t end = after(5000000), spin = after(150);
+  const uint64_t end = after(5000000), spin = after(spinUs);
   while (read(UTRLDBR) & bit || fault) {
     const uint64_t now = mach_absolute_time();
     const uint32_t is = read(IS);
@@ -383,9 +420,16 @@ IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment
       note("T30Ufs: command %#x/%#x: %s\n", request[0], request[16], fault ? "no answer (test)" : is & IS_FATAL ? "fatal error" : "no answer"); error = kIOReturnTimeout; break;
     }
     if (now < spin) { IODelay(2); continue; }
-    uint64_t step; clock_interval_to_deadline(100, NSEC_PER_USEC, &step);
-    if (assert_wait_deadline(r, THREAD_UNINT, step) == THREAD_WAITING) thread_block(THREAD_CONTINUE_NULL);
+    uint64_t step; clock_interval_to_deadline(irqOn ? 2000 : 100, NSEC_PER_USEC, &step);
+    if (assert_wait_deadline(r, THREAD_UNINT, step) == THREAD_WAITING) {
+      // finished between the check above and assert_wait: the interrupt may have come already, so wake ourselves (only this thread waits on r)
+      if (!(read(UTRLDBR) & bit) && !fault) thread_wakeup(r);
+      OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&sleeps));
+      if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && irqOn && !(read(UTRLDBR) & bit))
+        OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&backstopFinds));      // the interrupt did not wake it
+    }
   }
+  __atomic_and_fetch(&armed, ~bit, __ATOMIC_ACQ_REL);
   if (lost) {
   } else if (error) {
     state("command failed");
@@ -412,6 +456,35 @@ IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment
   }
   IOLockLock(slotLock); busy &= ~(1u << slot); inFlight = inFlight - 1; IOLockWakeup(slotLock, &busy, false); IOLockUnlock(slotLock);
   return lost ? kIOReturnIOError : error;
+}
+
+// Primary interrupt context, before the EOI: the line is a level, so what raised it is cleared or masked here. A fatal error stays in IS
+// (the waiting thread sees it and repairs; the repair enables it again); only its enable bits go off, or the line would stay raised.
+void T30Ufs::onInterrupt()
+{
+  irqCalls = irqCalls + 1;
+  const uint32_t is = read(IS);
+  if (is & IS_FATAL) write(IE, IS_UTRCS);
+  if (is & IS_UTRCS) write(IS, IS_UTRCS);
+  // after clearing: a command that finishes from here on raises the line again
+  const uint32_t open = read(UTRLDBR), waiting = __atomic_load_n(&armed, __ATOMIC_ACQUIRE);
+  for (unsigned s = 0; s < kPanicSlot; s++) {
+    const uint32_t bit = 1u << (s * kStride);
+    if ((waiting & bit) && (!(open & bit) || (is & IS_FATAL))) { thread_wakeup(reinterpret_cast<Request *>(memory) + s * kStride); irqWakes = irqWakes + 1; }
+  }
+}
+
+void T30Ufs::attachInterrupt()
+{
+  if (!irq) { note("T30Ufs: no interrupt (t30-ufs-irq=0): polling\n"); return; }
+  if (!armcpu_spi_attach || !armcpu_spi_count) { note("T30Ufs: the kernel has no armcpu_spi_attach: polling\n"); return; }
+  write(IE, 0); write(IS, IS_UTRCS);
+  uint32_t readback = 0; uint64_t router = 0;
+  const IOReturn rc = armcpu_spi_attach(irq, false, interrupt, this, &readback, &router);
+  if (rc != kIOReturnSuccess) { note("T30Ufs: interrupt %u not attached (%#x): polling\n", irq, rc); return; }
+  irqOn = true; spinUs = number("t30-ufs-spin", 30);
+  interruptsOn();
+  note("T30Ufs: interrupt %u attached (level, readback %#x, route %#llx), IE %#x\n", irq, readback, router, read(IE));
 }
 
 // Stop first: after HCE 0 the controller writes no memory, so the callers of lost commands may reuse their buffers.
@@ -442,7 +515,7 @@ void T30Ufs::repair(uint32_t lost)
   note("T30Ufs: repair %u: %s after %llu ms, %u writes were not flushed%s\n", n, up ? "done" : "FAILED, the controller stays off", ns / 1000000, atRisk,
        !off ? " (it did not stop)" : running ? " (commands still running)" : n > kMaxRepairs ? " (too many)" : "");
   IOLockLock(slotLock);
-  if (!up) { dead = true; write(HCE, 0); }
+  if (!up) { dead = true; write(HCE, 0); } else interruptsOn();
   repairing = false; IOLockWakeup(slotLock, &busy, false);
   IOLockUnlock(slotLock);
   IOLockUnlock(repairLock);
@@ -580,6 +653,8 @@ void T30Ufs::close(const char *why)
 {
   if (!writable || closing) return;
   note("T30Ufs: shutdown (%s): %u writes not yet flushed, %u commands, %u repeated, %u failed, %u repairs\n", why, unflushed(), commands, retries, errors, repairs);
+  if (irq) note("T30Ufs: interrupt %s: %llu, %u handler calls, %u wakes, %u sleeps, %u found by the backstop poll\n", irqOn ? "on" : "off",
+                armcpu_spi_count ? armcpu_spi_count(irq) : 0, irqCalls, irqWakes, sleeps, backstopFinds);
   __atomic_store_n(&closing, true, __ATOMIC_RELEASE);
   for (int i = 0; i < 300 && __atomic_load_n(&logRunning, __ATOMIC_ACQUIRE); i++) IOSleep(10);
   const bool logBusy = __atomic_load_n(&logRunning, __ATOMIC_ACQUIRE);
@@ -595,25 +670,69 @@ void T30Ufs::panicFlush()
 {
   if (!writable || !ready || __atomic_exchange_n(&panicked, true, __ATOMIC_ACQ_REL)) return;
   if (dead || repairing || stopped || !(read(HCE) & 1) || !number("t30-ufs-panic-flush", 1)) { printf("T30Ufs: panic: no flush (controller not usable)\n"); return; }
-  const uint32_t entry = kPanicSlot * kStride, bit = 1u << entry, open = unflushed();
+  const uint32_t open = unflushed();
+  uint8_t cdb[16] = { 0x35 };
+  unsigned us = 0;
+  const bool good = panicCommand(cdb, 0, us);
+  printf("T30Ufs: panic: flush %s after %u us (%u writes were not flushed)\n", good ? "done" : "FAILED", us, open);
+}
+
+// One command through the panic slot, by polling (no lock, no interrupt: bit 24 stays clear). Data: `bytes` from panicBufferAt, written.
+// true: done with GOOD. us: the time it took
+bool T30Ufs::panicCommand(const uint8_t cdb[16], uint32_t bytes, unsigned &us)
+{
+  const uint32_t entry = kPanicSlot * kStride, bit = 1u << entry;
   Request *rq = reinterpret_cast<Request *>(memory) + entry;
   const uint64_t requestAt = memoryAt + entry * sizeof(Request), commandAt = memoryAt + kBlock * (1 + kPanicSlot);
   uint8_t *c = memory + kBlock * (1 + kPanicSlot);
-  bzero(c, kSegmentsAt); c[0] = 1; c[2] = lun; c[3] = static_cast<uint8_t>(kPanicSlot); c[16] = 0x35;      // SCSI command UPIU, no data
+  us = 0;
+  if (read(UTRLDBR) & bit) { printf("T30Ufs: panic: its slot is busy\n"); return false; }
+  bzero(c, kBlock); c[0] = 1; c[1] = bytes ? 0x20 : 0; c[2] = lun; c[3] = static_cast<uint8_t>(kPanicSlot); setBig(c + 12, bytes, 4); memcpy(c + 16, cdb, 16);
+  unsigned n = 0;
+  Segment *segment = reinterpret_cast<Segment *>(c + kSegmentsAt);
+  for (uint32_t done = 0; done < bytes; done += kMaxSegment, n++) {
+    segment[n].address = panicBufferAt + done; segment[n].reserved = 0; segment[n].lengthMinus1 = IOMin(kMaxSegment, bytes - done) - 1;
+  }
   bzero(rq, sizeof(*rq));
-  rq->control = 1u << 28; rq->status = 0xf;
+  rq->control = 1u << 28 | (bytes ? 1u : 0u) << 25; rq->status = 0xf;
   rq->commandLow = static_cast<uint32_t>(commandAt); rq->commandHigh = static_cast<uint32_t>(commandAt >> 32);
-  rq->response = kResponseAt / 4 << 16 | 512 / 4;
+  rq->response = kResponseAt / 4 << 16 | 512 / 4; rq->segments = n ? kSegmentsAt / 4 << 16 | n : 0;
   flush_dcache64(commandAt, kBlock, TRUE); flush_dcache64(requestAt, kLine, TRUE);
-  if (read(UTRLDBR) & bit) { printf("T30Ufs: panic: no flush (its slot is busy)\n"); return; }
+  if (bytes) flush_dcache64(panicBufferAt, bytes, TRUE);
   write(UTRLDBR, bit);
-  unsigned us = 0;
   for (; us < 3000000 && (read(UTRLDBR) & bit) && !(read(IS) & IS_FATAL); us += 10) IODelay(10);
   flush_dcache64(requestAt, kLine, TRUE); flush_dcache64(commandAt + kResponseAt, 512, TRUE);
   const uint32_t status = reinterpret_cast<volatile Request *>(rq)->status & 0xff;
   const uint8_t *answer = c + kResponseAt;
-  const bool good = !(read(UTRLDBR) & bit) && !status && (answer[0] & 0x3f) == 0x21 && !answer[7];
-  printf("T30Ufs: panic: flush %s after %u us (%u writes were not flushed)\n", good ? "done" : "FAILED", us, open);
+  return !(read(UTRLDBR) & bit) && !status && (answer[0] & 0x3f) == 0x21 && !answer[7] && !big(answer + 12, 4);
+}
+
+// At a panic, from the panic callouts (sync, diagnostics done, end, restart; each time the text so far, at most 4 times): the console
+// ring's last text into this start's log place, its last kPanicBlocks blocks, written through (FUA). Its own blocks: the log thread
+// (stopped anywhere) never writes them.
+void T30Ufs::panicSave(const char *when)
+{
+  const uint64_t place = __atomic_load_n(&panicPlace, __ATOMIC_ACQUIRE);
+  if (!place || panicSaves >= 4 || dead || repairing || stopped || !(read(HCE) & 1)) return;
+  panicSaves++;
+  const uint64_t logEnd = windowAt + windowBlocks;
+  if (place < logEnd - kLogBlocks || place + kPanicBlocks > logEnd) { printf("T30Ufs: panic: text not saved (place %llu)\n", place); return; }
+  const uint32_t cap = panicRingCap, room = (kPanicBlocks - 1) * kBlock;
+  uint32_t size = panicRing[2]; if (size > cap) size = cap;
+  const uint32_t n = IOMin(size, room), from = (panicRing[1] % cap + cap - n) % cap;
+  uint8_t *p = panicBytes;
+  uint64_t *h = reinterpret_cast<uint64_t *>(p);
+  for (uint32_t i = 0; i < n; i++) { const uint32_t x = 12 + (from + i) % cap; p[kBlock + i] = static_cast<uint8_t>(panicRing[x / 4] >> 8 * (x % 4)); }
+  const uint32_t blocks = 1 + (n + kBlock - 1) / kBlock;
+  bzero(p + kBlock + n, (blocks - 1) * kBlock - n);
+  bzero(p, kBlock);
+  uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  h[0] = 0x43494e4150303354ull; h[1] = panicNumber; h[2] = n; h[3] = ns / 1000; h[4] = panicSaves;      // "T30PANIC"
+  uint8_t cdb[16] = { 0x2a, 8 };      // WRITE(10), FUA
+  setBig(cdb + 2, place, 4); setBig(cdb + 7, blocks, 2);
+  unsigned us = 0;
+  const bool good = panicCommand(cdb, blocks * kBlock, us);
+  printf("T30Ufs: panic: text %s (%u bytes, at %s) after %u us\n", good ? "saved" : "NOT saved", n, when, us);
 }
 
 // After the last flush: no new commands, wait for those still running, then power condition 3 (PowerDown, JESD220 "Power Mode Control").
@@ -844,6 +963,27 @@ bool T30Ufs::check()
   for (unsigned i = 0; i < 8; i++) { while (!__atomic_load_n(&many[i].done, __ATOMIC_ACQUIRE)) IOSleep(20); goodMany += many[i].right; }
   note("UFSTEST: at the same time: %u of 8 right, %u commands, up to %u at once\n", goodMany, commands - before, mostInFlight);
   note("UFSTEST: %u repeated, %u failed, %u link errors\n", retries, errors, linkErrors);
+  if (irqOn) {
+    const uint64_t seen = armcpu_spi_count(irq);
+    note("UFSTEST: interrupt %u: %llu times (%u handler calls, %u wakes), %u sleeps, %u found by the backstop poll\n", irq, seen, irqCalls, irqWakes, sleeps, backstopFinds);
+    uint64_t gicd = 0;
+    if (PE_parse_boot_argn("t30-ufs-gicd", &gicd, sizeof(gicd)))
+      if (IODeviceMemory *range = IODeviceMemory::withRange(gicd, 0x10000)) {
+        if (IOMemoryMap *m = range->map(kIOMapInhibitCache)) {
+          auto r = [&](uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress() + at); };
+          const uint32_t word = irq / 32 * 4, b = 1u << irq % 32;
+          note("UFSTEST: GICD_CTLR %#x, line %u pending %u enabled %u active %u, IS %#x IE %#x\n", r(0), irq, !!(r(0x200 + word) & b), !!(r(0x100 + word) & b),
+               !!(r(0x300 + word) & b), read(IS), read(IE));
+          m->release();
+        }
+        range->release();
+      }
+    if (!seen || !irqCalls) {      // it never came: back to polling (the line stays enabled, harmless while IE is 0)
+      irqOn = false; write(IE, 0); spinUs = number("t30-ufs-spin", 150);
+      note("UFSTEST: the interrupt never came: polling (SPIs without a handler: %llu, last %u)\n", &armcpu_spi_unhandled ? armcpu_spi_unhandled : 0,
+           &armcpu_spi_unhandled_id ? armcpu_spi_unhandled_id : 0);
+    }
+  }
   ok = good == n && goodMany == 8 && !retries && !errors;
   note("UFSTEST: %s, %u of %u parts right\n", ok ? "PASSED" : "FAILED", good, n);
   return ok;
@@ -868,6 +1008,22 @@ void T30Ufs::saveLog()
   constexpr uint64_t magic = 0x0031474f4c303354ull;
   const uint64_t base = windowAt + windowBlocks - kLogBlocks;
   for (unsigned i = 0; i < kLogSlots; i++) { if (readBlocks(b, base + i * kLogSlot, 1)) return; if (h[0] == magic && h[1] > number) number = h[1]; }
+  // The previous start's panic record (its place's last kPanicBlocks blocks): its lines from "panic(" on, into the console once
+  if (number && !readBlocks(b, base + number % kLogSlots * kLogSlot + kLogSlot - kPanicBlocks, kPanicBlocks) &&
+      h[0] == 0x43494e4150303354ull && h[1] == number && h[2] <= (kPanicBlocks - 1) * kBlock) {
+    const char *t = reinterpret_cast<const char *>(p + kBlock);
+    const uint32_t n = static_cast<uint32_t>(h[2]);
+    uint32_t at = 0;
+    for (uint32_t i = 0; i + 6 <= n; i++) if ((!i || t[i - 1] == '\n') && !memcmp(t + i, "panic(", 6)) { at = i; break; }
+    note("T30Ufs: start %llu panicked (record of %u bytes, %llu us after its start, save %llu); its last text:\n", number, n, h[3], h[4]);
+    for (uint32_t i = at, lines = 0; i < n && lines < 60; lines++) {      // line by line: the console takes lines
+      uint32_t e = i; while (e < n && t[e] != '\n' && e - i < 200) e++;
+      char line[208]; memcpy(line, t + i, e - i); line[e - i] = 0;
+      for (uint32_t k = 0; k < e - i; k++) if (static_cast<uint8_t>(line[k]) < 32 && line[k] != '\t') line[k] = '.';
+      note("T30PANIC| %s\n", line);
+      i = e < n && t[e] == '\n' ? e + 1 : e;
+    }
+  }
   number++;
   const uint64_t place = base + number % kLogSlots * kLogSlot;
   bzero(p, kLogSlot * kBlock); h[0] = magic; h[1] = number;
@@ -875,7 +1031,13 @@ void T30Ufs::saveLog()
   sm8750usb::LogCursor c;
   c.init(static_cast<uint32_t>(bytes) - 12, ring[1], ring[2], us());
   note("T30Ufs: saving the log, start %llu\n", number);
-  constexpr uint32_t room = (kLogSlot - 1) * kBlock;
+  if (IOBufferMemoryDescriptor *pb = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) |
+      static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous), kPanicBlocks * kBlock, kBlock)) {      // the panic's text (kept: never freed)
+    panicBytes = static_cast<uint8_t *>(pb->getBytesNoCopy()); panicBufferAt = pb->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    panicRing = ring; panicRingCap = static_cast<uint32_t>(bytes) - 12; panicNumber = number;
+    if (panicBytes && panicBufferAt) __atomic_store_n(&panicPlace, place + kLogSlot - kPanicBlocks, __ATOMIC_RELEASE);
+  }
+  constexpr uint32_t room = (kLogSlot - 1 - kPanicBlocks) * kBlock;
   for (uint32_t have = 0; have < room;) {
     for (int i = 0; i < 50 && !closing; i++) IOSleep(10);
     const bool last = closing;      // one more round with the text up to now, then stop
@@ -1017,6 +1179,7 @@ bool T30Ufs::start(IOService *provider)
   uint64_t base = 0x11270000;
   PE_parse_boot_argn("t30-ufs-base", &base, sizeof(base));
   slotLock = IOLockAlloc(); bounceLock = IOLockAlloc(); repairLock = IOLockAlloc();
+  irq = number("t30-ufs-irq", mtk ? 169 : 36); spinUs = number("t30-ufs-spin", 150);
   faultEvery = number("t30-ufs-fault", 0); faultsLeft = number("t30-ufs-faults", 3); faultOp = number("t30-ufs-fault-op", 0);
   const IOOptionBits contiguous = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
   lists = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, contiguous, kBlock * (1 + kSlots), kBlock);
@@ -1047,6 +1210,7 @@ bool T30Ufs::start(IOService *provider)
   }
   note("T30Ufs: ready\n");
   ready = true;
+  attachInterrupt();
   thread_t thread;
   if (kernel_thread_start(checkThread, this, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   return true;
