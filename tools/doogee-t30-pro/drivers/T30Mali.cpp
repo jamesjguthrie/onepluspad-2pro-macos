@@ -1,0 +1,1130 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// T30Mali: the kernel driver of the tablet's Mali-G57 MC2 (Valhall, job manager), after T30Gpu (t30-gpu=6) has powered the GPU,
+// reset it and powered on its L2, shader cores and tiler, and registered itself. Modelled on Linux panfrost (panfrost_mmu.c,
+// panfrost_job.c, panfrost_gpu.c, io-pgtable-arm.c), whose uAPI the user client follows (T30MaliABI.h).
+//   - one work loop; everything (client calls, interrupts, the timeout) runs under its gate
+//   - GPU, MMU and JOB lines (INTID 428..430, level): the primary handler reads STAT, clears it, ORs it into a pending word and
+//     signals an IOInterruptEventSource; the work loop does the rest
+//   - address spaces: AArch64 4K page tables (4 levels, 48-bit input), one per connection; the 8 AS slots are given to address
+//     spaces when a chain starts and taken back from idle ones least recently used first (panfrost_mmu_as_get)
+//   - BOs: pageable zero-filled write-combined descriptors, wired; GPU addresses from [32 MiB, 4 GiB) (panfrost's drm_mm range),
+//     executable BOs below 4 GiB - 16 MiB (panfrost_drm_mm_color_adjust)
+//   - jobs: one chain at a time on slot 0 (fragment) and slot 1 (everything else), FIFO per slot, fence waits before start; a
+//     fault or a 2 s timeout fails the chain and resets the GPU (soft reset, cores on again, all slots unbound)
+//   - power stays on (no runtime power management yet); heap BOs are backed in full (no grow on fault yet)
+// t30-gpu=6 also runs a self-test through the same calls the user client makes (GPUTEST lines).
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOCommandGate.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
+#include <kern/clock.h>
+#include "T30MaliABI.h"
+
+extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
+
+namespace {
+uint32_t number(const char *name, uint32_t other) { uint32_t v; return PE_parse_boot_argn(name, &v, sizeof(v)) ? v : other; }
+
+struct Area {
+  IOMemoryMap *map = nullptr;
+  bool open(uint64_t at, uint64_t bytes)
+  {
+    IODeviceMemory *range = IODeviceMemory::withRange(at, bytes);
+    map = range ? range->map(kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(range);
+    return map;
+  }
+  uint32_t read(uint32_t offset)
+  {
+    const uint32_t v = *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + offset);
+    __asm__ volatile("dmb oshld" ::: "memory");
+    return v;
+  }
+  void write(uint32_t offset, uint32_t v)
+  {
+    __asm__ volatile("dmb oshst" ::: "memory");
+    *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + offset) = v;
+    __asm__ volatile("dmb osh" ::: "memory");
+  }
+  bool wait(uint32_t offset, uint32_t mask, uint32_t want, uint32_t us)
+  {
+    for (uint32_t t = 0; t <= us; t += 10) { if ((read(offset) & mask) == want) return true; IODelay(10); }
+    return false;
+  }
+};
+
+constexpr uint64_t kMali = 0x13000000;
+constexpr uint32_t kIntGpu = 428, kIntMmu = 429, kIntJob = 430;
+constexpr uint64_t kVaStart = 32ull << 20, kVaEnd = 4ull << 30, kExecEnd = kVaEnd - (16ull << 20);
+constexpr uint64_t kMaxBo = 512ull << 20, kBoAlign = 16384, kPaMask = 0xfffffff000ull;      // PA bits 40 (MMU_FEATURES 0x2830)
+constexpr unsigned kRing = 256, kSlots = 2, kAs = 8;
+constexpr uint64_t kTimeoutNs = 2000000000ull;
+// GPU registers (panfrost_regs.h)
+enum : uint32_t {
+  GPU_IRQ_RAWSTAT = 0x20, GPU_IRQ_CLEAR = 0x24, GPU_IRQ_MASK = 0x28, GPU_IRQ_STATUS = 0x2c, GPU_COMMAND = 0x30, GPU_STATUS = 0x34,
+  GPU_FAULT_STATUS = 0x3c, GPU_FAULT_ADDRESS_LO = 0x40, GPU_TIMESTAMP_LO = 0x98, GPU_TIMESTAMP_HI = 0x9c,
+  JOB_INT_CLEAR = 0x1004, JOB_INT_MASK = 0x1008, JOB_INT_STAT = 0x100c,
+  MMU_INT_CLEAR = 0x2004, MMU_INT_MASK = 0x2008, MMU_INT_STAT = 0x200c,
+};
+inline uint32_t js(unsigned n, uint32_t reg) { return 0x1800 + n * 0x80 + reg; }      // HEAD 0, TAIL 8, STATUS 0x24, *_NEXT 0x40..0x60
+inline uint32_t as(unsigned n, uint32_t reg) { return 0x2400 + n * 0x40 + reg; }      // TRANSTAB 0, MEMATTR 8, LOCKADDR 0x10, COMMAND 0x18,
+                                                                                       // FAULTSTATUS 0x1c, FAULTADDRESS 0x20, STATUS 0x28, TRANSCFG 0x30
+inline unsigned fls64(uint64_t x) { return x ? 64 - __builtin_clzll(x) : 0; }
+
+// io-pgtable-arm's MAIR (NC, WBRWA, DEVICE, INC_OCACHE) through panfrost's mair_to_memattr for a non-coherent GPU
+uint64_t memattr()
+{
+  const uint64_t mair = 0x44ull | (0xffull << 8) | (0x04ull << 16) | (0xf4ull << 24);
+  uint64_t out = 0;
+  for (unsigned i = 0; i < 8; i++) {
+    const uint8_t in = uint8_t(mair >> (8 * i)), outer = in >> 4, inner = in & 0xf;
+    uint8_t a;
+    if (!(outer & 3) || !(outer & 4) || !(inner & 4)) a = (1 << 6) | (3 << 2);
+    else a = uint8_t((2 << 6) | (3 << 2) | ((inner & 1) ? 1 : 0) | ((inner & 2) ? 2 : 0));
+    out |= uint64_t(a) << (8 * i);
+  }
+  return out;
+}
+constexpr uint64_t kTranscfg = (2ull << 24) | (1ull << 30) | 6 | ((55ull - 48) << 6);      // PTW WB, PTW_RA, AARCH64_4K, INA_BITS
+
+// One 4 KiB page-table page and the software tree beside it
+struct Table {
+  volatile uint64_t *hw;
+  uint64_t pa;
+  IOBufferMemoryDescriptor *md;
+  Table *child[512];
+};
+Table *newTable()
+{
+  Table *t = static_cast<Table *>(IOMallocZero(sizeof(Table)));
+  if (!t) return nullptr;
+  t->md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) |
+                                                           IOOptionBits(kIOMapWriteCombineCache), 4096, kPaMask);
+  if (!t->md || t->md->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(t->md); IOFree(t, sizeof(Table)); return nullptr; }
+  t->hw = static_cast<volatile uint64_t *>(t->md->getBytesNoCopy());
+  t->pa = t->md->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+  for (unsigned i = 0; i < 512; i++) t->hw[i] = 0;
+  return t;
+}
+void freeTable(Table *t)
+{
+  if (!t) return;
+  for (unsigned i = 0; i < 512; i++) freeTable(t->child[i]);
+  t->md->complete(); t->md->release();
+  IOFree(t, sizeof(Table));
+}
+}  // namespace
+
+class T30Mali;
+
+// A GPU address space: page tables, a GPU address allocator, its AS slot while it has one
+class T30MaliVm : public OSObject {
+  OSDeclareDefaultStructors(T30MaliVm)
+public:
+  struct Range { uint64_t start, end; };
+  T30Mali *dev = nullptr;
+  Table *root = nullptr;
+  int slot = -1;
+  bool faulty = false;
+  uint32_t active = 0;      // chains on the GPU
+  uint64_t lru = 0, faults = 0;
+  Range *ranges = nullptr;
+  unsigned count = 0, cap = 0;
+  static T30MaliVm *create(T30Mali *dev);
+  void free() override;
+  bool reserve(uint64_t bytes, bool exec, uint64_t *va);
+  void unreserve(uint64_t va);
+  bool map(uint64_t va, IOMemoryDescriptor *mem, uint64_t bytes, bool exec);
+  void unmap(uint64_t va, uint64_t bytes);
+};
+OSDefineMetaClassAndStructors(T30MaliVm, OSObject)
+
+class T30MaliBo : public OSObject {
+  OSDeclareDefaultStructors(T30MaliBo)
+public:
+  T30MaliVm *vm = nullptr;
+  IOBufferMemoryDescriptor *mem = nullptr;
+  uint64_t bytes = 0, va = 0, lastFence = 0;
+  uint32_t flags = 0;
+  bool mapped = false;
+  static T30MaliBo *make() { T30MaliBo *b = new T30MaliBo; if (b && !b->init()) OSSafeReleaseNULL(b); return b; }
+  void free() override;
+};
+OSDefineMetaClassAndStructors(T30MaliBo, OSObject)
+
+// What a connection owns: its address space and its BO handles. Every call runs under the device's gate.
+class T30MaliContext : public OSObject {
+  OSDeclareDefaultStructors(T30MaliContext)
+public:
+  struct Entry { T30MaliBo *bo; uint32_t gen; };
+  T30Mali *dev = nullptr;
+  T30MaliVm *vm = nullptr;
+  Entry *table = nullptr;
+  unsigned count = 0, cap = 0;
+  uint64_t done = 0, failed = 0;
+  static T30MaliContext *create(T30Mali *dev);
+  void free() override;
+  void close();
+  T30MaliBo *lookup(uint64_t handle);
+  IOReturn boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCreateReply *reply);
+  IOReturn boFree(uint64_t handle);
+  IOReturn submit(const T30MaliAbiSubmit *s, const uint64_t *handles, uint64_t *fence);
+  IOReturn waitFence(uint64_t fence, uint64_t timeoutNs, int32_t *result);
+  IOReturn waitBo(uint64_t handle, uint64_t timeoutNs, int32_t *result);
+};
+OSDefineMetaClassAndStructors(T30MaliContext, OSObject)
+
+class T30Mali : public IOService {
+  OSDeclareDefaultStructors(T30Mali)
+public:
+  bool start(IOService *provider) override;
+  IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+  void note(const char *format, ...) __printflike(2, 3);
+
+  struct Job {
+    uint64_t fence, jc, started;
+    uint32_t slot, state, waitCount, boCount;
+    T30MaliContext *ctx;      // not retained; cleared when the context closes
+    T30MaliVm *vm;
+    T30MaliBo **bos;
+    uint64_t waits[T30MaliMaxWaitFences];
+  };
+  enum { Free = 0, Queued, Running, Done, Failed };
+
+  Area regs;
+  IOWorkLoop *loop = nullptr;
+  IOCommandGate *gate = nullptr;
+  IOInterruptEventSource *irq = nullptr;
+  IOTimerEventSource *timer = nullptr;
+  T30MaliAbiParams params = {};
+  volatile uint32_t pendGpu = 0, pendMmu = 0, pendJob = 0;
+  T30MaliVm *owner[kAs] = {};
+  uint32_t faultyMask = 0;
+  Job *ring = nullptr;      // kRing entries
+  uint64_t nextFence = 1, lruClock = 0, resets = 0;
+  uint64_t running[kSlots] = {};
+
+  // interrupts
+  static void gpuLine(void *c);
+  static void mmuLine(void *c);
+  static void jobLine(void *c);
+  static void handle(OSObject *owner, IOInterruptEventSource *, int);
+  static void timeout(OSObject *owner, IOTimerEventSource *);
+  // MMU
+  bool waitReady(unsigned n);
+  void asOp(unsigned n, uint64_t va, uint64_t size, uint32_t op);
+  void bind(T30MaliVm *vm, unsigned n);
+  void unbind(unsigned n);
+  bool acquire(T30MaliVm *vm);
+  void flush(T30MaliVm *vm, uint64_t va, uint64_t size);
+  void vmFreed(T30MaliVm *vm);
+  // jobs
+  int fenceState(uint64_t fence);
+  void schedule();
+  void finish(unsigned slot, bool ok);
+  void reset(const char *why);
+  bool powerOn();
+  void contextClosed(T30MaliContext *ctx);
+  void armTimer();
+  // self-test
+  void selfTest();
+  template <typename F> IOReturn gated(F f)
+  {
+    return gate->runAction([](OSObject *, void *a0, void *, void *, void *) -> IOReturn { return (*static_cast<F *>(a0))(); }, &f);
+  }
+};
+OSDefineMetaClassAndStructors(T30Mali, IOService)
+
+class T30MaliClient : public IOUserClient {
+  OSDeclareDefaultStructors(T30MaliClient)
+public:
+  T30Mali *dev = nullptr;
+  T30MaliContext *ctx = nullptr;
+  bool start(IOService *provider) override;
+  IOReturn clientClose() override;
+  IOReturn clientDied() override;
+  IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override;
+  IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+  static IOReturn method(OSObject *target, void *reference, IOExternalMethodArguments *args);
+};
+OSDefineMetaClassAndStructors(T30MaliClient, IOUserClient)
+
+// ---------------------------------------------------------------------------------------------------------------- address spaces
+
+T30MaliVm *T30MaliVm::create(T30Mali *dev)
+{
+  T30MaliVm *vm = new T30MaliVm;
+  if (!vm || !vm->init()) { OSSafeReleaseNULL(vm); return nullptr; }
+  vm->dev = dev;
+  vm->root = newTable();
+  if (!vm->root) { vm->release(); return nullptr; }
+  return vm;
+}
+
+void T30MaliVm::free()
+{
+  if (dev) dev->vmFreed(this);
+  freeTable(root);
+  if (ranges) IOFree(ranges, cap * sizeof(Range));
+  OSObject::free();
+}
+
+bool T30MaliVm::reserve(uint64_t bytes, bool exec, uint64_t *va)
+{
+  const uint64_t limit = exec ? kExecEnd : kVaEnd;
+  uint64_t at = kVaStart;
+  unsigned i = 0;
+  for (; i <= count; i++) {
+    const uint64_t gapEnd = i < count ? ranges[i].start : limit;
+    if (at + bytes <= gapEnd && at + bytes <= limit) break;
+    if (i < count) at = ranges[i].end;
+    if (at >= limit) return false;
+  }
+  if (i > count) return false;
+  if (count == cap) {
+    const unsigned n = cap ? cap * 2 : 64;
+    Range *r = static_cast<Range *>(IOMalloc(n * sizeof(Range)));
+    if (!r) return false;
+    if (ranges) { memcpy(r, ranges, count * sizeof(Range)); IOFree(ranges, cap * sizeof(Range)); }
+    ranges = r; cap = n;
+  }
+  memmove(&ranges[i + 1], &ranges[i], (count - i) * sizeof(Range));
+  ranges[i] = {at, at + bytes};
+  count++;
+  *va = at;
+  return true;
+}
+
+void T30MaliVm::unreserve(uint64_t va)
+{
+  for (unsigned i = 0; i < count; i++)
+    if (ranges[i].start == va) { memmove(&ranges[i], &ranges[i + 1], (count - i - 1) * sizeof(Range)); count--; return; }
+}
+
+// L3 entries as io-pgtable-arm makes them for IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE (| IOMMU_NOEXEC): page, attribute index 1,
+// AP unprivileged, inner shareable, access flag, not global (, execute never)
+bool T30MaliVm::map(uint64_t va, IOMemoryDescriptor *mem, uint64_t bytes, bool exec)
+{
+  const uint64_t attrs = 3 | (1ull << 2) | (1ull << 6) | (3ull << 8) | (1ull << 10) | (1ull << 11) | (exec ? 0 : (3ull << 53));
+  for (uint64_t off = 0; off < bytes;) {
+    IOByteCount len = 0;
+    const uint64_t pa = mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+    if (!pa || (pa & 0xfff) || !len) return false;
+    for (uint64_t p = 0; p < len && off + p < bytes; p += 4096) {
+      const uint64_t a = va + off + p;
+      Table *t = root;
+      for (unsigned level = 0; level < 3; level++) {
+        const unsigned idx = (a >> (39 - 9 * level)) & 511;
+        if (!t->child[idx]) {
+          Table *c = newTable();
+          if (!c) return false;
+          t->child[idx] = c;
+          t->hw[idx] = c->pa | 3;
+        }
+        t = t->child[idx];
+      }
+      t->hw[(a >> 12) & 511] = (pa + p) | attrs;
+    }
+    off += len;
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  dev->flush(this, va, bytes);
+  return true;
+}
+
+void T30MaliVm::unmap(uint64_t va, uint64_t bytes)
+{
+  for (uint64_t a = va; a < va + bytes; a += 4096) {
+    Table *t = root;
+    for (unsigned level = 0; t && level < 3; level++) t = t->child[(a >> (39 - 9 * level)) & 511];
+    if (t) t->hw[(a >> 12) & 511] = 0;
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  dev->flush(this, va, bytes);
+}
+
+void T30MaliBo::free()
+{
+  if (vm) {
+    if (mapped) vm->unmap(va, bytes);
+    if (va) vm->unreserve(va);
+    vm->release();
+  }
+  if (mem) { mem->complete(); mem->release(); }
+  OSObject::free();
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the MMU
+
+bool T30Mali::waitReady(unsigned n)
+{
+  if (regs.wait(as(n, 0x28), 1, 0, 100000)) return true;
+  note("AS%u stays ACTIVE (STATUS %#x)", n, regs.read(as(n, 0x28)));
+  return false;
+}
+
+// panfrost mmu_hw_do_operation_locked: lock the naturally aligned block around the range, run the command, wait
+void T30Mali::asOp(unsigned n, uint64_t va, uint64_t size, uint32_t op)
+{
+  if (op != 3 && size) {
+    const uint64_t end = va + size;
+    unsigned width = fls64(va ^ (end - 1));
+    if (width < 15) width = 15;
+    width -= 1;
+    const uint64_t region = (va & ~((1ull << width) - 1)) | width;
+    regs.write(as(n, 0x10), uint32_t(region)); regs.write(as(n, 0x14), uint32_t(region >> 32));
+    if (waitReady(n)) regs.write(as(n, 0x18), 2);      // LOCK
+  }
+  if (waitReady(n)) regs.write(as(n, 0x18), op);
+  waitReady(n);
+}
+
+void T30Mali::bind(T30MaliVm *vm, unsigned n)      // panfrost_mmu_enable
+{
+  asOp(n, 0, ~0ull, 5);      // FLUSH_MEM
+  const uint64_t tt = vm->root->pa, ma = memattr();
+  regs.write(as(n, 0x00), uint32_t(tt)); regs.write(as(n, 0x04), uint32_t(tt >> 32));
+  regs.write(as(n, 0x08), uint32_t(ma)); regs.write(as(n, 0x0c), uint32_t(ma >> 32));
+  regs.write(as(n, 0x30), uint32_t(kTranscfg)); regs.write(as(n, 0x34), uint32_t(kTranscfg >> 32));
+  if (waitReady(n)) regs.write(as(n, 0x18), 1);      // UPDATE
+  waitReady(n);
+  owner[n] = vm; vm->slot = int(n); vm->faulty = false;
+  faultyMask &= ~((1u << n) | (1u << (n + 16)));
+  regs.write(MMU_INT_MASK, ~faultyMask & 0x00ff00ffu);
+}
+
+void T30Mali::unbind(unsigned n)      // panfrost_mmu_disable
+{
+  asOp(n, 0, ~0ull, 5);
+  regs.write(as(n, 0x00), 0); regs.write(as(n, 0x04), 0);
+  regs.write(as(n, 0x08), 0); regs.write(as(n, 0x0c), 0);
+  regs.write(as(n, 0x30), 1); regs.write(as(n, 0x34), 0);      // UNMAPPED
+  if (waitReady(n)) regs.write(as(n, 0x18), 1);
+  waitReady(n);
+}
+
+bool T30Mali::acquire(T30MaliVm *vm)
+{
+  if (vm->slot >= 0) {
+    if (vm->faulty) bind(vm, unsigned(vm->slot));      // a fault turned it off; its new chain gets it back
+    vm->lru = ++lruClock;
+    return true;
+  }
+  int pick = -1;
+  for (unsigned n = 0; n < kAs && pick < 0; n++) if (!owner[n]) pick = int(n);
+  if (pick < 0) {
+    uint64_t oldest = ~0ull;
+    for (unsigned n = 0; n < kAs; n++) if (!owner[n]->active && owner[n]->lru < oldest) { oldest = owner[n]->lru; pick = int(n); }
+    if (pick < 0) return false;
+    owner[pick]->slot = -1;
+    owner[pick] = nullptr;
+  }
+  bind(vm, unsigned(pick));
+  vm->lru = ++lruClock;
+  return true;
+}
+
+void T30Mali::flush(T30MaliVm *vm, uint64_t va, uint64_t size)
+{
+  if (vm->slot >= 0 && !vm->faulty) asOp(unsigned(vm->slot), va, size, 4);      // FLUSH_PT
+}
+
+void T30Mali::vmFreed(T30MaliVm *vm)
+{
+  if (vm->slot >= 0 && owner[vm->slot] == vm) { unbind(unsigned(vm->slot)); owner[vm->slot] = nullptr; }
+  vm->slot = -1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- interrupts
+
+void T30Mali::gpuLine(void *c)
+{
+  T30Mali *d = static_cast<T30Mali *>(c);
+  const uint32_t st = d->regs.read(GPU_IRQ_STATUS);
+  d->regs.write(GPU_IRQ_CLEAR, st);
+  __atomic_fetch_or(&d->pendGpu, st, __ATOMIC_RELEASE);
+  d->irq->interruptOccurred(nullptr, nullptr, 0);
+}
+
+void T30Mali::mmuLine(void *c)
+{
+  T30Mali *d = static_cast<T30Mali *>(c);
+  const uint32_t st = d->regs.read(MMU_INT_STAT);
+  d->regs.write(MMU_INT_CLEAR, st);
+  __atomic_fetch_or(&d->pendMmu, st, __ATOMIC_RELEASE);
+  d->irq->interruptOccurred(nullptr, nullptr, 0);
+}
+
+void T30Mali::jobLine(void *c)
+{
+  T30Mali *d = static_cast<T30Mali *>(c);
+  const uint32_t st = d->regs.read(JOB_INT_STAT);
+  d->regs.write(JOB_INT_CLEAR, st);
+  __atomic_fetch_or(&d->pendJob, st, __ATOMIC_RELEASE);
+  d->irq->interruptOccurred(nullptr, nullptr, 0);
+}
+
+void T30Mali::handle(OSObject *o, IOInterruptEventSource *, int)
+{
+  T30Mali *d = static_cast<T30Mali *>(o);
+  const uint32_t mmu = __atomic_exchange_n(&d->pendMmu, 0, __ATOMIC_ACQ_REL);
+  const uint32_t job = __atomic_exchange_n(&d->pendJob, 0, __ATOMIC_ACQ_REL);
+  const uint32_t gpu = __atomic_exchange_n(&d->pendGpu, 0, __ATOMIC_ACQ_REL);
+  const char *needReset = nullptr;
+  for (unsigned n = 0; n < kAs; n++) {      // panfrost_mmu_irq_handler_thread, without grow-on-fault: every fault is terminal
+    const uint32_t bits = (1u << n) | (1u << (n + 16));
+    if (!(mmu & bits)) continue;
+    const uint32_t fs = d->regs.read(as(n, 0x1c));
+    const uint64_t fa = uint64_t(d->regs.read(as(n, 0x24))) << 32 | d->regs.read(as(n, 0x20));
+    d->note("MMU fault: AS%u status %#x (exception %#x, access %u, source %#x) at %#llx%s", n, fs, fs & 0xff, fs >> 8 & 3, fs >> 16, fa,
+            mmu & (1u << (n + 16)) ? ", bus error" : "");
+    d->faultyMask |= bits;
+    d->regs.write(MMU_INT_MASK, ~d->faultyMask & 0x00ff00ffu);
+    d->unbind(n);      // the chain on it now faults and ends with an error
+    if (T30MaliVm *vm = d->owner[n]) { vm->faulty = true; vm->faults++; }
+  }
+  for (unsigned s = 0; s < kSlots; s++) {
+    if (job & (1u << (16 + s))) {
+      const uint32_t status = d->regs.read(js(s, 0x24));
+      d->note("job slot %u failed: status %#x, head %#x, tail %#x", s, status, d->regs.read(js(s, 0x00)), d->regs.read(js(s, 0x08)));
+      d->finish(s, false);
+      if (status >= 0x40) needReset = "job fault";
+    } else if (job & (1u << s)) d->finish(s, true);
+  }
+  if (gpu & (1u | (1u << 7))) {
+    d->note("GPU fault: status %#x at %#llx", d->regs.read(GPU_FAULT_STATUS),
+            uint64_t(d->regs.read(GPU_FAULT_ADDRESS_LO + 4)) << 32 | d->regs.read(GPU_FAULT_ADDRESS_LO));
+    needReset = "GPU fault";
+  }
+  if (needReset) d->reset(needReset);
+  d->schedule();
+}
+
+void T30Mali::timeout(OSObject *o, IOTimerEventSource *)
+{
+  T30Mali *d = static_cast<T30Mali *>(o);
+  uint64_t now; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+  for (unsigned s = 0; s < kSlots; s++) {
+    if (!d->running[s]) continue;
+    const Job &j = d->ring[d->running[s] % kRing];
+    if (now - j.started >= kTimeoutNs) {
+      d->note("job slot %u: chain %llu still running after %llu ms (status %#x): hard stop and reset", s, j.fence, (now - j.started) / 1000000,
+              d->regs.read(js(s, 0x24)));
+      d->regs.write(js(s, 0x20), 3);      // HARD_STOP
+      IODelay(100);
+      d->reset("timeout");
+      d->schedule();
+      return;
+    }
+  }
+  d->armTimer();
+}
+
+void T30Mali::armTimer()
+{
+  for (unsigned s = 0; s < kSlots; s++) if (running[s]) { timer->setTimeoutMS(250); return; }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- jobs
+
+int T30Mali::fenceState(uint64_t fence)
+{
+  if (!fence || fence >= nextFence) return -1;
+  const Job &j = ring[fence % kRing];
+  if (j.fence != fence) return Done;      // retired long ago
+  return int(j.state);
+}
+
+void T30Mali::schedule()
+{
+  for (unsigned s = 0; s < kSlots; s++) {
+    while (!running[s]) {
+      Job *pick = nullptr;
+      const uint64_t first = nextFence > kRing ? nextFence - kRing : 1;
+      for (uint64_t f = first; f < nextFence; f++) {
+        Job &j = ring[f % kRing];
+        if (j.fence == f && j.state == Queued && j.slot == s) { pick = &j; break; }
+      }
+      if (!pick) break;
+      bool ready = true, dependencyFailed = false;
+      for (unsigned w = 0; w < pick->waitCount; w++) {
+        const int st = fenceState(pick->waits[w]);
+        if (st == Queued || st == Running) ready = false;
+        if (st == Failed) dependencyFailed = true;
+      }
+      if (dependencyFailed) {      // drm_sched: a job whose dependency failed is not run
+        running[s] = pick->fence;
+        finish(s, false);
+        continue;
+      }
+      if (!ready) break;
+      if (!acquire(pick->vm)) break;      // every slot busy with running chains: the next completion schedules again
+      pick->vm->active++;
+      // panfrost_job_hw_submit: address space, thread priority 8, clean+invalidate before and after
+      const uint32_t cfg = uint32_t(pick->vm->slot) | (8u << 16) | (3u << 8) | (3u << 12);
+      regs.write(js(s, 0x40), uint32_t(pick->jc)); regs.write(js(s, 0x44), uint32_t(pick->jc >> 32));
+      regs.write(js(s, 0x50), uint32_t(params.shader_present)); regs.write(js(s, 0x54), uint32_t(params.shader_present >> 32));
+      regs.write(js(s, 0x58), cfg);
+      absolutetime_to_nanoseconds(mach_absolute_time(), &pick->started);
+      pick->state = Running;
+      running[s] = pick->fence;
+      regs.write(js(s, 0x60), 1);      // START
+      armTimer();
+    }
+  }
+}
+
+void T30Mali::finish(unsigned slot, bool ok)
+{
+  if (!running[slot]) return;
+  Job &j = ring[running[slot] % kRing];
+  running[slot] = 0;
+  if (j.state == Running && j.vm->active) j.vm->active--;
+  j.state = ok ? Done : Failed;
+  if (j.ctx) { if (ok) j.ctx->done++; else j.ctx->failed++; }
+  for (unsigned i = 0; i < j.boCount; i++) j.bos[i]->release();
+  if (j.bos) IOFree(j.bos, j.boCount * sizeof(T30MaliBo *));
+  j.bos = nullptr; j.boCount = 0;
+  j.vm->release(); j.vm = nullptr;
+  gate->commandWakeup(ring, false);
+}
+
+bool T30Mali::powerOn()      // panfrost_gpu_soft_reset + panfrost_gpu_power_on
+{
+  regs.write(GPU_IRQ_MASK, 0); regs.write(GPU_IRQ_CLEAR, 0xffffffff);
+  regs.write(GPU_COMMAND, 1);
+  if (!regs.wait(GPU_IRQ_RAWSTAT, 1u << 8, 1u << 8, 10000)) { note("soft reset did not complete (RAWSTAT %#x)", regs.read(GPU_IRQ_RAWSTAT)); return false; }
+  regs.write(GPU_IRQ_CLEAR, 0xffffffff);
+  const uint32_t part[][2] = {{0x120, 0x1a0}, {0x100, 0x180}, {0x110, 0x190}};      // L2, shader cores, tiler: PRESENT, PWRON; READY = PRESENT + 0x40
+  for (auto &p : part) {
+    const uint32_t present = regs.read(p[0]);
+    regs.write(p[1], present);
+    if (!regs.wait(p[0] + 0x40, present, present, 20000)) { note("power on of %#x did not complete", p[0]); return false; }
+  }
+  regs.write(GPU_COMMAND, 5);      // CYCLE_COUNT_START: GPU_TIMESTAMP counts
+  regs.write(GPU_IRQ_CLEAR, 0xffffffff); regs.write(JOB_INT_CLEAR, 0xffffffff); regs.write(MMU_INT_CLEAR, 0xffffffff);
+  regs.write(GPU_IRQ_MASK, 1u | (1u << 7));      // GPU_FAULT, MULTIPLE_GPU_FAULTS
+  regs.write(JOB_INT_MASK, 0x00030003u);      // done and failed of slots 0 and 1
+  regs.write(MMU_INT_MASK, 0x00ff00ffu);
+  return true;
+}
+
+void T30Mali::reset(const char *why)
+{
+  regs.write(GPU_IRQ_MASK, 0); regs.write(JOB_INT_MASK, 0); regs.write(MMU_INT_MASK, 0);
+  for (unsigned s = 0; s < kSlots; s++) finish(s, false);
+  for (unsigned n = 0; n < kAs; n++) if (owner[n]) { owner[n]->slot = -1; owner[n]->faulty = false; owner[n] = nullptr; }
+  faultyMask = 0;
+  const bool ok = powerOn();
+  __atomic_store_n(&pendGpu, 0, __ATOMIC_RELEASE); __atomic_store_n(&pendMmu, 0, __ATOMIC_RELEASE); __atomic_store_n(&pendJob, 0, __ATOMIC_RELEASE);
+  resets++;
+  note("GPU reset (%s) %s; resets so far %llu", why, ok ? "done" : "FAILED", resets);
+}
+
+void T30Mali::contextClosed(T30MaliContext *ctx)
+{
+  for (unsigned i = 0; i < kRing; i++) if (ring[i].ctx == ctx) ring[i].ctx = nullptr;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- contexts
+
+T30MaliContext *T30MaliContext::create(T30Mali *dev)
+{
+  T30MaliContext *c = new T30MaliContext;
+  if (!c || !c->init()) { OSSafeReleaseNULL(c); return nullptr; }
+  c->dev = dev;
+  c->vm = T30MaliVm::create(dev);
+  if (!c->vm) { c->release(); return nullptr; }
+  return c;
+}
+
+void T30MaliContext::close()
+{
+  for (unsigned i = 0; i < count; i++) OSSafeReleaseNULL(table[i].bo);
+  if (dev) dev->contextClosed(this);
+  OSSafeReleaseNULL(vm);
+}
+
+void T30MaliContext::free()
+{
+  close();
+  if (table) IOFree(table, cap * sizeof(Entry));
+  OSObject::free();
+}
+
+T30MaliBo *T30MaliContext::lookup(uint64_t handle)
+{
+  const uint64_t index = (handle & 0xfffff) - 1;
+  if (!(handle & 0xfffff) || handle >> 32 || index >= count) return nullptr;
+  const Entry &e = table[index];
+  return e.bo && e.gen == (handle >> 20 & 0xfff) ? e.bo : nullptr;
+}
+
+IOReturn T30MaliContext::boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCreateReply *reply)
+{
+  if (!bytes || bytes > kMaxBo || (flags & ~uint32_t(T30MaliBoNoExec | T30MaliBoHeap)) || !vm) return kIOReturnBadArgument;
+  bytes = (bytes + kBoAlign - 1) & ~(kBoAlign - 1);
+  unsigned index = 0;
+  while (index < count && table[index].bo) index++;
+  if (index >= 0xfffff) return kIOReturnNoResources;
+  if (index == cap) {
+    const unsigned n = cap ? cap * 2 : 256;
+    Entry *t = static_cast<Entry *>(IOMallocZero(n * sizeof(Entry)));
+    if (!t) return kIOReturnNoMemory;
+    if (table) { memcpy(t, table, cap * sizeof(Entry)); IOFree(table, cap * sizeof(Entry)); }
+    table = t; cap = n;
+  }
+  T30MaliBo *bo = T30MaliBo::make();
+  if (!bo) return kIOReturnNoMemory;
+  bo->vm = vm; vm->retain();
+  bo->bytes = bytes; bo->flags = flags;
+  bo->mem = IOBufferMemoryDescriptor::inTaskWithOptions(nullptr, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPageable) |
+                                                        IOOptionBits(kIOMapWriteCombineCache), bytes, 4096);
+  IOReturn rc = bo->mem ? bo->mem->prepare() : kIOReturnNoMemory;
+  if (rc != kIOReturnSuccess) { OSSafeReleaseNULL(bo->mem); bo->release(); return rc; }
+  // The VM zero-fills fresh pages through the kernel's cached physical map; the GPU and our write-combined mappings bypass the
+  // cache, so those dirty zero lines would land in memory whenever they are evicted, over what the GPU or the CPU wrote since
+  // (mali1/mali2 self-test 1: right data at completion, zeros a moment later at each BO's start). Clean and invalidate once here,
+  // as Linux's dma mapping does for panfrost.
+  rc = bo->mem->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
+  if (rc != kIOReturnSuccess) { bo->mem->complete(); OSSafeReleaseNULL(bo->mem); bo->release(); return rc; }
+  const bool exec = !(flags & T30MaliBoNoExec);
+  if (!vm->reserve(bytes, exec, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
+  bo->mapped = true;
+  if (!vm->map(bo->va, bo->mem, bytes, exec)) { bo->release(); return kIOReturnNoMemory; }
+  if (index == count) count++;
+  table[index].bo = bo;
+  table[index].gen = (table[index].gen + 1) & 0xfff;
+  if (!table[index].gen) table[index].gen = 1;
+  reply->handle = uint64_t(table[index].gen) << 20 | (index + 1);
+  reply->gpu_va = bo->va;
+  reply->bytes = bytes;
+  return kIOReturnSuccess;
+}
+
+IOReturn T30MaliContext::boFree(uint64_t handle)
+{
+  T30MaliBo *bo = lookup(handle);
+  if (!bo) return kIOReturnBadArgument;
+  table[(handle & 0xfffff) - 1].bo = nullptr;
+  bo->release();      // chains that listed it keep it until they are done
+  return kIOReturnSuccess;
+}
+
+IOReturn T30MaliContext::submit(const T30MaliAbiSubmit *s, const uint64_t *handles, uint64_t *fence)
+{
+  if (!vm || s->reserved || (s->requirements & ~uint32_t(T30MaliSubmitFragment)) || s->bo_count > T30MaliMaxSubmitBos ||
+      s->wait_count > T30MaliMaxWaitFences || !s->jc || (s->jc & 63))
+    return kIOReturnBadArgument;
+  for (unsigned w = 0; w < s->wait_count; w++) if (dev->fenceState(s->wait_fences[w]) < 0) return kIOReturnBadArgument;
+  const uint64_t f = dev->nextFence;
+  T30Mali::Job &j = dev->ring[f % kRing];
+  if (j.fence && (j.state == T30Mali::Queued || j.state == T30Mali::Running)) return kIOReturnBusy;      // 256 chains in flight
+  T30MaliBo **bos = nullptr;
+  if (s->bo_count) {
+    bos = static_cast<T30MaliBo **>(IOMalloc(s->bo_count * sizeof(T30MaliBo *)));
+    if (!bos) return kIOReturnNoMemory;
+    for (unsigned i = 0; i < s->bo_count; i++) {
+      bos[i] = lookup(handles[i]);
+      if (!bos[i]) { IOFree(bos, s->bo_count * sizeof(T30MaliBo *)); return kIOReturnBadArgument; }
+    }
+    for (unsigned i = 0; i < s->bo_count; i++) { bos[i]->retain(); bos[i]->lastFence = f; }
+  }
+  j = {};
+  j.fence = f; j.jc = s->jc; j.slot = (s->requirements & T30MaliSubmitFragment) ? 0 : 1; j.state = T30Mali::Queued;
+  j.ctx = this; j.vm = vm; vm->retain(); j.bos = bos; j.boCount = s->bo_count; j.waitCount = s->wait_count;
+  memcpy(j.waits, s->wait_fences, sizeof(j.waits));
+  dev->nextFence++;
+  *fence = f;
+  dev->schedule();
+  return kIOReturnSuccess;
+}
+
+IOReturn T30MaliContext::waitFence(uint64_t fence, uint64_t timeoutNs, int32_t *result)
+{
+  uint64_t deadline = 0;
+  if (timeoutNs) nanoseconds_to_deadline(timeoutNs, &deadline);
+  for (;;) {
+    const int st = dev->fenceState(fence);
+    if (st < 0) return kIOReturnBadArgument;
+    if (st == T30Mali::Done) { *result = 0; return kIOReturnSuccess; }
+    if (st == T30Mali::Failed) { *result = -1; return kIOReturnSuccess; }
+    if (!timeoutNs) { *result = 1; return kIOReturnSuccess; }
+    AbsoluteTime at; at = deadline;
+    const IOReturn w = dev->gate->commandSleep(dev->ring, at, THREAD_ABORTSAFE);
+    if (w == THREAD_TIMED_OUT) {
+      const int again = dev->fenceState(fence);
+      *result = again == T30Mali::Done ? 0 : again == T30Mali::Failed ? -1 : 1;
+      return kIOReturnSuccess;
+    }
+    if (w == THREAD_INTERRUPTED) return kIOReturnAborted;
+  }
+}
+
+IOReturn T30MaliContext::waitBo(uint64_t handle, uint64_t timeoutNs, int32_t *result)
+{
+  T30MaliBo *bo = lookup(handle);
+  if (!bo) return kIOReturnBadArgument;
+  if (!bo->lastFence) { *result = 0; return kIOReturnSuccess; }
+  const IOReturn rc = waitFence(bo->lastFence, timeoutNs, result);
+  if (*result == -1) *result = 0;      // WAIT_BO says idle, not whether the chain worked
+  return rc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the service
+
+void T30Mali::note(const char *format, ...)
+{
+  char line[300];
+  va_list a; va_start(a, format); vsnprintf(line, sizeof(line), format, a); va_end(a);
+  IOLog("T30Mali: %s\n", line);
+}
+
+bool T30Mali::start(IOService *provider)
+{
+  if (!IOService::start(provider)) return false;
+  if (!armcpu_spi_attach) { note("the kernel has no armcpu_spi_attach: not started"); return false; }
+  ring = static_cast<Job *>(IOMallocZero(kRing * sizeof(Job)));
+  if (!ring) return false;
+  if (!regs.open(kMali, 0x4000)) { note("cannot map the GPU: not started"); return false; }
+  T30MaliAbiParams &p = params;
+  p.abi_version = T30MaliAbiVersion;
+  p.gpu_id = regs.read(0x0);
+  p.l2_features = regs.read(0x4); p.core_features = regs.read(0x8); p.tiler_features = regs.read(0xc); p.mem_features = regs.read(0x10);
+  p.mmu_features = regs.read(0x14); p.as_present = regs.read(0x18); p.js_present = regs.read(0x1c);
+  p.max_threads = regs.read(0xa0); p.thread_max_workgroup_size = regs.read(0xa4); p.thread_max_barrier_size = regs.read(0xa8);
+  p.thread_features = regs.read(0xac); p.afbc_features = regs.read(0x4c); p.coherency_features = regs.read(0x300); p.thread_tls_alloc = regs.read(0x310);
+  for (unsigned i = 0; i < 4; i++) p.texture_features[i] = regs.read(0xb0 + 4 * i);
+  for (unsigned i = 0; i < 16; i++) p.js_features[i] = regs.read(0xc0 + 4 * i);
+  p.shader_present = uint64_t(regs.read(0x104)) << 32 | regs.read(0x100);
+  p.tiler_present = uint64_t(regs.read(0x114)) << 32 | regs.read(0x110);
+  p.l2_present = uint64_t(regs.read(0x124)) << 32 | regs.read(0x120);
+  p.stack_present = uint64_t(regs.read(0xe04)) << 32 | regs.read(0xe00);
+  p.nr_core_groups = 1;
+  p.va_start = kVaStart; p.va_end = kVaEnd; p.max_bo_bytes = kMaxBo;
+  uint64_t freq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq)); p.timestamp_frequency = freq;
+  if ((p.gpu_id >> 16) != 0x9093 || (p.mmu_features & 0xff) < 48 || (p.as_present & 0xff) != 0xff) {
+    note("unexpected GPU (GPU_ID %#x, MMU_FEATURES %#x, AS_PRESENT %#x): not started", p.gpu_id, p.mmu_features, p.as_present);
+    return false;
+  }
+  loop = IOWorkLoop::workLoop();
+  gate = loop ? IOCommandGate::commandGate(this) : nullptr;
+  irq = loop ? IOInterruptEventSource::interruptEventSource(this, handle, nullptr, 0) : nullptr;
+  timer = loop ? IOTimerEventSource::timerEventSource(this, timeout) : nullptr;
+  if (!gate || !irq || !timer || loop->addEventSource(gate) || loop->addEventSource(irq) || loop->addEventSource(timer)) {
+    note("no work loop: not started");
+    return false;
+  }
+  regs.write(GPU_IRQ_MASK, 0); regs.write(JOB_INT_MASK, 0); regs.write(MMU_INT_MASK, 0);
+  regs.write(GPU_IRQ_CLEAR, 0xffffffff); regs.write(JOB_INT_CLEAR, 0xffffffff); regs.write(MMU_INT_CLEAR, 0xffffffff);
+  const struct { uint32_t intid; void (*fn)(void *); } line[] = {{kIntGpu, gpuLine}, {kIntMmu, mmuLine}, {kIntJob, jobLine}};
+  for (auto &l : line) {
+    uint32_t readback = 0; uint64_t router = 0;
+    const IOReturn rc = armcpu_spi_attach(l.intid, false, l.fn, this, &readback, &router);
+    if (rc != kIOReturnSuccess) { note("interrupt %u not attached (%#x): not started", l.intid, rc); return false; }
+  }
+  bool up = false;
+  gated([&]() -> IOReturn { up = powerOn(); return kIOReturnSuccess; });
+  if (!up) { note("GPU did not come up: not started"); return false; }
+  note("started: GPU_ID %#x, shader cores %#llx, MMU_FEATURES %#x, JS_FEATURES %#x %#x %#x, timestamp %llu Hz", p.gpu_id, p.shader_present,
+       p.mmu_features, p.js_features[0], p.js_features[1], p.js_features[2], p.timestamp_frequency);
+  setProperty("IOUserClientClass", "T30MaliClient");
+  registerService();
+  if (number("t30-gpu", 0) >= 6 && number("t30-mali-test", 1)) selfTest();
+  return true;
+}
+
+IOReturn T30Mali::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
+{
+  if (type != 0) return kIOReturnBadArgument;
+  T30MaliClient *c = new T30MaliClient;
+  if (!c || !c->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(c); return kIOReturnNoMemory; }
+  if (!c->attach(this)) { c->release(); return kIOReturnError; }
+  if (!c->start(this)) { c->detach(this); c->release(); return kIOReturnError; }
+  *handler = c;
+  return kIOReturnSuccess;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the user client
+
+bool T30MaliClient::start(IOService *provider)
+{
+  if (!IOUserClient::start(provider)) return false;
+  dev = OSDynamicCast(T30Mali, provider);
+  if (!dev) return false;
+  dev->gated([&]() -> IOReturn { ctx = T30MaliContext::create(dev); return kIOReturnSuccess; });
+  return ctx;
+}
+
+IOReturn T30MaliClient::clientClose()
+{
+  if (dev && ctx) dev->gated([&]() -> IOReturn { ctx->close(); OSSafeReleaseNULL(ctx); return kIOReturnSuccess; });
+  if (!isInactive()) terminate();
+  return kIOReturnSuccess;
+}
+
+IOReturn T30MaliClient::clientDied() { return clientClose(); }
+
+IOReturn T30MaliClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+{
+  IOReturn rc = kIOReturnBadArgument;
+  dev->gated([&]() -> IOReturn {
+    T30MaliBo *bo = ctx ? ctx->lookup(type) : nullptr;
+    if (bo) { bo->mem->retain(); *memory = bo->mem; *options = 0; rc = kIOReturnSuccess; }
+    return kIOReturnSuccess;
+  });
+  return rc;
+}
+
+IOReturn T30MaliClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *)
+{
+  static const IOExternalMethodDispatch table[T30MaliMethodCount] = {
+    {&method, 0, 0, 0, sizeof(T30MaliAbiParams)},
+    {&method, 0, sizeof(T30MaliAbiBoCreate), 0, sizeof(T30MaliAbiBoCreateReply)},
+    {&method, 0, sizeof(T30MaliAbiBo), 0, 0},
+    {&method, 0, sizeof(T30MaliAbiBo), 0, sizeof(T30MaliAbiBoCpuMapReply)},
+    {&method, 0, kIOUCVariableStructureSize, 0, sizeof(T30MaliAbiSubmitReply)},
+    {&method, 0, sizeof(T30MaliAbiWait), 0, sizeof(T30MaliAbiWaitReply)},
+    {&method, 0, sizeof(T30MaliAbiWait), 0, sizeof(T30MaliAbiWaitReply)},
+    {&method, 0, 0, 0, sizeof(T30MaliAbiStatus)},
+    {&method, 0, 0, 0, sizeof(T30MaliAbiTimestamp)}};
+  if (selector >= T30MaliMethodCount) return kIOReturnUnsupported;
+  return IOUserClient::externalMethod(selector, args, const_cast<IOExternalMethodDispatch *>(&table[selector]), this, nullptr);
+}
+
+IOReturn T30MaliClient::method(OSObject *target, void *, IOExternalMethodArguments *args)
+{
+  T30MaliClient *c = static_cast<T30MaliClient *>(target);
+  T30Mali *d = c->dev;
+  const void *in = args->structureInput;
+  void *out = args->structureOutput;
+  if (!c->ctx) return kIOReturnNotOpen;
+  switch (args->selector) {
+  case T30MaliMethodGetParams: memcpy(out, &d->params, sizeof(d->params)); return kIOReturnSuccess;
+  case T30MaliMethodBoCreate: {
+    const T30MaliAbiBoCreate *r = static_cast<const T30MaliAbiBoCreate *>(in);
+    if (r->reserved) return kIOReturnBadArgument;
+    return d->gated([&]() -> IOReturn { return c->ctx->boCreate(r->bytes, r->flags, static_cast<T30MaliAbiBoCreateReply *>(out)); });
+  }
+  case T30MaliMethodBoFree:
+    return d->gated([&]() -> IOReturn { return c->ctx->boFree(static_cast<const T30MaliAbiBo *>(in)->handle); });
+  case T30MaliMethodBoCpuMap:
+    return d->gated([&]() -> IOReturn {
+      T30MaliBo *bo = c->ctx->lookup(static_cast<const T30MaliAbiBo *>(in)->handle);
+      if (!bo) return kIOReturnBadArgument;
+      T30MaliAbiBoCpuMapReply *r = static_cast<T30MaliAbiBoCpuMapReply *>(out);
+      r->token = uint32_t(static_cast<const T30MaliAbiBo *>(in)->handle); r->reserved = 0; r->bytes = bo->bytes;
+      return kIOReturnSuccess;
+    });
+  case T30MaliMethodSubmit: {
+    // the header and the handles, inline (up to 4 KiB) or out of line
+    uint64_t size = args->structureInputDescriptor ? args->structureInputDescriptor->getLength() : args->structureInputSize;
+    if (size < sizeof(T30MaliAbiSubmit) || size > sizeof(T30MaliAbiSubmit) + 8ull * T30MaliMaxSubmitBos) return kIOReturnBadArgument;
+    uint8_t *buf = static_cast<uint8_t *>(IOMalloc(size));
+    if (!buf) return kIOReturnNoMemory;
+    IOReturn rc = kIOReturnSuccess;
+    if (args->structureInputDescriptor) {
+      rc = args->structureInputDescriptor->prepare();
+      if (rc == kIOReturnSuccess) {
+        if (args->structureInputDescriptor->readBytes(0, buf, size) != size) rc = kIOReturnBadArgument;
+        args->structureInputDescriptor->complete();
+      }
+    } else memcpy(buf, in, size);
+    const T30MaliAbiSubmit *s = reinterpret_cast<const T30MaliAbiSubmit *>(buf);
+    if (rc == kIOReturnSuccess && size != sizeof(T30MaliAbiSubmit) + 8ull * s->bo_count) rc = kIOReturnBadArgument;
+    if (rc == kIOReturnSuccess)
+      rc = d->gated([&]() -> IOReturn {
+        return c->ctx->submit(s, reinterpret_cast<const uint64_t *>(buf + sizeof(T30MaliAbiSubmit)), &static_cast<T30MaliAbiSubmitReply *>(out)->fence);
+      });
+    IOFree(buf, size);
+    return rc;
+  }
+  case T30MaliMethodWaitFence:
+  case T30MaliMethodWaitBo: {
+    const T30MaliAbiWait *w = static_cast<const T30MaliAbiWait *>(in);
+    T30MaliAbiWaitReply *r = static_cast<T30MaliAbiWaitReply *>(out);
+    r->reserved = 0;
+    return d->gated([&]() -> IOReturn {
+      return args->selector == T30MaliMethodWaitFence ? c->ctx->waitFence(w->what, w->timeout_ns, &r->result)
+                                                      : c->ctx->waitBo(w->what, w->timeout_ns, &r->result);
+    });
+  }
+  case T30MaliMethodGetStatus:
+    return d->gated([&]() -> IOReturn {
+      T30MaliAbiStatus *st = static_cast<T30MaliAbiStatus *>(out);
+      st->faults = c->ctx->vm ? c->ctx->vm->faults : 0; st->resets = d->resets; st->jobs_done = c->ctx->done; st->jobs_failed = c->ctx->failed;
+      return kIOReturnSuccess;
+    });
+  case T30MaliMethodGetTimestamp: {
+    T30MaliAbiTimestamp *t = static_cast<T30MaliAbiTimestamp *>(out);
+    return d->gated([&]() -> IOReturn {
+      uint32_t hi, lo;
+      do { hi = d->regs.read(GPU_TIMESTAMP_HI); lo = d->regs.read(GPU_TIMESTAMP_LO); } while (hi != d->regs.read(GPU_TIMESTAMP_HI));
+      t->gpu = uint64_t(hi) << 32 | lo; t->cpu = mach_absolute_time();
+      return kIOReturnSuccess;
+    });
+  }
+  }
+  return kIOReturnUnsupported;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- self-test
+
+// The same calls the user client makes, from a context of the kernel's own: BOs, a chain of two Write Value jobs (Mesa genxml v9:
+// header 32 bytes, word 4 = is-64-bit | type << 1 | index << 16, word 5 = dependency 1, words 6-7 next; payload at +32: address,
+// type 6 = Immediate 32, value), a chain that waits on another's fence, 200 chains for the round trip, a write to an unmapped
+// address (must fail and reset), and one more chain after the reset.
+void T30Mali::selfTest()
+{
+  T30MaliContext *ctx = nullptr;
+  gated([&]() -> IOReturn { ctx = T30MaliContext::create(this); return kIOReturnSuccess; });
+  if (!ctx) { note("GPUTEST: DRIVER FAILED, no context"); return; }
+  T30MaliAbiBoCreateReply jobBo = {}, dataBo = {};
+  IOReturn rc = gated([&]() -> IOReturn {
+    IOReturn r = ctx->boCreate(4096, T30MaliBoNoExec, &jobBo);
+    return r ? r : ctx->boCreate(4096, T30MaliBoNoExec, &dataBo);
+  });
+  IOMemoryMap *jm = nullptr, *dm = nullptr;
+  if (rc == kIOReturnSuccess) {
+    gated([&]() -> IOReturn {
+      jm = ctx->lookup(jobBo.handle)->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+      dm = ctx->lookup(dataBo.handle)->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+      return kIOReturnSuccess;
+    });
+  }
+  bool ok = rc == kIOReturnSuccess && jm && dm;
+  note("selftest: BOs %s (rc %#x): job at GPU %#llx, data at GPU %#llx, %llu bytes each", ok ? "made" : "NOT made", rc, jobBo.gpu_va, dataBo.gpu_va, jobBo.bytes);
+  volatile uint32_t *job = ok ? reinterpret_cast<volatile uint32_t *>(jm->getVirtualAddress()) : nullptr;
+  volatile uint32_t *data = ok ? reinterpret_cast<volatile uint32_t *>(dm->getVirtualAddress()) : nullptr;
+  auto writeJob = [&](unsigned slot, uint16_t index, uint16_t dep, uint64_t next, uint64_t target, uint32_t value) {
+    volatile uint32_t *j = job + slot * 32;      // 128 bytes each
+    for (unsigned i = 0; i < 32; i++) j[i] = 0;
+    j[4] = 1u | (2u << 1) | (uint32_t(index) << 16);
+    j[5] = dep;
+    j[6] = uint32_t(next); j[7] = uint32_t(next >> 32);
+    j[8] = uint32_t(target); j[9] = uint32_t(target >> 32);
+    j[10] = 6;
+    j[12] = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+  };
+  auto run = [&](uint64_t jc, uint32_t waitCount, uint64_t waitFor, uint64_t *fence) -> IOReturn {
+    uint64_t handles[2] = {jobBo.handle, dataBo.handle};
+    T30MaliAbiSubmit s = {};
+    s.jc = jc; s.bo_count = 2; s.wait_count = waitCount; s.wait_fences[0] = waitFor;
+    return gated([&]() -> IOReturn { return ctx->submit(&s, handles, fence); });
+  };
+  auto wait = [&](uint64_t fence) -> int32_t {
+    int32_t result = 2;
+    gated([&]() -> IOReturn { return ctx->waitFence(fence, 3000000000ull, &result); });
+    return result;
+  };
+  unsigned passed = 0, tests = 0;
+  if (ok) {
+    // 1. a chain of two jobs
+    tests++;
+    for (unsigned i = 0; i < 16; i++) data[i] = 0x11111111;
+    writeJob(0, 1, 0, jobBo.gpu_va + 128, dataBo.gpu_va + 0, 0xA0A0A030);
+    writeJob(1, 2, 1, 0, dataBo.gpu_va + 4, 0xB0B0B030);
+    uint64_t f1 = 0;
+    rc = run(jobBo.gpu_va, 0, 0, &f1);
+    const int32_t r1 = rc ? 2 : wait(f1);
+    const bool t1 = r1 == 0 && data[0] == 0xA0A0A030 && data[1] == 0xB0B0B030 && job[0] == 1 && job[32] == 1;
+    passed += t1;
+    note("selftest 1 (chain of two): %s; submit %#x fence %llu result %d, data %#x %#x, job status %#x %#x", t1 ? "PASSED" : "FAILED", rc, f1, r1,
+         data[0], data[1], job[0], job[32]);
+    auto dumpChain = [&](const char *what, unsigned a, unsigned b, unsigned d) {
+      note("selftest %s: job A %#x %#x %#x %#x %#x %#x %#x %#x | %#x %#x %#x %#x %#x", what, job[a * 32 + 0], job[a * 32 + 1], job[a * 32 + 2],
+           job[a * 32 + 3], job[a * 32 + 4], job[a * 32 + 5], job[a * 32 + 6], job[a * 32 + 7], job[a * 32 + 8], job[a * 32 + 9],
+           job[a * 32 + 10], job[a * 32 + 11], job[a * 32 + 12]);
+      note("selftest %s: job B %#x %#x %#x %#x %#x %#x %#x %#x | %#x %#x %#x %#x %#x", what, job[b * 32 + 0], job[b * 32 + 1], job[b * 32 + 2],
+           job[b * 32 + 3], job[b * 32 + 4], job[b * 32 + 5], job[b * 32 + 6], job[b * 32 + 7], job[b * 32 + 8], job[b * 32 + 9],
+           job[b * 32 + 10], job[b * 32 + 11], job[b * 32 + 12]);
+      note("selftest %s: data %#x %#x %#x %#x %#x %#x", what, data[d], data[d + 1], data[d + 2], data[d + 3], data[d + 4], data[d + 5]);
+    };
+    if (!t1) dumpChain("1", 0, 1, 0);
+    // 2. a chain that waits for another's fence (submitted together, run in order)
+    tests++;
+    writeJob(2, 1, 0, 0, dataBo.gpu_va + 8, 0xC0C0C030);
+    writeJob(3, 1, 0, 0, dataBo.gpu_va + 12, 0xD0D0D030);
+    uint64_t f2 = 0, f3 = 0;
+    rc = run(jobBo.gpu_va + 256, 0, 0, &f2);
+    if (!rc) rc = run(jobBo.gpu_va + 384, 1, f2, &f3);
+    const int32_t r3 = rc ? 2 : wait(f3), r2 = rc ? 2 : wait(f2);
+    const bool t2 = r2 == 0 && r3 == 0 && data[2] == 0xC0C0C030 && data[3] == 0xD0D0D030;
+    passed += t2;
+    note("selftest 2 (fence wait): %s; fences %llu %llu results %d %d, data %#x %#x", t2 ? "PASSED" : "FAILED", f2, f3, r2, r3, data[2], data[3]);
+    // 3. round trip: 200 chains one after another
+    tests++;
+    uint64_t t0 = mach_absolute_time();
+    unsigned good = 0;
+    for (unsigned i = 0; i < 200; i++) {
+      writeJob(4, 1, 0, 0, dataBo.gpu_va + 16, 0x5000 + i);
+      uint64_t f = 0;
+      if (!run(jobBo.gpu_va + 512, 0, 0, &f) && wait(f) == 0 && data[4] == 0x5000 + i) good++;
+      else break;
+    }
+    uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    passed += good == 200;
+    note("selftest 3 (200 chains): %s; %u right, %llu us per submit and wait", good == 200 ? "PASSED" : "FAILED", good, ns / 200000);
+    // 4. a write to an address nobody mapped: the chain fails, the GPU is reset
+    tests++;
+    const uint64_t resetsBefore = resets;
+    writeJob(5, 1, 0, 0, 0x7f000000, 0xDEADBEEF);
+    uint64_t f4 = 0;
+    rc = run(jobBo.gpu_va + 640, 0, 0, &f4);
+    const int32_t r4 = rc ? 2 : wait(f4);
+    const bool t4 = r4 == -1 && resets == resetsBefore + 1 && ctx->vm->faults == 1;
+    passed += t4;
+    note("selftest 4 (fault): %s; result %d, faults %llu, resets %llu", t4 ? "PASSED" : "FAILED", r4, ctx->vm->faults, resets - resetsBefore);
+    // 5. the GPU works after the reset
+    tests++;
+    writeJob(6, 1, 0, 0, dataBo.gpu_va + 20, 0xE0E0E030);
+    uint64_t f5 = 0;
+    rc = run(jobBo.gpu_va + 768, 0, 0, &f5);
+    const int32_t r5 = rc ? 2 : wait(f5);
+    const bool t5 = r5 == 0 && data[5] == 0xE0E0E030;
+    passed += t5;
+    note("selftest 5 (after the reset): %s; result %d, data %#x", t5 ? "PASSED" : "FAILED", r5, data[5]);
+    // 6. test 1 again, warm (diagnostic: first-use effect or the chain itself?)
+    tests++;
+    for (unsigned i = 6; i < 12; i++) data[i] = 0x22222222;
+    writeJob(7, 1, 0, jobBo.gpu_va + 8 * 128, dataBo.gpu_va + 24, 0xA1A1A031);
+    writeJob(8, 2, 1, 0, dataBo.gpu_va + 28, 0xB1B1B031);
+    uint64_t f6 = 0;
+    rc = run(jobBo.gpu_va + 7 * 128, 0, 0, &f6);
+    const int32_t r6 = rc ? 2 : wait(f6);
+    const bool t6 = r6 == 0 && data[6] == 0xA1A1A031 && data[7] == 0xB1B1B031 && job[7 * 32] == 1 && job[8 * 32] == 1;
+    passed += t6;
+    note("selftest 6 (chain of two, warm): %s; result %d, data %#x %#x, job status %#x %#x", t6 ? "PASSED" : "FAILED", r6, data[6], data[7],
+         job[7 * 32], job[8 * 32]);
+    if (!t6) dumpChain("6", 7, 8, 6);
+    // 7. a chain of two without the dependency
+    tests++;
+    for (unsigned i = 12; i < 18; i++) data[i] = 0x33333333;
+    writeJob(9, 1, 0, jobBo.gpu_va + 10 * 128, dataBo.gpu_va + 48, 0xA2A2A032);
+    writeJob(10, 2, 0, 0, dataBo.gpu_va + 52, 0xB2B2B032);
+    uint64_t f7 = 0;
+    rc = run(jobBo.gpu_va + 9 * 128, 0, 0, &f7);
+    const int32_t r7 = rc ? 2 : wait(f7);
+    const bool t7 = r7 == 0 && data[12] == 0xA2A2A032 && data[13] == 0xB2B2B032 && job[9 * 32] == 1 && job[10 * 32] == 1;
+    passed += t7;
+    note("selftest 7 (chain of two, no dependency): %s; result %d, data %#x %#x, job status %#x %#x", t7 ? "PASSED" : "FAILED", r7, data[12],
+         data[13], job[9 * 32], job[10 * 32]);
+    if (!t7) dumpChain("7", 9, 10, 12);
+  }
+  OSSafeReleaseNULL(jm); OSSafeReleaseNULL(dm);
+  gated([&]() -> IOReturn {
+    if (jobBo.handle) ctx->boFree(jobBo.handle);
+    if (dataBo.handle) ctx->boFree(dataBo.handle);
+    ctx->close();
+    ctx->release();
+    return kIOReturnSuccess;
+  });
+  note("GPUTEST: DRIVER %s, %u of %u self-tests passed", ok && passed == tests ? "PASSED" : "FAILED", passed, tests);
+}

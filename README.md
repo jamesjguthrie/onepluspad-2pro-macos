@@ -31,7 +31,7 @@ As of 20 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | Touch screen: our I2C driver, read by interrupt, up to 10 fingers, as a macOS touch-screen input device | Input device only, with made-up touches | ✅ Apple's event driver accepts every report; no program receives touches yet |
 | macOS's full system volume (Apple's 27.3 system, Preboot and Data volumes) from `userdata`, with `loginwindow` and `WindowServer` started | ✅ | ✅ No panic; no command line on this disk yet |
 | Display: the bootloader's framebuffer as a macOS display (the OnePlus project's `NativeGopDisplay`) | ✅ | ✅ Found by `WindowServer`; nothing drawn yet |
-| GPU (Mali-G57 MC2): powered on, reset, its interrupts and its MMU working, a first job run through its own page tables | ❌ No GPU in QEMU | ✅ A start-time test; no driver for programs yet |
+| GPU (Mali-G57 MC2): powered on, reset, interrupts, MMU, and a kernel driver that runs jobs for programs | ❌ No GPU in QEMU | ✅ Kernel driver `T30Mali` (address spaces, buffers, job submission, fences, fault recovery): 7 of 7 self-tests; no user-space Vulkan yet |
 | A built-in network interface `en0` (no hardware behind it yet), which `WindowServer` waits for | ✅ | Not tried |
 | Desktop, network, sound, battery, sleep | ❌ | ❌ |
 
@@ -92,14 +92,14 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 
 - **Less protection than on a Mac.** These cores have no pointer authentication, and the instructions for it are removed or ignored. Do not use this for anything that needs to be secure.
 - **FairPlay cannot work.** It needs keys that exist only inside Apple's chips. Its daemon and kernel extension load and do nothing useful.
-- **Graphics need new work.** The Mali-G57 cannot use the OnePlus port's Adreno driver. The GPU is powered on, takes interrupts and runs a first job through its own MMU (`drivers/T30Gpu.cpp`, ID 0x9093); the kernel driver and Mesa's PanVK for this GPU generation (Valhall v9, not yet in Mesa's PanVK) are still to do.
+- **Graphics need new work.** The Mali-G57 cannot use the OnePlus port's Adreno driver. The GPU is powered on, takes interrupts and runs jobs through its own MMU. `drivers/T30Mali.cpp` is a panfrost-style kernel driver (per-process address spaces, buffer objects, job chains with fences, timeouts and GPU reset; user-client interface in `T30MaliABI.h`); Mesa's PanVK for this GPU generation (Valhall v9, not yet in Mesa's PanVK) is still to do.
 
 ## How it works
 
 - **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches as of its 0.10.3 and 29 more ([`kernel/patches`](tools/doogee-t30-pro/kernel/patches/)): 25 of our own and 4 taken from its 0.13.0 (the CPU's AES, PMULL, SHA1, SHA256 and SSBS features reported to programs, Inner Shareable memory, newer memory statistics).
 - **Kernel extensions.** Apple's binaries are rewritten one instruction for one on the developer's own computer, following [ProjectMalum](https://github.com/Cam396/ProjectMalum). SHA-3 instructions, which have no single replacement, are moved into small stubs ([`collection/`](tools/doogee-t30-pro/collection/)).
 - **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication and SHA-3 instructions as it reaches them, using the OnePlus project's `arm64e-compat`. Only the pages of the shared cache that the tested programs use are on the disk ([`userland/`](tools/doogee-t30-pro/userland/)).
-- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk; `T30Touch` for the touch screen; `T30Gpu` for the GPU's power; `T30Net` for the placeholder `en0`. From the OnePlus project: `NativeGopDisplay` (display, kept in [`drivers/gop/`](tools/doogee-t30-pro/drivers/gop/)) and its software AES service.
+- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk; `T30Touch` for the touch screen; `T30Gpu` for the GPU's power; `T30Mali` for the GPU's jobs; `T30Net` for the placeholder `en0`. From the OnePlus project: `NativeGopDisplay` (display, kept in [`drivers/gop/`](tools/doogee-t30-pro/drivers/gop/)) and its software AES service.
 - **Start-up.** A small loader takes the place of the Linux kernel in the tablet's own boot image, in `boot_a`. The system disk is in `userdata` ([`rootdisk/`](tools/doogee-t30-pro/rootdisk/)).
 - **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Power, display, Wi-Fi and sound need MediaTek drivers; touch has one ([`drivers/T30Touch.cpp`](tools/doogee-t30-pro/drivers/T30Touch.cpp)).
 

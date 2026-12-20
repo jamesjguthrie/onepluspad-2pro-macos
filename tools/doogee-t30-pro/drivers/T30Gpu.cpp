@@ -19,6 +19,8 @@
 //              48-bit input as MMU_FEATURES says) in physically contiguous write-combined memory, panfrost's MAIR/memattr/transcfg
 //              for a non-coherent GPU; a Write Value job on JS1 writes 0xC0FFEE30 through it, then a second one writes to an unmapped
 //              address and must raise an MMU page fault for that address; the GPU is soft-reset after that.
+//   t30-gpu=6  as 4, then this service is registered for T30Mali (T30Mali.cpp), the driver, which takes the GPU over (its interrupts,
+//              address spaces, jobs) and runs its self-test (t30-mali-test=0 leaves the test out).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -85,7 +87,7 @@ public:
 private:
   void note(const char *format, ...) __printflike(2, 3);
   bool powerUp(Area &spm, Area &infra);
-  void bringUp(Area &mali);
+  bool bringUp(Area &mali);
   void mmuTest();
   static void gpuIrq(void *c);
   static void mmuIrq(void *c);
@@ -152,8 +154,9 @@ bool T30Gpu::start(IOService *provider)
       note("Mali: SHADER_PRESENT %#x, L2_PRESENT %#x, SHADER_READY %#x, L2_READY %#x", mali.read(0x100), mali.read(0x120), mali.read(0x140),
            mali.read(0x160));
       note("GPUTEST: GPU registers read");
-      if (mode >= 4) bringUp(mali);
-      if (mode >= 5) mmuTest();
+      const bool up = mode >= 4 && bringUp(mali);
+      if (mode == 5) mmuTest();
+      if (mode >= 6 && up) { note("GPU handed to T30Mali"); registerService(); }
     }
     mfg.close(); mali.close();
   }
@@ -235,14 +238,14 @@ bool T30Gpu::powerUp(Area &spm, Area &infra)
 // Mali JM registers (panfrost_regs.h): GPU_IRQ_RAWSTAT 0x20, _CLEAR 0x24, _MASK 0x28, GPU_COMMAND 0x30 (1 = SOFT_RESET), GPU_STATUS 0x34;
 // IRQ bits RESET_COMPLETED 8, POWER_CHANGED_ALL 10; *_PRESENT 0x100/0x110/0x120, *_READY 0x140/0x150/0x160, *_PWRON 0x180/0x190/0x1a0,
 // *_PWRTRANS 0x200/0x210/0x220 (low words: this GPU has 2 cores, 1 L2, 1 tiler).
-void T30Gpu::bringUp(Area &mali)
+bool T30Gpu::bringUp(Area &mali)
 {
   mali.write(0x28, 0);              // GPU_IRQ_MASK: nothing (no interrupt handler yet; everything is polled)
   mali.write(0x24, 0xffffffff);     // GPU_IRQ_CLEAR
   mali.write(0x30, 1);              // SOFT_RESET
   if (!mali.wait(0x20, 1u << 8, 1u << 8, 10000)) {
     note("GPUTEST: soft reset did NOT complete in 10 ms (RAWSTAT %#x, STATUS %#x): stop", mali.read(0x20), mali.read(0x34));
-    return;
+    return false;
   }
   mali.write(0x24, 0xffffffff);
   note("Mali: soft reset done; GPU_ID %#x, STATUS %#x, SHADER/TILER/L2 READY %#x/%#x/%#x", mali.read(0x0), mali.read(0x34), mali.read(0x140),
@@ -251,12 +254,12 @@ void T30Gpu::bringUp(Area &mali)
     {"L2", 0x120, 0x160, 0x1a0, 0x220}, {"shader cores", 0x100, 0x140, 0x180, 0x200}, {"tiler", 0x110, 0x150, 0x190, 0x210}};
   for (auto &x : part) {
     const uint32_t present = mali.read(x.present);
-    if (!present) { note("Mali: no %s present: stop", x.name); return; }
+    if (!present) { note("Mali: no %s present: stop", x.name); return false; }
     mali.write(x.pwron, present);
     if (!mali.wait(x.ready, present, present, 20000)) {
       note("GPUTEST: %s did NOT power on in 20 ms (present %#x, ready %#x, transitioning %#x, RAWSTAT %#x): stop", x.name, present,
            mali.read(x.ready), mali.read(x.trans), mali.read(0x20));
-      return;
+      return false;
     }
     note("Mali: %s on (present %#x, ready %#x)", x.name, present, mali.read(x.ready));
   }
@@ -264,6 +267,7 @@ void T30Gpu::bringUp(Area &mali)
        mali.read(0x1880 + 0x24), mali.read(0x1900 + 0x24));
   mali.write(0x24, 0xffffffff);
   note("GPUTEST: PASSED, GPU reset and L2, shader cores and tiler on");
+  return true;
 }
 
 void T30Gpu::gpuIrq(void *c)

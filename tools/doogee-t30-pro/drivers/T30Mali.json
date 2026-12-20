@@ -1,0 +1,24 @@
+{
+  "name": "T30Mali",
+  "bundle": "org.t30.driver.T30Mali",
+  "version": "1.0.0",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "T30Mali": {
+      "CFBundleIdentifier": "org.t30.driver.T30Mali",
+      "IOClass": "T30Mali",
+      "IOProviderClass": "T30Gpu",
+      "IOProbeScore": 1000
+    }
+  },
+  "copyright": "BSD-2-Clause-Patent"
+}
