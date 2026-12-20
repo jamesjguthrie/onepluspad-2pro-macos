@@ -31,7 +31,7 @@ As of 20 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | Touch screen: our I2C driver, read by interrupt, up to 10 fingers, as a macOS touch-screen input device | Input device only, with made-up touches | ✅ Apple's event driver accepts every report; no program receives touches yet |
 | macOS's full system volume (Apple's 27.3 system, Preboot and Data volumes) from `userdata`, with `loginwindow` and `WindowServer` started | ✅ | ✅ No panic; no command line on this disk yet |
 | Display: the bootloader's framebuffer as a macOS display (the OnePlus project's `NativeGopDisplay`) | ✅ | ✅ Found by `WindowServer`; nothing drawn yet |
-| GPU (Mali-G57 MC2): powered on, its ID read | ❌ No GPU in QEMU | ✅ No driver yet |
+| GPU (Mali-G57 MC2): powered on, reset, its interrupts and its MMU working, a first job run through its own page tables | ❌ No GPU in QEMU | ✅ A start-time test; no driver for programs yet |
 | A built-in network interface `en0` (no hardware behind it yet), which `WindowServer` waits for | ✅ | Not tried |
 | Desktop, network, sound, battery, sleep | ❌ | ❌ |
 
@@ -92,7 +92,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 
 - **Less protection than on a Mac.** These cores have no pointer authentication, and the instructions for it are removed or ignored. Do not use this for anything that needs to be secure.
 - **FairPlay cannot work.** It needs keys that exist only inside Apple's chips. Its daemon and kernel extension load and do nothing useful.
-- **Graphics need new work.** The Mali-G57 cannot use the OnePlus port's Adreno driver. The GPU is powered on and answers (`drivers/T30Gpu.cpp`, ID 0x9093); the kernel driver and Mesa's PanVK for this GPU generation (Valhall v9, not yet in Mesa's PanVK) are still to do.
+- **Graphics need new work.** The Mali-G57 cannot use the OnePlus port's Adreno driver. The GPU is powered on, takes interrupts and runs a first job through its own MMU (`drivers/T30Gpu.cpp`, ID 0x9093); the kernel driver and Mesa's PanVK for this GPU generation (Valhall v9, not yet in Mesa's PanVK) are still to do.
 
 ## How it works
 

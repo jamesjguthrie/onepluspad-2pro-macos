@@ -10,12 +10,23 @@
 //              VGPU <= VSRAM <= VGPU + 200 mV: the PMIC is never written. Then gpufreq_mt6789's order: MFG0, MFG1 (+ bus protection
 //              release), MFG2, MFG3, each checked with a timeout and undone on failure; the clock stays on mfg_ref (mainpll_d6, no PLL
 //              change); MFGCFG bg3d ungated; then the ID registers as with 2.
+//   t30-gpu=4  as 3, then the GPU's own first steps as Linux panfrost does them (panfrost_gpu.c soft_reset, power_on): interrupts
+//              masked, SOFT_RESET until RESET_COMPLETED, then L2, shader cores and tiler powered on, each waited for with a time
+//              limit; only the GPU's own registers are written. Nothing is undone: the GPU stays on, idle.
+//   t30-gpu=5  as 4, then interrupts and the MMU (panfrost_mmu.c, panfrost_job.c, io-pgtable-arm.c; Mesa genxml v9.xml):
+//              GPU/MMU/JOB lines (DT "GPU","MMU","JOB" = SPI 0x18c..0x18e = INTID 428..430, level) attached, each handler reads its
+//              STAT and writes it to CLEAR; GPU line checked with CLEAN_INV_CACHES. Address space 0: AArch64 4K page tables (4 levels,
+//              48-bit input as MMU_FEATURES says) in physically contiguous write-combined memory, panfrost's MAIR/memattr/transcfg
+//              for a non-coherent GPU; a Write Value job on JS1 writes 0xC0FFEE30 through it, then a second one writes to an unmapped
+//              address and must raise an MMU page fault for that address; the GPU is soft-reset after that.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 
+extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 namespace {
 uint32_t number(const char *name, uint32_t other) { uint32_t v; return PE_parse_boot_argn(name, &v, sizeof(v)) ? v : other; }
 
@@ -74,6 +85,16 @@ public:
 private:
   void note(const char *format, ...) __printflike(2, 3);
   bool powerUp(Area &spm, Area &infra);
+  void bringUp(Area &mali);
+  void mmuTest();
+  static void gpuIrq(void *c);
+  static void mmuIrq(void *c);
+  static void jobIrq(void *c);
+  Area fMali;                                     // kept mapped: the interrupt handlers read it
+  volatile uint32_t fGpuCount = 0, fGpuStat = 0, fMmuCount = 0, fMmuStat = 0, fJobCount = 0, fJobStat = 0;
+  volatile uint32_t fFaultStatus = 0;
+  volatile uint64_t fFaultAddress = 0;
+  IOBufferMemoryDescriptor *fMem = nullptr;
 };
 
 OSDefineMetaClassAndStructors(T30Gpu, IOService)
@@ -113,7 +134,7 @@ bool T30Gpu::start(IOService *provider)
   note("MFGPLL: CON0 %#x (enable %u), CON1 %#x (posdiv %u, pcw %#x: %u MHz), CON3 %#x (power %u)", con0, con0 & 1, con1, posdiv, pcw,
        static_cast<uint32_t>((26ull * pcw >> 14) >> posdiv), con3, con3 & 1);
   bool powered = (status & kMfgMask) == kMfgMask && (status2 & kMfgMask) == kMfgMask && !protectedMfg;
-  if (mode == 3 && !powered) {
+  if (mode >= 3 && !powered) {
     powered = powerUp(spm, infra);
     if (!powered) { note("GPUTEST: power up NOT done (see above)"); spm.close(); infra.close(); top.close(); apmixed.close(); return true; }
   }
@@ -124,13 +145,15 @@ bool T30Gpu::start(IOService *provider)
   } else {
     Area mfg, mali;
     if (mfg.open(kMfgcfg, 0x1000) && mali.open(kMali, 0x4000)) {
-      if (mode == 3) { mfg.write(0x8, 1); IODelay(10); }       // MFGCFG CG CLR: bg3d clock on
+      if (mode >= 3) { mfg.write(0x8, 1); IODelay(10); }       // MFGCFG CG CLR: bg3d clock on
       note("MFGCFG: CG %#x (bg3d %s)", mfg.read(0x0), mfg.read(0x0) & 1 ? "gated" : "running");
       note("Mali: GPU_ID %#x, L2_FEATURES %#x, MMU_FEATURES %#x, AS_PRESENT %#x, JS_PRESENT %#x, GPU_STATUS %#x", mali.read(0x0), mali.read(0x4),
            mali.read(0x14), mali.read(0x18), mali.read(0x1c), mali.read(0x34));
       note("Mali: SHADER_PRESENT %#x, L2_PRESENT %#x, SHADER_READY %#x, L2_READY %#x", mali.read(0x100), mali.read(0x120), mali.read(0x140),
            mali.read(0x160));
       note("GPUTEST: GPU registers read");
+      if (mode >= 4) bringUp(mali);
+      if (mode >= 5) mmuTest();
     }
     mfg.close(); mali.close();
   }
@@ -207,4 +230,190 @@ bool T30Gpu::powerUp(Area &spm, Area &infra)
   }
   note("power: MFG0..3 on, STATUS %#x / %#x", spm.read(0x16c), spm.read(0x170));
   return true;
+}
+
+// Mali JM registers (panfrost_regs.h): GPU_IRQ_RAWSTAT 0x20, _CLEAR 0x24, _MASK 0x28, GPU_COMMAND 0x30 (1 = SOFT_RESET), GPU_STATUS 0x34;
+// IRQ bits RESET_COMPLETED 8, POWER_CHANGED_ALL 10; *_PRESENT 0x100/0x110/0x120, *_READY 0x140/0x150/0x160, *_PWRON 0x180/0x190/0x1a0,
+// *_PWRTRANS 0x200/0x210/0x220 (low words: this GPU has 2 cores, 1 L2, 1 tiler).
+void T30Gpu::bringUp(Area &mali)
+{
+  mali.write(0x28, 0);              // GPU_IRQ_MASK: nothing (no interrupt handler yet; everything is polled)
+  mali.write(0x24, 0xffffffff);     // GPU_IRQ_CLEAR
+  mali.write(0x30, 1);              // SOFT_RESET
+  if (!mali.wait(0x20, 1u << 8, 1u << 8, 10000)) {
+    note("GPUTEST: soft reset did NOT complete in 10 ms (RAWSTAT %#x, STATUS %#x): stop", mali.read(0x20), mali.read(0x34));
+    return;
+  }
+  mali.write(0x24, 0xffffffff);
+  note("Mali: soft reset done; GPU_ID %#x, STATUS %#x, SHADER/TILER/L2 READY %#x/%#x/%#x", mali.read(0x0), mali.read(0x34), mali.read(0x140),
+       mali.read(0x150), mali.read(0x160));
+  const struct { const char *name; uint32_t present, ready, pwron, trans; } part[] = {
+    {"L2", 0x120, 0x160, 0x1a0, 0x220}, {"shader cores", 0x100, 0x140, 0x180, 0x200}, {"tiler", 0x110, 0x150, 0x190, 0x210}};
+  for (auto &x : part) {
+    const uint32_t present = mali.read(x.present);
+    if (!present) { note("Mali: no %s present: stop", x.name); return; }
+    mali.write(x.pwron, present);
+    if (!mali.wait(x.ready, present, present, 20000)) {
+      note("GPUTEST: %s did NOT power on in 20 ms (present %#x, ready %#x, transitioning %#x, RAWSTAT %#x): stop", x.name, present,
+           mali.read(x.ready), mali.read(x.trans), mali.read(0x20));
+      return;
+    }
+    note("Mali: %s on (present %#x, ready %#x)", x.name, present, mali.read(x.ready));
+  }
+  note("Mali: RAWSTAT %#x, STATUS %#x, JS0..2 STATUS %#x %#x %#x", mali.read(0x20), mali.read(0x34), mali.read(0x1800 + 0x24),
+       mali.read(0x1880 + 0x24), mali.read(0x1900 + 0x24));
+  mali.write(0x24, 0xffffffff);
+  note("GPUTEST: PASSED, GPU reset and L2, shader cores and tiler on");
+}
+
+void T30Gpu::gpuIrq(void *c)
+{
+  T30Gpu *g = static_cast<T30Gpu *>(c);
+  const uint32_t st = g->fMali.read(0x2c);
+  g->fMali.write(0x24, st);
+  g->fGpuStat = g->fGpuStat | st;
+  g->fGpuCount = g->fGpuCount + 1;
+}
+
+void T30Gpu::mmuIrq(void *c)
+{
+  T30Gpu *g = static_cast<T30Gpu *>(c);
+  const uint32_t st = g->fMali.read(0x200c);
+  if (st & 1) {      // AS0 page fault: its fault registers, read before the clear
+    g->fFaultStatus = g->fMali.read(0x2400 + 0x1c);
+    g->fFaultAddress = uint64_t(g->fMali.read(0x2400 + 0x24)) << 32 | g->fMali.read(0x2400 + 0x20);
+  }
+  g->fMali.write(0x2004, st);
+  g->fMmuStat = g->fMmuStat | st;
+  g->fMmuCount = g->fMmuCount + 1;
+}
+
+void T30Gpu::jobIrq(void *c)
+{
+  T30Gpu *g = static_cast<T30Gpu *>(c);
+  const uint32_t st = g->fMali.read(0x100c);
+  g->fMali.write(0x1004, st);
+  g->fJobStat = g->fJobStat | st;
+  g->fJobCount = g->fJobCount + 1;
+}
+
+namespace {
+bool waitFor(volatile uint32_t &counter, uint32_t atLeast, uint32_t us)
+{
+  for (uint32_t t = 0; t <= us; t += 10) { if (counter >= atLeast) return true; IODelay(10); }
+  return false;
+}
+// panfrost_mmu.c mair_to_memattr for a non-coherent GPU
+uint64_t memattrFromMair(uint64_t mair)
+{
+  uint64_t memattr = 0;
+  for (unsigned i = 0; i < 8; i++) {
+    const uint8_t in = uint8_t(mair >> (8 * i)), outer = in >> 4, inner = in & 0xf;
+    uint8_t out;
+    if (!(outer & 3) || !(outer & 4) || !(inner & 4)) out = (1 << 6) | (0 << 4) | (3 << 2);              // INNER_OUTER_NC, SH_MIDGARD_INNER, ALLOC_EXPL(0,0)
+    else out = uint8_t((2 << 6) | (3 << 2) | ((inner & 1) ? 1 : 0) | ((inner & 2) ? 2 : 0) | (0 << 4));     // INNER_OUTER_WB, ALLOC_EXPL(w,r), SH_MIDGARD_INNER
+    memattr |= uint64_t(out) << (8 * i);
+  }
+  return memattr;
+}
+}  // namespace
+
+void T30Gpu::mmuTest()
+{
+  Area &m = fMali;
+  if (!m.open(kMali, 0x4000)) { note("GPUTEST: cannot map the GPU for the MMU test"); return; }
+  if (!armcpu_spi_attach) { note("GPUTEST: the kernel has no armcpu_spi_attach: MMU test not done"); return; }
+  // quiet and clear all three blocks before the lines are attached
+  m.write(0x28, 0); m.write(0x24, 0xffffffff); m.write(0x1008, 0); m.write(0x1004, 0xffffffff); m.write(0x2008, 0); m.write(0x2004, 0xffffffff);
+  const struct { uint32_t intid; void (*fn)(void *); const char *name; } line[] = {{428, gpuIrq, "GPU"}, {429, mmuIrq, "MMU"}, {430, jobIrq, "JOB"}};
+  for (auto &l : line) {
+    uint32_t readback = 0; uint64_t router = 0;
+    const IOReturn rc = armcpu_spi_attach(l.intid, false, l.fn, this, &readback, &router);
+    if (rc != kIOReturnSuccess) { note("GPUTEST: %s interrupt %u not attached (%#x): stop", l.name, l.intid, rc); return; }
+    note("irq: %s line INTID %u attached (readback %#x, router %#llx)", l.name, l.intid, readback, router);
+  }
+  // 1. GPU line: CLEAN_INV_CACHES -> CLEAN_CACHES_COMPLETED (bit 17); GPU_FAULT (0) and MULTIPLE_GPU_FAULTS (7) also unmasked
+  m.write(0x28, (1u << 17) | 1u | (1u << 7));
+  m.write(0x30, 8);
+  if (!waitFor(fGpuCount, 1, 10000)) { note("GPUTEST: no GPU interrupt after CLEAN_INV_CACHES (RAWSTAT %#x): stop", m.read(0x20)); return; }
+  note("irq: GPU interrupt came (%u, status %#x)", fGpuCount, fGpuStat);
+  m.write(0x1004, 0xffffffff); m.write(0x1008, 0xffffffff);    // JOB: every slot's done and error bits
+  m.write(0x2004, 0xffffffff); m.write(0x2008, 0xffffffff);    // MMU: every address space's fault and bus error bits
+
+  // 2. memory: 6 pages of 4 KiB: L0, L1, L2, L3 tables, job, data
+  fMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache),
+                                                           6 * 4096, 0x000000fffffff000ULL);
+  if (!fMem || fMem->prepare() != kIOReturnSuccess) { note("GPUTEST: no contiguous memory: stop"); return; }
+  uint8_t *cpu = static_cast<uint8_t *>(fMem->getBytesNoCopy());
+  const uint64_t pa = fMem->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+  if (!cpu || !pa || (pa & 0xfff)) { note("GPUTEST: memory not usable (cpu %p, pa %#llx): stop", cpu, pa); return; }
+  bzero(cpu, 6 * 4096);
+  auto page = [&](unsigned i) { return reinterpret_cast<volatile uint64_t *>(cpu + i * 4096); };
+  auto phys = [&](unsigned i) { return pa + i * 4096ull; };
+  const uint64_t va = 0x1000000;      // job at va, data at va + 0x1000
+  page(0)[(va >> 39) & 511] = phys(1) | 3;
+  page(1)[(va >> 30) & 511] = phys(2) | 3;
+  page(2)[(va >> 21) & 511] = phys(3) | 3;
+  // L3 pages as io-pgtable-arm makes them for IOMMU_READ|WRITE|CACHE|NOEXEC: page, attr index 1, AP unprivileged, SH_IS, AF, nG, XN
+  const uint64_t attrs = 3 | (1ull << 2) | (1ull << 6) | (3ull << 8) | (1ull << 10) | (1ull << 11) | (3ull << 53);
+  page(3)[((va >> 12) & 511) + 0] = phys(4) | attrs;
+  page(3)[((va >> 12) & 511) + 1] = phys(5) | attrs;
+  volatile uint32_t *data = reinterpret_cast<volatile uint32_t *>(page(5));
+  data[0] = 0x11111111;
+  // Write Value job (v9: header 32 bytes, payload at +32: address, type 6 = Immediate 32, value)
+  auto job = [&](uint64_t target, uint32_t value) {
+    volatile uint32_t *j = reinterpret_cast<volatile uint32_t *>(page(4));
+    for (unsigned i = 0; i < 32; i++) j[i] = 0;
+    j[4] = 1u | (2u << 1) | (1u << 16);      // is 64-bit, type Write value, index 1
+    j[8] = uint32_t(target); j[9] = uint32_t(target >> 32);
+    j[10] = 6;
+    j[12] = value; j[13] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+  };
+  // 3. address space 0 (panfrost_mmu_enable), 48-bit input (MMU_FEATURES 0x2830: va 48, pa 40)
+  const uint64_t mair = 0x44ull | (0xffull << 8) | (0x04ull << 16) | (0xf4ull << 24);
+  const uint64_t memattr = memattrFromMair(mair);
+  const uint64_t transcfg = (2ull << 24) | (1ull << 30) | 6 | ((55ull - 48) << 6);    // PTW_MEMATTR_WB, PTW_RA, AARCH64_4K, INA_BITS
+  const uint32_t as = 0x2400;
+  m.write(as + 0x00, uint32_t(phys(0))); m.write(as + 0x04, uint32_t(phys(0) >> 32));
+  m.write(as + 0x08, uint32_t(memattr)); m.write(as + 0x0c, uint32_t(memattr >> 32));
+  m.write(as + 0x30, uint32_t(transcfg)); m.write(as + 0x34, uint32_t(transcfg >> 32));
+  m.write(as + 0x18, 1);      // UPDATE
+  if (!m.wait(as + 0x28, 1, 0, 100000)) { note("GPUTEST: AS0 stays ACTIVE after UPDATE (STATUS %#x): stop", m.read(as + 0x28)); return; }
+  note("mmu: AS0 set: tables at %#llx, memattr %#llx, transcfg %#llx", phys(0), memattr, transcfg);
+  // 4. the job on JS1 (panfrost_job_hw_submit): config = AS 0, thread priority 8, clean+invalidate at start and end
+  auto run = [&](uint32_t jobsBefore) {
+    const uint32_t js = 0x1800 + 1 * 0x80;
+    m.write(js + 0x40, uint32_t(va)); m.write(js + 0x44, uint32_t(va >> 32));
+    m.write(js + 0x50, m.read(0x100)); m.write(js + 0x54, 0);
+    m.write(js + 0x58, 0 | (8u << 16) | (3u << 8) | (3u << 12));
+    m.write(js + 0x60, 1);      // START
+    return waitFor(fJobCount, jobsBefore + 1, 100000);
+  };
+  job(va + 0x1000, 0xC0FFEE30);
+  const bool came = run(0);
+  const volatile uint32_t *hdr = reinterpret_cast<volatile uint32_t *>(page(4));
+  note("job: interrupt %s (count %u, JOB status %#x), JS1 STATUS %#x, job exception status %#x, MMU count %u", came ? "came" : "did NOT come",
+       fJobCount, fJobStat, m.read(0x1800 + 0x80 + 0x24), hdr[0], fMmuCount);
+  if (data[0] != 0xC0FFEE30) {
+    note("GPUTEST: FAILED, data word %#x (want 0xc0ffee30); fault status %#x address %#llx", data[0], fFaultStatus, fFaultAddress);
+    return;
+  }
+  note("GPUTEST: MMU PASSED: the GPU wrote %#x through its own page tables (job done bit %s)", data[0], fJobStat & 2 ? "set" : "NOT set");
+  // 5. a write to an unmapped address must fault there
+  const uint64_t hole = va + 0x5000;
+  const uint32_t jobsBefore = fJobCount, faultsBefore = fMmuCount;
+  job(hole, 0xDEADBEEF);
+  run(jobsBefore);
+  waitFor(fMmuCount, faultsBefore + 1, 100000);
+  note("fault: MMU interrupts %u (status %#x), AS0 fault status %#x at %#llx (want %#llx), JS1 STATUS %#x, job interrupts %u (status %#x)",
+       fMmuCount, fMmuStat, fFaultStatus, fFaultAddress, hole, m.read(0x1800 + 0x80 + 0x24), fJobCount, fJobStat);
+  const bool faultRight = fMmuCount > faultsBefore && fFaultAddress == hole;
+  // the faulted address space and job are cleared by a soft reset; everything masked first
+  m.write(0x2008, 0); m.write(0x1008, 0); m.write(0x28, 0);
+  m.write(0x24, 0xffffffff); m.write(0x30, 1);
+  const bool reset = m.wait(0x20, 1u << 8, 1u << 8, 10000);
+  m.write(0x24, 0xffffffff); m.write(0x1004, 0xffffffff); m.write(0x2004, 0xffffffff);
+  note("GPUTEST: fault test %s; GPU soft reset afterwards %s; interrupts masked, GPU left idle", faultRight ? "PASSED" : "FAILED",
+       reset ? "done" : "did NOT complete");
 }
