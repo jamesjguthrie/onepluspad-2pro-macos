@@ -33,7 +33,8 @@ As of 20 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | Display: the bootloader's framebuffer as a macOS display (the OnePlus project's `NativeGopDisplay`) | ✅ | ✅ Found by `WindowServer`; nothing drawn yet |
 | GPU (Mali-G57 MC2): powered on, reset, interrupts, MMU, and a kernel driver that runs jobs for programs | ❌ No GPU in QEMU | ✅ Kernel driver `T30Mali` (address spaces, buffers, job submission, fences, fault recovery): 7 of 7 self-tests; no user-space Vulkan yet |
 | A built-in network interface `en0` (no hardware behind it yet), which `WindowServer` waits for | ✅ | Not tried |
-| Desktop, network, sound, battery, sleep | ❌ | ❌ |
+| Battery and charger (MT6375): readings, input and charge current from what the USB-C port offers, charge LED, a battery for macOS | Made-up readings | ✅ Charges from a 1.5 A port (about 500 mA into the battery with the GPU on); LED red while charging. The charge level is estimated from the voltage: no fuel gauge yet |
+| Desktop, network, sound, sleep | ❌ | ❌ |
 
 Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from one or two starts.
 
@@ -60,7 +61,7 @@ Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the tw
 | ⬜ | **USB keyboard**, and touches reaching programs | |
 | ✅ | **Full system**: Apple's complete macOS system volume in `userdata`, starting its services as far as `loginwindow` | Yes |
 | ⬜ | **Desktop on the GPU**: a Mali-G57 driver and Metal on top of Vulkan, as the OnePlus project does for its Adreno | |
-| ⬜ | **Remaining hardware**: display control, Wi-Fi, Bluetooth, sound, battery and sleep | |
+| ⬜ | **Remaining hardware**: display control, Wi-Fi, Bluetooth, sound, the battery's fuel gauge and sleep | |
 
 There are no dates: this is a spare-time experiment and any of the open steps may turn out not to work.
 
@@ -99,7 +100,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches as of its 0.10.3 and 29 more ([`kernel/patches`](tools/doogee-t30-pro/kernel/patches/)): 25 of our own and 4 taken from its 0.13.0 (the CPU's AES, PMULL, SHA1, SHA256 and SSBS features reported to programs, Inner Shareable memory, newer memory statistics).
 - **Kernel extensions.** Apple's binaries are rewritten one instruction for one on the developer's own computer, following [ProjectMalum](https://github.com/Cam396/ProjectMalum). SHA-3 instructions, which have no single replacement, are moved into small stubs ([`collection/`](tools/doogee-t30-pro/collection/)).
 - **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication and SHA-3 instructions as it reaches them, using the OnePlus project's `arm64e-compat`. Only the pages of the shared cache that the tested programs use are on the disk ([`userland/`](tools/doogee-t30-pro/userland/)).
-- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk; `T30Touch` for the touch screen; `T30Gpu` for the GPU's power; `T30Mali` for the GPU's jobs; `T30Net` for the placeholder `en0`. From the OnePlus project: `NativeGopDisplay` (display, kept in [`drivers/gop/`](tools/doogee-t30-pro/drivers/gop/)) and its software AES service.
+- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk; `T30Touch` for the touch screen; `T30Gpu` for the GPU's power; `T30Mali` for the GPU's jobs; `T30Battery` for the charger, battery and charge LED; `T30Net` for the placeholder `en0`. From the OnePlus project: `NativeGopDisplay` (display, kept in [`drivers/gop/`](tools/doogee-t30-pro/drivers/gop/)) and its software AES service.
 - **Start-up.** A small loader takes the place of the Linux kernel in the tablet's own boot image, in `boot_a`. The system disk is in `userdata` ([`rootdisk/`](tools/doogee-t30-pro/rootdisk/)).
 - **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Power, display, Wi-Fi and sound need MediaTek drivers; touch has one ([`drivers/T30Touch.cpp`](tools/doogee-t30-pro/drivers/T30Touch.cpp)).
 
