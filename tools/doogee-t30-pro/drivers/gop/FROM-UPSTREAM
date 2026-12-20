@@ -1,0 +1,7 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+01f0001a6caec8b804509ea27a3387f663498226 Tue Dec 15 19:01:01 2026 +0800
+Upstream 0.13.0 drivers/soc/display/NativeGopDisplay (commit above) and the headers it includes, in upstream's layout. abi/: upstream's
+tools/build-support/kc/{gen-iomfb-abi,kc-vtable,fileset_kc,ptrauth_disc}.py (the header is made from Apple's collection at each build).
+include/ErhaiDpuBoard.h: made by upstream's drivers/soc/display/dpu/board-header.py from boards/erhai/board.toml.
+Changes for the T30 port:
+- NativeGopDisplay.cpp: the refresh rate from the ADT's refresh-hz when present (upstream: the Erhai panel's 120 Hz)

@@ -1,0 +1,132 @@
+SPDX-License-Identifier: APSL-2.0
+
+debug: t30-trace-pid1 boot argument logs process 1 sysctlbyname and fsctl calls
+
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index 20d071c..1b17c35 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -2079,7 +2079,23 @@ sysctl(proc_t p, struct sysctl_args *uap, __unused int32_t *retval)
+ 		goto err;
+ 	}
+ 
++	/* t30-trace-pid1=1: the same for sysctl(2); for sysctl.name2oid (0.3) the name looked up */
++	int t30_trace = 0;
++	char t30_name[64] = "";
++	if (proc_getpid(p) == 1) {
++		PE_parse_boot_argn("t30-trace-pid1", &t30_trace, sizeof(t30_trace));
++	}
++	if (t30_trace) {
++		if (uap->namelen == 2 && name[0] == 0 && name[1] == 3 && uap->new != USER_ADDR_NULL) {
++			size_t t30_len = 0;
++			(void)copyinstr(uap->new, t30_name, sizeof(t30_name), &t30_len);
++		}
++		printf("t30-trace: pid1 sysctl %d.%d.%d (%u) %s ...\n", name[0], name[1], uap->namelen > 2 ? name[2] : -1, uap->namelen, t30_name);
++	}
+ 	error = userland_sysctl(FALSE, namestring, namestringlen, name, uap->namelen, &req, &oldlen);
++	if (t30_trace) {
++		printf("t30-trace: pid1 sysctl %d.%d.%d %s = %d\n", name[0], name[1], uap->namelen > 2 ? name[2] : -1, t30_name, error);
++	}
+ 
+ 	kfree_data(namestring, namestringlen);
+ 
+@@ -2156,7 +2172,19 @@ sys_sysctlbyname(proc_t p, struct sysctlbyname_args *uap, __unused int32_t *retv
+ 
+ 	sysctl_create_user_req(&req, p, uap->old, oldlen, uap->new, newlen);
+ 
++	/* t30-trace-pid1=1: each sysctlbyname of process 1 (launchd, its dyld and libignition) before and after, to find one that blocks */
++	static int t30_trace_pid1 = -1;
++	if (t30_trace_pid1 < 0 && !PE_parse_boot_argn("t30-trace-pid1", &t30_trace_pid1, sizeof(t30_trace_pid1))) {
++		t30_trace_pid1 = 0;
++	}
++	int t30_trace = t30_trace_pid1 > 0 && proc_getpid(p) == 1;
++	if (t30_trace) {
++		printf("t30-trace: pid1 sysctlbyname %s ...\n", name);
++	}
+ 	error = userland_sysctl(TRUE, name, namelen + 1, oid, CTL_MAXNAME, &req, &oldlen);
++	if (t30_trace) {
++		printf("t30-trace: pid1 sysctlbyname %s = %d\n", name, error);
++	}
+ 
+ 	kfree_data(name, namelen + 1);
+ 
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 0df89b1..12b824b 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5431,6 +5431,22 @@ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+ 
+ 	error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval, fd, AUTH_OPEN_NOAUTHFD);
+ 
++	/* t30-trace-pid1=1 (kern_newsysctl.c): each open of process 1, its directory fd, path and result */
++	if (proc_getpid(vfs_context_proc(ctx)) == 1) {
++		int t30_trace = 0;
++		PE_parse_boot_argn("t30-trace-pid1", &t30_trace, sizeof(t30_trace));
++		if (t30_trace) {
++			char t30_path[128] = "";
++			size_t t30_len = 0;
++			if (segflg == UIO_SYSSPACE) {
++				strlcpy(t30_path, (const char *)path, sizeof(t30_path));
++			} else {
++				(void)copyinstr(path, t30_path, sizeof(t30_path), &t30_len);
++			}
++			printf("t30-trace: pid1 open at %d %s = %d fd %d\n", fd, t30_path, error, error ? -1 : *retval);
++		}
++	}
++
+ out:
+ 	kfree_type(typeof(*__open_data), __open_data);
+ 
+@@ -13883,8 +13899,20 @@ static int fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
+ int
+ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
+ {
+-	return fsctlat_internal(p, AT_FDCWD, uap->path, uap->cmd,
++	/* t30-trace-pid1=1 (kern_newsysctl.c): fsctl of process 1 before and after */
++	int t30_trace = 0;
++	if (proc_getpid(p) == 1) {
++		PE_parse_boot_argn("t30-trace-pid1", &t30_trace, sizeof(t30_trace));
++	}
++	if (t30_trace) {
++		printf("t30-trace: pid1 fsctl cmd %#lx ...\n", (unsigned long)uap->cmd);
++	}
++	int error = fsctlat_internal(p, AT_FDCWD, uap->path, uap->cmd,
+ 	           (user_addr_t)uap->data, uap->options);
++	if (t30_trace) {
++		printf("t30-trace: pid1 fsctl cmd %#lx = %d\n", (unsigned long)uap->cmd, error);
++	}
++	return error;
+ }
+ 
+ /* ARGSUSED */
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 7a009e4..3432096 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5119,7 +5119,23 @@ IOService::startCandidate( IOService * service )
+ 	service->__patchProperties();
+ #endif /* DEBUG || DEVELOPMENT */
+ 
++	/* t30-trace-start=NAME: log the start of each driver whose class name contains NAME, and its result */
++	static char t30_trace_start[32] = "";
++	static int t30_trace_start_read = 0;
++	if (!t30_trace_start_read) {
++		t30_trace_start_read = 1;
++		if (!PE_parse_boot_arg_str("t30-trace-start", t30_trace_start, sizeof(t30_trace_start))) {
++			t30_trace_start[0] = 0;
++		}
++	}
++	bool t30_trace = t30_trace_start[0] && strnstr(service->getMetaClass()->getClassName(), t30_trace_start, 128);
++	if (t30_trace) {
++		IOLog("t30-trace: start %s on %s ...\n", service->getMetaClass()->getClassName(), getName());
++	}
+ 	ok = service->start(this);
++	if (t30_trace) {
++		IOLog("t30-trace: start %s on %s = %d\n", service->getMetaClass()->getClassName(), getName(), ok);
++	}
+ 
+ 	if (recordTime) {
+ 		clock_get_uptime(&endTime);
+-- 
+2.53.0
+

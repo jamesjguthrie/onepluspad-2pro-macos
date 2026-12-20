@@ -22,6 +22,9 @@ if os.environ.get('UFS'):
                     '-blockdev', f'driver=file,node-name=u2log,filename={out}/writes.log',
                     '-blockdev', 'driver=blklogwrites,node-name=u2,file=' + ('u2bad' if fault else 'u2file') + ',log=u2log,log-sector-size=4096,log-super-update-interval=64', '-device', 'ufs-lu,bus=u,drive=u2,lun=2']
             continue
+        if lun == 2 and os.environ.get('UFSSNAP'):    # UFSSNAP=1: writable for the guest, but the writes go to a temporary overlay (TMPDIR) that is dropped at exit; the image itself stays untouched, so several runs can share it
+            ufs += ['-drive', f'file={file},if=none,id=u2,format=raw,snapshot=on', '-device', 'ufs-lu,bus=u,drive=u2,lun=2']
+            continue
         bad = lun == 2 and os.environ.get('UFSBAD')
         source = f'file.driver=blkdebug,file.image.filename={file},file.inject-error.0.event=read_aio,file.inject-error.0.sector={bad}' if bad else f'file={file}'
         ufs += ['-drive', f'{source},if=none,id=u{lun},format=raw,readonly=on', '-device', f'ufs-lu,bus=u,drive=u{lun},lun={lun}']
@@ -68,7 +71,7 @@ while time.time() - t0 < secs:
     if cmd('query-status')['return']['status'] in ('shutdown', 'paused'):
         print(f'THE KERNEL RESTARTED THE MACHINE after {time.time() - t0:.1f} s'); break
     if until and time.time() - looked > 1.5:      # UNTIL=TEXT: stop soon after the kernel log has it
-        looked = time.time(); cmd('pmemsave', val=0x4811f000, size=0x40000, filename=f'{out}/pstore.raw')
+        looked = time.time(); cmd('pmemsave', val=0x4811f000, size=int(os.environ.get('PSTORE_SIZE', '0x40000'), 0), filename=f'{out}/pstore.raw')
         if until in (out / 'pstore.raw').read_bytes(): time.sleep(1); break
 cmd('stop')
 (out / 'regs.txt').write_text(cmd('human-monitor-command', **{'command-line': 'info registers'})['return'])
@@ -100,7 +103,7 @@ if '_cs_native4k_touched' in addr and (n := mem(addr['_cs_native4k_touched_count
 log = (out / 'qemu.log').read_text()
 for a in dict.fromkeys(re.findall(r'with ELR (0x[0-9a-f]+)', log)): print('exception at', a, name(int(a, 16)))
 print(cmd('pmemsave', val=0xfce2c000, size=1600 * 2560 * 4, filename=f'{out}/fb.raw'))
-cmd('pmemsave', val=0x4811f000, size=0x40000, filename=f'{out}/pstore.raw')
+cmd('pmemsave', val=0x4811f000, size=int(os.environ.get('PSTORE_SIZE', '0x40000'), 0), filename=f'{out}/pstore.raw')
 if os.environ.get('SHOW'): print('physical memory:', hmp(f"xp/8wx {os.environ['SHOW']}"))
 cmd('quit'); q.wait()
 z = (out / 'pstore.raw').read_bytes(); n = int.from_bytes(z[8:12], 'little')

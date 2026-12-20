@@ -3,7 +3,7 @@
 
 An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet with a MediaTek Helio G99 (MT6789).
 
-> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's kernel and a text-only macOS from its own storage, with all eight CPUs, a live log and a root command line over USB. There is no desktop, touch, network or sound. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
+> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's kernel and macOS's full system from its own storage, with all eight CPUs and a live log over USB, as far as the login window's process. There is no desktop yet (it needs the GPU), and no network or sound. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
 
 **This is a fork of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)**, which runs macOS on the OnePlus Pad 2 Pro. That project did the groundwork this one stands on: the XNU patches for non-Apple hardware, the kernel build and the kernel collection linker. This fork branched off at its v0.10.3. Its own README is kept in [English](docs/oneplus-pad-2-pro/README.en.md) and [Chinese](docs/oneplus-pad-2-pro/README.md). **Never flash its images to a Doogee**, and please do not report Doogee problems to that project.
 
@@ -11,7 +11,7 @@ An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet wit
 
 ## Status
 
-As of 19 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
+As of 20 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 
 | What | In the emulator (QEMU) | On the tablet |
 | --- | --- | --- |
@@ -29,6 +29,10 @@ As of 19 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | Storage recovers from a failed command (tested with injected faults) | ✅ | ✅ |
 | A panic's text is saved and printed at the next start | ✅ | ✅ |
 | Touch screen: our I2C driver, read by interrupt, up to 10 fingers, as a macOS touch-screen input device | Input device only, with made-up touches | ✅ Apple's event driver accepts every report; no program receives touches yet |
+| macOS's full system volume (Apple's 27.3 system, Preboot and Data volumes) from `userdata`, with `loginwindow` and `WindowServer` started | ✅ | ✅ No panic; no command line on this disk yet |
+| Display: the bootloader's framebuffer as a macOS display (the OnePlus project's `NativeGopDisplay`) | ✅ | ✅ Found by `WindowServer`; nothing drawn yet |
+| GPU (Mali-G57 MC2): powered on, its ID read | ❌ No GPU in QEMU | ✅ No driver yet |
+| A built-in network interface `en0` (no hardware behind it yet), which `WindowServer` waits for | ✅ | Not tried |
 | Desktop, network, sound, battery, sleep | ❌ | ❌ |
 
 Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from one or two starts.
@@ -54,8 +58,9 @@ Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the tw
 | ✅ | **All 8 GiB of RAM**: the loader hands macOS the memory below the kernel's range as well | Yes |
 | ✅ | **Touch screen**: a driver for the FocalTech controller on the MediaTek I2C bus, with its interrupt, as a macOS multi-touch input device | Yes |
 | ⬜ | **USB keyboard**, and touches reaching programs | |
-| ⬜ | **Desktop** with software rendering | |
-| ⬜ | **Remaining hardware**: graphics acceleration, display control, Wi-Fi, Bluetooth, sound, battery and sleep | |
+| ✅ | **Full system**: Apple's complete macOS system volume in `userdata`, starting its services as far as `loginwindow` | Yes |
+| ⬜ | **Desktop on the GPU**: a Mali-G57 driver and Metal on top of Vulkan, as the OnePlus project does for its Adreno | |
+| ⬜ | **Remaining hardware**: display control, Wi-Fi, Bluetooth, sound, battery and sleep | |
 
 There are no dates: this is a spare-time experiment and any of the open steps may turn out not to work.
 
@@ -75,6 +80,10 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **A panic's text is saved once.** The driver writes the last 60 KiB of the console to the saved log at the panic, and the next start prints it to the live log. On the tablet only the first save happens before the watchdog restart, so the text may end before the backtrace.
 - **The memory test covers most, not all, of the RAM.** `t30-memtest` ([`rootdisk/tests/`](tools/doogee-t30-pro/rootdisk/tests/)) wires all free memory but about 540 MiB and checks it with eight patterns: 6656 MiB, 10 passes, no errors on the tablet. The memory already in use when it starts is not tested, and a fault would be reported by virtual address only.
 - **Touches do not reach programs yet.** The kernel passes them to Apple's event driver, but on macOS the window server receives them, and there is none. A program can open the device only with a plug-in (`IOHIDLib.plugin`) that is not on the disk yet; `t30-hidwatch` in [`rootdisk/tests/`](tools/doogee-t30-pro/rootdisk/tests/) waits for that
+- **No desktop: `WindowServer` quits every 40 seconds.** It finds the display, then waits 30 seconds for a Metal device and stops ("No suitable Metal devices present"); `launchd` starts it again. A Metal device needs a GPU driver, which does not exist yet. There is no software fallback when there is no Metal device at all.
+- **`en0` is a placeholder.** It has no hardware behind it and never has a link. It exists because macOS's time-sync service (and `WindowServer` behind it) waits for a built-in network interface. Its address is a locally administered one, the same on every tablet.
+- **The full system has no command line yet.** The USB root shell lives on the earlier, smaller disk; on the full system only the live log works.
+- **`mobileactivationd` is refused and retried every 10 seconds.** It needs Apple's activation identity, which only Apple hardware has. The kernel refuses to start it, as in the OnePlus project.
 - **The hardware UUID is a placeholder**, the same for every tablet.
 - **Early log messages can be unreadable.** If a short program logs while `logd_helper` is still starting, `log show` prints `<compose failure [UUID]>` until that program logs again. The cause is not known.
 - **Slow cryptography.** `corecrypto` checks its own code, so its missing instructions are emulated one at a time. Its self-test takes about 13 seconds in the emulator.
@@ -83,14 +92,14 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 
 - **Less protection than on a Mac.** These cores have no pointer authentication, and the instructions for it are removed or ignored. Do not use this for anything that needs to be secure.
 - **FairPlay cannot work.** It needs keys that exist only inside Apple's chips. Its daemon and kernel extension load and do nothing useful.
-- **Graphics will need new work.** The Mali-G57 cannot use the OnePlus port's Adreno driver. Mesa's PanVK is the candidate and has not been tried.
+- **Graphics need new work.** The Mali-G57 cannot use the OnePlus port's Adreno driver. The GPU is powered on and answers (`drivers/T30Gpu.cpp`, ID 0x9093); the kernel driver and Mesa's PanVK for this GPU generation (Valhall v9, not yet in Mesa's PanVK) are still to do.
 
 ## How it works
 
-- **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches as of its 0.10.3 and 27 more ([`kernel/patches`](tools/doogee-t30-pro/kernel/patches/)): 23 of our own and 4 taken from its 0.13.0 (the CPU's AES, PMULL, SHA1, SHA256 and SSBS features reported to programs, Inner Shareable memory, newer memory statistics).
+- **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches as of its 0.10.3 and 29 more ([`kernel/patches`](tools/doogee-t30-pro/kernel/patches/)): 25 of our own and 4 taken from its 0.13.0 (the CPU's AES, PMULL, SHA1, SHA256 and SSBS features reported to programs, Inner Shareable memory, newer memory statistics).
 - **Kernel extensions.** Apple's binaries are rewritten one instruction for one on the developer's own computer, following [ProjectMalum](https://github.com/Cam396/ProjectMalum). SHA-3 instructions, which have no single replacement, are moved into small stubs ([`collection/`](tools/doogee-t30-pro/collection/)).
 - **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication and SHA-3 instructions as it reaches them, using the OnePlus project's `arm64e-compat`. Only the pages of the shared cache that the tested programs use are on the disk ([`userland/`](tools/doogee-t30-pro/userland/)).
-- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk.
+- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk; `T30Touch` for the touch screen; `T30Gpu` for the GPU's power; `T30Net` for the placeholder `en0`. From the OnePlus project: `NativeGopDisplay` (display, kept in [`drivers/gop/`](tools/doogee-t30-pro/drivers/gop/)) and its software AES service.
 - **Start-up.** A small loader takes the place of the Linux kernel in the tablet's own boot image, in `boot_a`. The system disk is in `userdata` ([`rootdisk/`](tools/doogee-t30-pro/rootdisk/)).
 - **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Power, display, Wi-Fi and sound need MediaTek drivers; touch has one ([`drivers/T30Touch.cpp`](tools/doogee-t30-pro/drivers/T30Touch.cpp)).
 

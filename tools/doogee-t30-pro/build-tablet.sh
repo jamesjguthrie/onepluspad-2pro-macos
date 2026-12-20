@@ -7,7 +7,7 @@ H=$(cd "$(dirname "$0")" && pwd); K=$(realpath "$1") R=$(realpath "$2") B=$(real
 A=${5:--v panic-spin=1 vm_compression_limit=1572864 pstore-console=0x4811f000 pstore-console-size=0x40000}
 D= RD=; [ -z "${DISK:-}" ] || { D="-v $(realpath "$DISK"):/disk:ro -v $(realpath "$DISK.tc"):/disk.tc:ro"; RD="--ramdisk /disk"; }
 [ -z "${TC:-}" ] || { D="-v $(realpath "$TC"):/disk.tc:ro"; RD="--trustcache /disk.tc"; }
-docker run --rm $D -e CPUS="${CPUS:-}" -e KINDS="${KINDS:-}" --network none --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 -v "$H:/t30:ro" -v "$K:/kernel:ro" -v "$R:/repo:ro" -v "$B:/stock:ro" -v "$O:/out" doogee-qemu sh -ec '
+docker run --rm $D -e CPUS="${CPUS:-}" -e KINDS="${KINDS:-}" -e GOP="${GOP:-}" -e FULL="${FULL:-}" --network none --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 -v "$H:/t30:ro" -v "$K:/kernel:ro" -v "$R:/repo:ro" -v "$B:/stock:ro" -v "$O:/out" doogee-qemu sh -ec '
 python3 /t30/board/make-adt.py /repo tablet /out/tablet.adt $(echo "$2" | sed -n "s/^--\([a-z]*\).*/\1/p")
 python3 /t30/loader/build.py tablet /kernel /out/tablet.adt /out/tablet.img --args "$1" $2 --stock-boot /stock --out-boot /out/boot-xnu.img' sh "$A" "$RD"
 sha256sum "$O/boot-xnu.img"

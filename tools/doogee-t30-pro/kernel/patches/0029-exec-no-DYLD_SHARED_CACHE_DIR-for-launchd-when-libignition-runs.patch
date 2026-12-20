@@ -1,0 +1,25 @@
+SPDX-License-Identifier: APSL-2.0
+
+exec: no DYLD_SHARED_CACHE_DIR for launchd when libignition runs: libignition closes the fd 0 dyld opened it as
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 9c69eeb..3be01e7 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8220,6 +8220,13 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	 * exited".
+ 	 */
+ 	vfs_setmntsystem(cache_mount);
++	/* t30: only without libignition (dyld_flags bit 3). launchd starts with no fd 0, 1 or 2 open, so dyld opens this directory
++	 * as fd 0; libignition then puts /dev/null and /dev/console on fds 0-2, closing it, and the cache open fails (EBADF).
++	 * With libignition, dyld finds the cache itself, under /System/Volumes/Preboot/Cryptexes/OS, as on a Mac. */
++	if (!(dyld_flags & 0x8)) {
++		native_owner_cache_stage = 6;
++		goto done;
++	}
+ 	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
+ 	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) goto done;
+ 	*envp = scratch + 0x500;
+-- 
+2.53.0
+
