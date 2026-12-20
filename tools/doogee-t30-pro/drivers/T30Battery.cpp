@@ -132,7 +132,7 @@ uint32_t cvMv(uint8_t r) { return 3900 + 10 * (r & 0x7fu); }                    
 uint32_t mivrMv(uint8_t r) { return 3900 + 100 * (r & 0x7fu); }                              // F_VMIVR: 3900..13400, step 100
 
 struct Sample {
-  bool ok = false, power = false, charging = false, done = false, fault = false;
+  bool ok = false, power = false, charging = false, done = false, fault = false, powerKnown = false, ccKnown = false;
   uint8_t icStat = 0, port = 0, rp = 0, top1 = 0;      // rp: 0 none or unknown, 1 default, 2 1.5 A, 3 3.0 A
   uint32_t vbat = 0, ibat = 0, vbus = 0, ibus = 0, vsys = 0, aicr = 0, ichg = 0, cv = 0, mivr = 0;
   int32_t die = 0;
@@ -265,14 +265,15 @@ private:
   uint32_t socSmooth = 0;      // percent x 16
   Sample last;
   uint64_t lastLine = 0;
-  unsigned writes = 0, i2cErrors = 0;
+  unsigned writes = 0, i2cErrors = 0, tcpcMisses = 0;
+  uint16_t failReg = 0; int failRc = 0;
   static void thread(void *self, wait_result_t) { static_cast<T30Battery *>(self)->run(); }
   void run();
   bool setUp(Area &a, const char *name);
   int transfer(uint8_t address, const uint8_t *out, unsigned outBytes, uint8_t *in, unsigned inBytes);
   int read(uint16_t reg, uint8_t *in, unsigned bytes = 1) { const uint8_t r = uint8_t(reg); return transfer(reg >> 8 ? kPmu : kTcpc, &r, 1, in, bytes); }
   int write(uint16_t reg, uint8_t v) { const uint8_t b[2] = {uint8_t(reg), v}; writes++; return transfer(reg >> 8 ? kPmu : kTcpc, b, 2, nullptr, 0); }
-  uint8_t byte(uint16_t reg) { uint8_t v = 0; if (read(reg, &v)) i2cErrors++; return v; }
+  uint8_t byte(uint16_t reg) { uint8_t v = 0; const int rc = read(reg, &v); if (rc) { i2cErrors++; failReg = reg; failRc = rc; } return v; }
   bool adc(Adc channel, uint32_t *raw);
   bool measure(Sample &s);
   void manage(const Sample &s);
@@ -341,9 +342,16 @@ bool T30Battery::measure(Sample &s)
   s.top1 = byte(CHG_TOP1);
   s.icStat = byte(CHG_STAT) & 0xf; s.port = byte(BC12_STAT) & 0xf;
   s.aicr = aicrMa(byte(CHG_AICR)); s.ichg = ichgMa(byte(CHG_ICHG)); s.cv = cvMv(byte(CHG_VCHG)); s.mivr = mivrMv(byte(CHG_MIVR));
-  s.power = byte(CHG_STAT0) & 1;
-  const uint8_t cc = byte(TCPC_CC);
-  if (cc >> 4 & 1 && !(cc >> 5 & 1)) { const uint8_t c1 = cc & 3, c2 = cc >> 2 & 3; s.rp = c1 > c2 ? c1 : c2; }      // Rd presented (sink), not looking
+  { uint8_t st0 = 0; const int rc = read(CHG_STAT0, &st0);
+    if (rc) { i2cErrors++; failReg = CHG_STAT0; failRc = rc; } else { s.power = st0 & 1; s.powerKnown = true; } }
+  // The port controller (0x4e) may stop answering when nothing is attached (low-power idle): its CC state is then unknown (rp 0), and
+  // that is not a failed reading; the LED and the battery must still follow the charger's own power-ready bit.
+  uint8_t cc = 0;
+  if (read(TCPC_CC, &cc)) tcpcMisses++;
+  else {
+    s.ccKnown = true;
+    if (cc >> 4 & 1 && !(cc >> 5 & 1)) { const uint8_t c1 = cc & 3, c2 = cc >> 2 & 3; s.rp = c1 > c2 ? c1 : c2; }      // Rd presented (sink), not looking
+  }
   if (i2cErrors != errorsBefore) return false;
   uint32_t raw = 0;
   if (adc(VBAT, &raw)) s.vbat = raw * 1250 / 1000; else return false;
@@ -466,7 +474,11 @@ void T30Battery::ledSetUp()
 void T30Battery::led(const Sample &s)
 {
   if (!ledOk) return;
-  const uint8_t want = s.fault || !s.power ? 0 : s.done ? 2 : s.charging ? 1 : 0;
+  // Unplugging is seen at once on CC (the source's Rp goes away), while the charger's power-ready bit lags about a minute on the tablet
+  // (the input voltage decays slowly). So the LED takes "no Rp on either CC line" as unplugged when the port controller answered. Every
+  // USB-C source, and every legacy cable to USB-C, presents Rp; only the LED uses this, never the charger settings or macOS's battery.
+  const bool attached = s.power && !(s.ccKnown && s.rp == 0);
+  const uint8_t want = s.fault || !attached ? 0 : s.done ? 2 : s.charging ? 1 : 0;
   if (want == ledShown) return;
   if (!fake) {
     const uint32_t red = 1u << (kLedRed % 32), green = 1u << (kLedGreen % 32), blue = 1u << (kLedBlue % 32);
@@ -474,7 +486,8 @@ void T30Battery::led(const Sample &s)
     gpio.write(0x100 + kLedBank + 8, (red | green | blue) & ~on);
     if (on) gpio.write(0x100 + kLedBank + 4, on);
   }
-  note("charge LED: %s", want == 1 ? "red (charging)" : want == 2 ? "green (done)" : "off");
+  note("charge LED: %s (power-ready %u, CC %s rp %u, charger %s)", want == 1 ? "red (charging)" : want == 2 ? "green (done)" : "off", s.power,
+       s.ccKnown ? "read" : "not answering", s.rp, kIcStat[s.icStat & 0xf]);
   ledShown = want;
 }
 
@@ -521,7 +534,13 @@ void T30Battery::run()
   last = s;
   for (unsigned failures = 0;;) {
     IOSleep(period);
-    if (!measure(s)) { if (++failures == 1 || failures % 60 == 0) note("readings failed %u times (%u I2C errors)", failures, i2cErrors); continue; }
+    if (!measure(s)) {
+      if (s.powerKnown) led(s);      // the power-ready bit was read: the LED need not wait for the rest
+      if (++failures == 1 || failures % 60 == 0)
+        note("readings failed %u times (%u I2C errors, last register %#x rc %d; port controller misses %u; power %s)", failures, i2cErrors,
+             failReg, failRc, tcpcMisses, s.powerKnown ? (s.power ? "on" : "off") : "unknown");
+      continue;
+    }
     failures = 0;
     if (level >= 2) manage(s);
     p = estimate(s);
