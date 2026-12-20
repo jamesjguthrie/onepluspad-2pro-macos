@@ -101,11 +101,13 @@ def root_matches(inventory, root_image, *, binding=None):
     return inventory['root_stat'] == current
 
 
-def disk_volumes(path):
+def disk_volumes(path, layout=None):
     """(label, vol=, window) of each volume of the system disk the inventory covers: Apple's System volume as OS, Preboot (the
-    cryptexes) and Data, all in the main container (disk.json beside the disk)."""
-    layout = json.loads((Path(path).parent / 'disk.json').read_text())['main']
-    if Path(path).stat().st_size < layout['offset'] + layout['size']:
+    cryptexes) and Data, all in the main container (LAYOUT, by default disk.json beside the disk)."""
+    layout = (layout or json.loads((Path(path).parent / 'disk.json').read_text()))['main']
+    with Path(path).open('rb') as disk:
+        size = os.lseek(disk.fileno(), 0, os.SEEK_END)
+    if size < layout['offset'] + layout['size']:
         raise ValueError('Expected the system disk that disk.json describes')
     roles = {v['role']: v['index'] for v in layout['volumes']}
     return [(label, roles[VOLUME_ROLES[label]], (layout['offset'], layout['size'])) for label in ('OS', 'Preboot', 'Data')]
@@ -150,14 +152,15 @@ def write_inventory(path, record):
             staged.unlink(missing_ok=True)
 
 
-def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None):
+def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None, tools=None, layout=None):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, work)
+    return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, work, tools, layout)
 
 
-def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, scratch):
-    """ROOT_IMAGE is the system disk; DATA_SEED the empty seed the boot bundle carries for it (bound, never scanned)."""
+def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, scratch, tools=None, layout=None):
+    """ROOT_IMAGE is the system disk; DATA_SEED the empty seed the boot bundle carries for it (bound, never scanned). TOOLS
+    runs the scan (apfs_vm: a guest by default); LAYOUT is the disk's (disk.json beside the disk by default)."""
     packed = [('Project', project_image)] if project_image else []
     unpacked = []
     for name, source in packed:
@@ -169,7 +172,7 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
             for offset, block in extents:
                 f.seek(offset); f.write(block)
         unpacked.append(target)
-    volumes = [] if root_inventory else disk_volumes(root_image)
+    volumes = [] if root_inventory else disk_volumes(root_image, layout)
     labels = [name for name, _, _ in volumes] + [name for name, _ in packed]
     outputs = [scratch / (name + '.inventory') for name in labels]
     disks = [(root_image, False) for _ in volumes] + [(p, False) for p in unpacked]
@@ -187,10 +190,11 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
     original = apfs_vm._binaries
     apfs_vm._binaries = lambda: [*original(), Path(scanner)]
     try:
-        tools = apfs_vm.Tools(work)
-        guest = tools.work / ('guest-' + tools.release)
-        if guest.is_dir():
-            tools.kernel_image = guest / 'boot' / ('vmlinuz-' + tools.release)
+        if tools is None:
+            tools = apfs_vm.Tools(work)
+            guest = tools.work / ('guest-' + tools.release)
+            if guest.is_dir():
+                tools.kernel_image = guest / 'boot' / ('vmlinuz-' + tools.release)
         apfs_vm.job(tools, 'macho-inventory', script, disks, work / 'inventory.log',
                     timeout=1800, ranges={i: window for i, (_, _, window) in enumerate(volumes)})
     finally:

@@ -47,16 +47,18 @@ def drivers_py_digest(group=None, drivers_path=None):
     raw = drivers_path.read_text(encoding='utf-8')
     if group is None:
         return hashlib.sha256(raw.encode('utf-8')).digest()
+    # Source text, not ast.unparse: unparse output differs between Python releases, and the key must not.
     tree = ast.parse(raw)
     fn_sources = {}
     common_nodes = []
     for node in tree.body:
+        text = ast.get_source_segment(raw, node)
         if isinstance(node, ast.FunctionDef) and node.name in ALL_SCOPED_FUNCTIONS:
-            fn_sources[node.name] = ast.unparse(node)
-        elif isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'":
+            fn_sources[node.name] = text
+        elif isinstance(node, ast.If) and ast.get_source_segment(raw, node.test) == "__name__ == '__main__'":
             continue
         else:
-            common_nodes.append(ast.unparse(node))
+            common_nodes.append(text)
     state = hashlib.sha256('\n'.join(common_nodes).encode('utf-8') + b'\0')
     for fn in DRIVER_GROUP_FUNCTIONS.get(group, ()):
         state.update(fn.encode('utf-8') + b'\0' + fn_sources.get(fn, '').encode('utf-8') + b'\0')

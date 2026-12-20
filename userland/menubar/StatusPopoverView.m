@@ -123,6 +123,7 @@ static NSString *localizedBootTargetName(NSString *target) {
     if ([lower isEqualToString:@"android"]) return LPop(@"switch.target.android");
     if ([lower isEqualToString:@"macos"]) return LPop(@"switch.target.macos");
     if ([lower isEqualToString:@"menu"]) return LPop(@"switch.target.menu");
+    if ([lower isEqualToString:@"fastboot"]) return LPop(@"switch.target.fastboot");
     return target;
 }
 
@@ -912,6 +913,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     ErhaiPillView *_pendingCancelPill;
     ErhaiPillView *_ubuntuBtn;
     ErhaiPillView *_androidBtn;
+    ErhaiPillView *_fastbootBtn;
 
     // Customize Mode views
     ErhaiFlippedView *_customizeGroup;
@@ -1357,6 +1359,17 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     };
     [_switchCard addSubview:_androidBtn];
 
+    _fastbootBtn = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(12.0, 47.0, 312.0, 30.0)];
+    _fastbootBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _fastbootBtn.cornerRadius = 8.0;
+    _fastbootBtn.symbolName = @"wrench.and.screwdriver";
+    _fastbootBtn.text = LPop(@"panel.switch.fastboot");
+    _fastbootBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestSwitchOS:@"fastboot"];
+    };
+    [_switchCard addSubview:_fastbootBtn];
+
     [self refreshBootSwitchCard];
 }
 
@@ -1698,6 +1711,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
             if (swLayout.show_android) {
                 _androidBtn.frame = NSMakeRect(swLayout.android_x, swLayout.android_y, swLayout.android_w, 30.0);
             }
+            _fastbootBtn.hidden = !swLayout.show_fastboot;
+            if (swLayout.show_fastboot) {
+                _fastbootBtn.frame = NSMakeRect(swLayout.fastboot_x, swLayout.fastboot_y, swLayout.fastboot_w, 30.0);
+            }
             _switchCard.frame = NSMakeRect(0, y, kInnerWidth, swLayout.card_height);
             y += swLayout.card_height;
         }
@@ -1714,11 +1731,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 
     CGFloat totalH = contentTop + bodyH + 12.0;
     NSSize targetSize = NSMakeSize(kPopoverWidth, totalH);
-    // NSPopover positions the controller's view within its window.
-    [_effectView setFrameSize:targetSize];
+    // Let NSPopover resize both its window and content view; mutating _effectView size first
+    // leaves NSPopover believing the size already matches, so expanding clips the top.
     self.preferredContentSize = targetSize;
     if (self.owningPopover) {
         self.owningPopover.contentSize = targetSize;
+    } else {
+        [_effectView setFrameSize:targetSize];
     }
 }
 
