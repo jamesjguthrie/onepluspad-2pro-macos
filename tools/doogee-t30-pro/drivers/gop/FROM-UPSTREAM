@@ -5,3 +5,8 @@ tools/build-support/kc/{gen-iomfb-abi,kc-vtable,fileset_kc,ptrauth_disc}.py (the
 include/ErhaiDpuBoard.h: made by upstream's drivers/soc/display/dpu/board-header.py from boards/erhai/board.toml.
 Changes for the T30 port:
 - NativeGopDisplay.cpp: the refresh rate from the ADT's refresh-hz when present (upstream: the Erhai panel's 120 Hz)
+- NativeGopDisplay.cpp + GopFrameInfo.h: upstream f083c8bf (display: negotiate FrameInfo keys and classic notifications), taken
+  2026-12-21: finfo_support_io_shared_queue() false and the five SwapInfo keys from supported_frame_info, so SkyLight/QuartzCore get
+  frame-presented notifications (the host test part not taken).
+- NativeGopDisplay.cpp: at WindowServer's first frame, t30ReleaseScreenTrace() stops our kernel's start-up screen trace
+  (XNU_SCREEN_TRACE), which otherwise keeps drawing every exec step over the frames.

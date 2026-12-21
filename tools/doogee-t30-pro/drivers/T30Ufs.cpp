@@ -28,6 +28,8 @@
 //                       53 SYNCHRONIZE CACHE)
 //   t30-ufs-irq=N       GIC interrupt number of the controller (INTID; default 169 = SPI 137, the tablet's; QEMU's PCI controller in slot 1: 36).
 //                       0: no interrupt, only polling as before
+//   t30-ufs-stack=N     every N seconds, if it changed: the least kernel stack (16 KiB a thread) left when a command started, with that thread's
+//                       callers (kernel addresses, as in the collection's .syms)
 //   t30-ufs-gicd=ADDR   (diagnosis) the GIC distributor's address: its control register and the line's pending and enable bits are shown
 //                       with the start test's interrupt line (tablet 0xc000000, QEMU virt 0x8000000)
 //   t30-ufs-spin=US     how long a command is watched by spinning before its thread sleeps (default 30 with the interrupt, 150 without)
@@ -63,6 +65,8 @@
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <libkern/OSDebug.h>
+#include <sys/proc.h>
 #include <stdarg.h>
 #include "RootVolume.h"
 #include "LogCursor.h"      // from the OnePlus project
@@ -73,6 +77,8 @@ extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t intid, bool
 extern "C" __attribute__((weak)) uint64_t armcpu_spi_count(uint32_t intid);
 extern "C" __attribute__((weak)) volatile uint64_t armcpu_spi_unhandled;      // ArmCpu: SPIs that came without a handler, and the last one's INTID
 extern "C" __attribute__((weak)) volatile uint32_t armcpu_spi_unhandled_id;
+// the bytes left on the current kernel stack (the kernel's Unsupported KPI); weak like the above, for t30-ufs-stack
+extern "C" __attribute__((weak)) vm_offset_t ml_stack_remaining(void);
 
 namespace {
 constexpr uint32_t kBlock = 4096, kMaxTransfer = 1 << 20, kMaxSegment = 256 << 10, kLine = 64;
@@ -82,6 +88,7 @@ constexpr uint32_t kPerChunk = 256;              // blocks in each 1 MiB of chan
 constexpr unsigned kSlots = 16, kStride = 2;    // see Slot::request
 constexpr unsigned kPanicSlot = kSlots - 1;     // only for the flush at a panic; the others share the rest
 constexpr uint32_t kResponseAt = 512, kSegmentsAt = 1024, kMaxSegments = (4096 - kSegmentsAt) / 16;
+constexpr unsigned kSegmentLists = kPanicSlot;  // moveBlocks' segment lists (3 KiB each), one for each slot it can use: see takeList
 constexpr uint8_t kDeviceUnit = 0xd0;
 constexpr uint32_t kMaxRepairs = 8;            // the UFS device well-known unit (SCSI 0xc150) as a UPIU unit number
 
@@ -200,6 +207,26 @@ class T30Ufs : public IOBlockStorageDevice {
   IOReturn scsi(const uint8_t cdb[16], uint32_t bytes, const Segment *segments, unsigned count, uint8_t *sense = nullptr, int unit = -1);
   bool findDisk();
   IOReturn moveBlocks(IOMemoryDescriptor *buffer, uint64_t block, uint64_t count, uint64_t offset, bool out, bool through);
+  IOReturn moveBlocks(Segment *s, IOMemoryDescriptor *buffer, uint64_t block, uint64_t count, uint64_t offset, bool out, bool through);
+  // A segment list is 3 KiB: too much for the caller's 16 KiB kernel stack, which under a page fault and APFS is mostly used already
+  // (QEMU vkm8-q1: a stack overflow during exec, 2026-12-21). So the lists are kept here, and a caller waits for one only when all are taken.
+  Segment *segmentLists;
+  uint32_t listsBusy;                       // under listLock
+  IOLock *listLock;
+  Segment *takeList();
+  void giveList(Segment *list);
+  // t30-ufs-stack: the least kernel stack left at the start of a command and who called (written by noteStack, shown by stackThread)
+  static constexpr unsigned kStackCallers = 16;
+  volatile uint32_t leastStack, stackShown;
+  volatile bool stackBusy;
+  uint32_t stackEvery, stackDepth;
+  uint8_t stackOp;
+  int stackPid;
+  char stackName[17];
+  void *stackCallers[kStackCallers];
+  void noteStack(const uint8_t request[32]);
+  void showStack();
+  static void stackThread(void *self, wait_result_t) { T30Ufs *u = static_cast<T30Ufs *>(self); for (;;) { IOSleep(u->stackEvery * 1000); u->showStack(); } }
   IOReturn readBlocks(IOMemoryDescriptor *buffer, uint64_t block, uint64_t count, uint64_t offset = 0) { return moveBlocks(buffer, block, count, offset, false, false); }
   bool partition(const char *name, uint64_t *first, uint64_t *end);
   // what is published, in blocks, and the changes to it: changed[block] is 0 or 1 + the number of the 4 KiB piece that has the new contents
@@ -370,6 +397,7 @@ bool T30Ufs::fastLink()
 // data: 0 none, 1 to the chip, 2 from the chip
 IOReturn T30Ufs::command(const uint8_t request[32], unsigned data, const Segment *segments, unsigned count, uint8_t *response, uint32_t responseBytes)
 {
+  if (stackEvery) noteStack(request);
   if (dead) return kIOReturnNotReady;
   const bool mine = repairer == current_thread();
   unsigned slot = 0;
@@ -581,10 +609,65 @@ bool T30Ufs::findDisk()
   return true;
 }
 
+// Only memory is written here: printing would itself take about 1 KiB of the stack it measures
+void T30Ufs::noteStack(const uint8_t request[32])
+{
+  const uint32_t left = static_cast<uint32_t>(ml_stack_remaining());
+  if (left >= __atomic_load_n(&leastStack, __ATOMIC_RELAXED) || __atomic_test_and_set(&stackBusy, __ATOMIC_ACQUIRE)) return;
+  if (left < leastStack) {
+    stackDepth = OSBacktrace(stackCallers, kStackCallers);
+    stackOp = request[0] == 1 ? request[16] : request[0]; stackPid = proc_selfpid(); proc_selfname(stackName, sizeof(stackName));
+    __atomic_store_n(&leastStack, left, __ATOMIC_RELEASE);
+  }
+  __atomic_clear(&stackBusy, __ATOMIC_RELEASE);
+}
+
+void T30Ufs::showStack()
+{
+  while (__atomic_test_and_set(&stackBusy, __ATOMIC_ACQUIRE)) IODelay(10);
+  const uint32_t least = leastStack, depth = IOMin(stackDepth, kStackCallers);
+  const uint8_t op = stackOp;
+  const int pid = stackPid;
+  char name[sizeof(stackName)];
+  void *callers[kStackCallers];
+  memcpy(name, stackName, sizeof(name)); name[sizeof(name) - 1] = 0; memcpy(callers, stackCallers, sizeof(callers));
+  __atomic_clear(&stackBusy, __ATOMIC_RELEASE);
+  if (least == ~0u || least == stackShown) return;
+  stackShown = least;
+  char line[kStackCallers * 17 + 1] = "";
+  for (uint32_t i = 0, at = 0; i < depth && at < sizeof(line); i++)
+    at += static_cast<uint32_t>(snprintf(line + at, sizeof(line) - at, " %llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(callers[i]))));
+  IOLog("T30Ufs: stack: least left %u bytes at the start of a command (%#x, %s[%d]); callers:%s\n", least, op, name, pid, line);
+}
+
+Segment *T30Ufs::takeList()
+{
+  IOLockLock(listLock);
+  while (listsBusy == (1u << kSegmentLists) - 1) IOLockSleep(listLock, &listsBusy, THREAD_UNINT);
+  unsigned i = 0;
+  while (listsBusy >> i & 1) i++;
+  listsBusy |= 1u << i;
+  IOLockUnlock(listLock);
+  return segmentLists + i * kMaxSegments;
+}
+
+void T30Ufs::giveList(Segment *list)
+{
+  const unsigned i = static_cast<unsigned>((list - segmentLists) / kMaxSegments);
+  IOLockLock(listLock); listsBusy &= ~(1u << i); IOLockWakeup(listLock, &listsBusy, true); IOLockUnlock(listLock);
+}
+
 IOReturn T30Ufs::moveBlocks(IOMemoryDescriptor *buffer, uint64_t block, uint64_t count, uint64_t offset, bool out, bool through)
 {
+  Segment *const s = takeList();
+  const IOReturn error = moveBlocks(s, buffer, block, count, offset, out, through);
+  giveList(s);
+  return error;
+}
+
+IOReturn T30Ufs::moveBlocks(Segment *s, IOMemoryDescriptor *buffer, uint64_t block, uint64_t count, uint64_t offset, bool out, bool through)
+{
   for (uint64_t done = 0, bytes = count * kBlock; done < bytes;) {
-    Segment s[kMaxSegments];
     uint32_t want = static_cast<uint32_t>(IOMin(bytes - done, static_cast<uint64_t>(kMaxTransfer)));
     unsigned n;
     bool direct;
@@ -1178,7 +1261,10 @@ bool T30Ufs::start(IOService *provider)
   mtk = number("t30-ufs-mtk", 1) != 0;
   uint64_t base = 0x11270000;
   PE_parse_boot_argn("t30-ufs-base", &base, sizeof(base));
-  slotLock = IOLockAlloc(); bounceLock = IOLockAlloc(); repairLock = IOLockAlloc();
+  slotLock = IOLockAlloc(); bounceLock = IOLockAlloc(); repairLock = IOLockAlloc(); listLock = IOLockAlloc();
+  segmentLists = static_cast<Segment *>(IOMallocAligned(kSegmentLists * kMaxSegments * sizeof(Segment), 64));
+  if (!listLock || !segmentLists) { note("T30Ufs: no memory for segment lists\n"); return false; }
+  leastStack = ~0u; stackShown = ~0u; stackEvery = ml_stack_remaining ? number("t30-ufs-stack", 0) : 0;
   irq = number("t30-ufs-irq", mtk ? 169 : 36); spinUs = number("t30-ufs-spin", 150);
   faultEvery = number("t30-ufs-fault", 0); faultsLeft = number("t30-ufs-faults", 3); faultOp = number("t30-ufs-fault-op", 0);
   const IOOptionBits contiguous = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
@@ -1213,5 +1299,6 @@ bool T30Ufs::start(IOService *provider)
   attachInterrupt();
   thread_t thread;
   if (kernel_thread_start(checkThread, this, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+  if (stackEvery && kernel_thread_start(stackThread, this, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   return true;
 }

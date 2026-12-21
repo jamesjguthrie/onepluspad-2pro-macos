@@ -21,6 +21,8 @@
 //              address and must raise an MMU page fault for that address; the GPU is soft-reset after that.
 //   t30-gpu=6  as 4, then this service is registered for T30Mali (T30Mali.cpp), the driver, which takes the GPU over (its interrupts,
 //              address spaces, jobs) and runs its self-test (t30-mali-test=0 leaves the test out).
+//   t30-gpu>=4 also writes MFGCFG+0x130 = 3 before the soft reset, as gpufreq_mt6789 does, so that GPU_TIMESTAMP counts
+//              (t30-gpu-ts=0 leaves it out).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -154,6 +156,14 @@ bool T30Gpu::start(IOService *provider)
       note("Mali: SHADER_PRESENT %#x, L2_PRESENT %#x, SHADER_READY %#x, L2_READY %#x", mali.read(0x100), mali.read(0x120), mali.read(0x140),
            mali.read(0x160));
       note("GPUTEST: GPU registers read");
+      if (mode >= 4 && number("t30-gpu-ts", 1)) {
+        // MediaTek's gpufreq_mt6789 (__gpufreq_set_timestamp) writes 3 here at every GPU power-on: bit 0 top_tsvalueb_en feeds the
+        // SoC's system counter to the GPU, bit 1 timer_sel picks it. Without it GPU_TIMESTAMP stays 0 (CTS on vkm10: every
+        // System Timestamp write job wrote 0). Found through HelioDarwin's MT6789 notes. t30-gpu-ts=0 leaves it as the bootloader did.
+        const uint32_t before = mfg.read(0x130);
+        mfg.write(0x130, 3);
+        note("MFGCFG: timestamp select %#x -> %#x (top_tsvalueb_en | timer_sel)", before, mfg.read(0x130));
+      }
       const bool up = mode >= 4 && bringUp(mali);
       if (mode == 5) mmuTest();
       if (mode >= 6 && up) { note("GPU handed to T30Mali"); registerService(); }

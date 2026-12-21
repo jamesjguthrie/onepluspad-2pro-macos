@@ -54,6 +54,33 @@
 #include "GopPanelPower.h"
 #include "ErhaiBacklightClient.h"
 #include "ErhaiTouchClient.h"
+#include "GopFrameInfo.h"                      // FrameInfo key enumeration (upstream f083c8bf)
+#include <ptrauth.h>
+// T30: our kernel's start-up trace (XNU_SCREEN_TRACE, kernel/patches/0003 + src/boot_progress.c) draws every exec step on the
+// framebuffer for as long as its pointer `fb` is set, over WindowServer's frames (metal4 on the tablet: "exec load_machfile
+// enter / returned / process signature accepted" scrolling over the desktop). It has no switch; it clears `fb` itself when it
+// hands over early in boot. At WindowServer's first frame we clear it the same way: boot_progress_active() is
+// `adrp xN, fb@PAGE; ldr xN, [xN, fb@PAGEOFF]; ...`, which gives fb's address. Nothing is written unless both instructions match.
+extern "C" __attribute__((weak)) int boot_progress_active(void);
+static void t30ReleaseScreenTrace()
+{
+    if (!boot_progress_active || !boot_progress_active())
+        return;
+    const uint32_t *code = reinterpret_cast<const uint32_t *>(ptrauth_strip(reinterpret_cast<void *>(boot_progress_active),
+                                                                            ptrauth_key_function_pointer));
+    const uint32_t adrp = code[0], ldr = code[1];
+    const unsigned reg = adrp & 31;
+    if ((adrp & 0x9f000000u) != 0x90000000u || (ldr & 0xffc00000u) != 0xf9400000u || (ldr & 31) != reg || ((ldr >> 5) & 31) != reg) {
+        IOLog("NativeGopDisplay: screen trace left on: boot_progress_active starts %#x %#x\n", adrp, ldr);
+        return;
+    }
+    int64_t page = int64_t((uint64_t(adrp >> 5) & 0x7ffff) << 2 | ((adrp >> 29) & 3));
+    if (page & (1 << 20)) page -= 1 << 21;
+    const uintptr_t address = (reinterpret_cast<uintptr_t>(code) & ~uintptr_t(0xfff)) + uintptr_t(page << 12) + ((ldr >> 10) & 0xfff) * 8;
+    *reinterpret_cast<void *volatile *>(address) = nullptr;
+    __asm__ volatile("dsb ish" ::: "memory");
+    IOLog("NativeGopDisplay: screen trace stopped (fb at %#lx), active now %d\n", (unsigned long)address, boot_progress_active());
+}
 #include "GopRefresh.h"                        // the fixed refresh contract (tests/gop_host.cpp)
 #include "SwapChainTimeline.h"                 // swap_wait retirement & VBlank timeline
 #include "GopColorLog.h"                       // the Night Shift observer (native-gop-display-color-log=1; tests/gop_host.cpp)
@@ -330,6 +357,7 @@ public:
     IOReturn setBrightnessCorrection(unsigned int) override;                            // slot 314: its brightness correction
     IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned int) override;
     IOReturn supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) override;
+    bool finfo_support_io_shared_queue() override;
     IOReturn factory_portal(void *, task *) override;
     IOReturn executeFactoryConfigurations_gated() override;
     IOReturn set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) override;
@@ -2289,6 +2317,7 @@ void NativeGopDisplay::program_hardware_gated()
     if (change.base) {
         if (!fFrames++) {   // WindowServer's first frame: the verbose boot console stops drawing over the framebuffer
             PE_initialize_console(nullptr, kPEDisableScreen);
+            t30ReleaseScreenTrace();
             uint64_t ns = 0;
             absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
             fFirstFrameMs = ns / 1000000ull;
@@ -4193,7 +4222,15 @@ IOReturn NativeGopDisplay::set_notify_tag_mask_gated(IOMFB_NotificationType type
     at<uint32_t>(request, kNotifyMask) = mask;
     return kIOReturnSuccess;
 }
-IOReturn NativeGopDisplay::supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) {return kIOReturnUnsupported;}
+IOReturn NativeGopDisplay::supported_frame_info(unsigned int index, unsigned int *count, char (*key)[64], unsigned int *mask)
+{
+    if (!count || !key || !mask)
+        return kIOReturnBadArgument;
+    return gopframeinfo::supported(index, count, key, mask) ? kIOReturnSuccess : kIOReturnBadArgument;
+}
+// The family's add_notification_gated skips setAsyncReference64 when slot 461 returns true; type-3 notifications use the
+// classic OSAsyncReference64 at request + kNotifyAsyncReference, as do_swap_info_notify_gated sends them (upstream f083c8bf).
+bool NativeGopDisplay::finfo_support_io_shared_queue() {return false;}
 IOReturn NativeGopDisplay::factory_portal(void *, task *) {return kIOReturnUnsupported;}
 IOReturn NativeGopDisplay::executeFactoryConfigurations_gated() {return kIOReturnUnsupported;}
 IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) {return kIOReturnSuccess;}

@@ -1,0 +1,12 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+T30MaliMetal: the Metal plugin bundle for T30Mali's AGXAccelerator, after upstream 0.13.0 (onepluspad-2pro-macos, build host
+~/doogee-macos/up13). Facts and code taken, with their licences:
+- T30MaliMetalPlugin.mm: upstream userland/metal/macOS-DroidVM/overlay/metal/NativeAdrenoMetalPlugin.mm (macOS-DroidVM 854aac22,
+  BSD-2-Clause-Patent). Our changes: class T30MaliMetalDevice and log prefixes T30MaliMetal / "T30 Metal"; the Vulkan driver is
+  libt30vkentry.dylib beside the plugin (PanVK behind it) instead of Turnip's libvulkan_freedreno.dylib; PAN_I_WANT_A_BROKEN_VULKAN_DRIVER
+  set (if unset) before the first device, as our payloads and CTS runs do; system shader cache /Library/GPUBundles/T30MaliMetal.cache;
+  gpuCoreCount 2 (Mali-G57 MC2) instead of 8; free-wakeup refresh default 60 Hz (the T30 panel) instead of 120.
+- MetalCacheDir.h: upstream userland/metal/macOS-DroidVM/overlay/metal/MetalCacheDir.h, unchanged (BSD-2-Clause-Patent).
+- Not copied, compiled from the upstream tree by build.sh: userland/metal/NativeMetal (NativeMetal 7e5c5210, MIT: the frontend,
+  abort reporter and Rust bridge) and metal2vulkan 46e7cc96 with upstream's userland/metal/patches (GPL-2.0-or-later OR
+  LGPL-3.0-or-later), linked unmodified. build.sh follows upstream tools/build-support/metal.py and graphics.py.

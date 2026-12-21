@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The tablet's battery and charger. The primary charger is the MT6375 (USB-C port controller, charger, ADC) at address 0x34 on I2C bus 5
 // (device tree: i2c@11017000, mt6375@34, its chg node chg_name "primary_chg"); a second charger, an SC8989x at 0x6a on I2C bus 6, is
-// switched by GPIO 48 and only read here. The battery gauge proper is in the MT6366 PMIC (mt6358-gauge, behind the PMIC wrapper): not used
-// yet, so the charge is estimated from the battery voltage with the cell's own 25 C curve from Android's device tree (T30BatteryOcv.h).
+// switched by GPIO 48 and only read here. The battery gauge proper is in the MT6366 PMIC (mt6358-gauge, behind the PMIC wrapper): read
+// with t30-battery-gauge (below) for the battery current both ways, a coulomb counter and the battery temperature; the charge itself is
+// still estimated from the battery voltage with the cell's own 25 C curve from Android's device tree (T30BatteryOcv.h).
 //   t30-battery=1   measure and report, change no charger setting: the chip ID, the charger's settings and state, the USB-C port's state,
 //                   ADC one-shot conversions (battery voltage and charge current, input voltage and current, system voltage, die
 //                   temperature); a T30BATT| line at start, on every change of state and every minute; the battery for macOS (below)
@@ -10,18 +11,40 @@
 //                   (USB-C current advertisement Rp 1.5 A / 3 A, read from the port controller; the charger type the bootloader's BC1.2
 //                   detection left: SDP 500 mA, CDP 1500 mA, dedicated 1650 mA = Android's lk_charger values), capped by
 //                   t30-battery-max-ma (default 2000, never above 3000), and the charge current (ICHG) to 1500 mA when the input allows
-//                   1500 mA or more, else 500 mA (t30-battery-ichg caps it, never above 2000). The charge voltage (CV), charge enable,
-//                   watchdog and safety timer are never written; nothing is written while the charge voltage reads above 4400 mV or
-//                   the charger reports a fault. BC1.2 detection is never started: it takes over D+/D-, which carry our USB log
+//                   1500 mA or more, else 500 mA (t30-battery-ichg caps it, never above 2000). Watchdog and safety timer are never
+//                   written; the charge voltage (CV) only with t30-battery-cv, termination only with t30-battery-te, charge enable only
+//                   in Linux's raise-after-full step (t30-battery-cv); nothing is written while the charge voltage reads above 4400 mV
+//                   or the charger reports a fault (except putting charge enable back on). BC1.2 detection is never started: it takes over D+/D-, which carry our USB log
 //   t30-battery-ps=0     do not publish the battery for macOS (published by default, as upstream's AppleSmartBattery: an IOPMPowerSource with
 //                        a pack and one bank, which macOS's powerd reads). Warning and critical levels are never set: a sleep that our
 //                        port cannot do yet must not be started by an estimate
+//   t30-battery-cv=N     (level 2, needs t30-battery-gauge=2) charge voltage N mV, never above 4400 (Android's battery_cv for this cell,
+//                        dtbo fragment 40), only while the battery NTC reads inside Android's charging window: mtk_charger.c stops
+//                        charging at >= max_charge_temp until < max_charge_temp_minus_x_degree, and below min_charge_temp until
+//                        >= min_charge_temp_plus_x_degree; the tablet's DT: 50 / 47 C and 0 / 6 C, software JEITA off (Android logged
+//                        "jeita:0"), so 4400 mV over the whole window. Outside it, or without a temperature, the voltage found at start
+//                        is put back (4350 mV, the bootloader's, if that was already raised). Only VCHG bits 6:0 (F_CV); bit 7 (VREC) kept.
+//                        Raising by less than 100 mV after the charge has ended (IC_STAT 7) as mt6375_chg_set_cv: charge enable (TOP1
+//                        bit 0) off, CV, charge enable on (else the charger waits for the battery to fall below the old CV less VREC);
+//                        charge enable is checked on every round after that and put back if it is still off
+//   t30-battery-te=1     (level 2) termination as Android's (vboot DT mt6375 chg: te_en, ieoc 350 mA (dtbo fragment 34 too), vrec 100 mV;
+//                        mtk_basic_charger.c only reports the charger's "done"): CHG_EOC TE on and IEOC 350 mA, VCHG bit 7 (VREC) to
+//                        100 mV, so that the charge ends when the current at CV falls below 350 mA and starts again 100 mV below CV.
+//                        Written only once the charge voltage is where t30-battery-cv wants it (with a temperature), else at once
 //   t30-battery-ms=N     poll period (default 10000 ms)
 //   t30-battery-khz=N    I2C bus 5 speed (default 400; the device tree says 1000, fast mode plus, which the timing code does not do)
 //   t30-battery-led=0    leave the charge LED alone. By default (any level) the RGB LED of Android's gpio-leds (dtbo: red GPIO 45, green 44,
 //                        blue 42, active high, off by default; Android's charging service drives it) shows red while charging, green
-//                        when the charger reports done, off without input power or on a charger fault. Only through the GPIO block's
+//                        when the charge has ended (IC_STAT 5..7, see measure()), off without input power or on a charger fault. Only through the GPIO block's
 //                        set/clear registers (these three bits alone); if a pin is not in GPIO mode (mode 0) the LED is left alone
+//   t30-battery-gauge=1  the fuel gauge, read only: the PMIC's ID, the gauge's registers as they stand and the AUXADC results the bootloader
+//                        left, logged at start (GAUGE:) and with the minute lines (T30GAUGE|); nothing written
+//   t30-battery-gauge=2  also latched reads and conversions, as Android's mt6358-gauge.c and mt635x-auxadc.c do every few seconds: writes go
+//                        to two PMIC registers only, FGADC_CON1 (the read latch, bits 0 and 3) and AUXADC_RQST0 (one conversion request bit:
+//                        0 battery voltage, 3 battery NTC, 11 VBIF28), and only after the read-only check passed (MT6366, latch idle);
+//                        any other write is refused. Gives the battery current (+ charging, - discharging), its average, the coulomb
+//                        counter, the battery voltage and the battery temperature; macOS's battery then gets Amperage and Temperature
+//                        from here. The GPU driver's PMIC reads at its start go first (the wrapper has one software channel)
 //   t30-battery-fake=1   (QEMU, no such hardware) no registers: made-up readings (charging from 40 %), to test the macOS side
 // Register facts: the MT6375 drivers of a MT6789 Android kernel (OnePlusOSS android_kernel_oneplus_mt6789: mfd/mt6375.c for the
 // addressing, power/supply/mt6375-charger.c for fields and ranges, iio/adc/mt6375-adc.c for the ADC) and the bootloader's
@@ -29,6 +52,12 @@
 // clk-mt6789-i2c.c for the I2C clock gates (imp_iic_wrap_c at 0x1101b000: status 0xe00, i2c5 bit 1, i2c6 bit 2).
 // Register addresses as Linux's regmap gives them: 0x1xx is the PMU part at I2C address 0x34 (register = low byte), 0x0xx the port
 // controller at 0x4e. The bus code is T30Touch's (Linux's i2c-mt65xx timing, polled, FIFO, 8-bit data port writes).
+// Gauge facts: the same Android kernel's power/supply/mt6358-gauge.c (registers, the read latch, the current/counter/average units),
+// iio/adc/mt635x-auxadc.c and mt6366.dtsi (channels, request bits, ratios, averaging), mtk_battery.c (R_FG_VALUE and CAR_TUNE_VALUE are
+// read x10) and soc/mediatek/mtk-pmic-wrap.c (mt6789_regs, ARB access); the tablet's dtbo fragment 11 (mtk_gauge: R_FG_VALUE 5,
+// CAR_TUNE_VALUE 101, RBAT_PULL_UP_VOLT 2800) and its vboot DT (mt6358-gauge on the MT6366). The NTC: 10 kOhm (the table of Android's
+// mtk_battery_table.h, the NCP15XH103 curve) under a 24 kOhm pull-up to VBIF28: three Android log points (468, 503, 531 mV of 2806-2808)
+// give 45.7, 43.3, 41.3 C where Android logged 45, 42-43, 41 C.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceMemory.h>
@@ -130,6 +159,7 @@ uint32_t ichgMa(uint8_t r) { r &= 0x3f; return r < 6 ? 300 : 300 + 50 * (r - 6u)
 uint8_t ichgReg(uint32_t ma) { if (ma < 300) ma = 300; if (ma > 3150) ma = 3150; return static_cast<uint8_t>((ma - 300) / 50 + 6); }
 uint32_t cvMv(uint8_t r) { return 3900 + 10 * (r & 0x7fu); }                                 // F_CV: 3900..4710, step 10
 uint32_t mivrMv(uint8_t r) { return 3900 + 100 * (r & 0x7fu); }                              // F_VMIVR: 3900..13400, step 100
+uint8_t cvReg(uint32_t mv) { if (mv < 3900) mv = 3900; if (mv > 4400) mv = 4400; return static_cast<uint8_t>((mv - 3900) / 10); }      // never above 4400
 
 struct Sample {
   bool ok = false, power = false, charging = false, done = false, fault = false, powerKnown = false, ccKnown = false;
@@ -155,6 +185,43 @@ uint32_t socFromOcv(uint32_t ocvMv, uint32_t *rMilliOhm)      // percent, from t
   }
   return (qmax - dod) * 100 / qmax;
 }
+
+// ---- MT6366 fuel gauge facts (mt6358-gauge.c, mt635x-auxadc.c; PMIC register addresses) ----
+enum : uint16_t {
+  PMIC_HWCID = 0x008, PMIC_SWCID = 0x00a, FG_CON0 = 0xd08, FG_CON1 = 0xd0a, FG_RST_CON0 = 0xd12, FG_CAR0 = 0xd14, FG_CAR1 = 0xd16,
+  FG_IAVG0 = 0xd30, FG_IAVG1 = 0xd32, FG_NTER0 = 0xd3c, FG_NTER1 = 0xd3e, FG_CUR = 0xd8a, FG_CIC2 = 0xd90, FG_OFFSET = 0xd92,
+  FG_SYSINFO = 0xd9a, BATON_MON0 = 0xe0a, AUX_BATADC = 0x1088, AUX_BATTEMP = 0x108e, AUX_VBIF = 0x109e, AUX_RQST0 = 0x1108,
+  LDO_VBIF28 = 0x1d9e,
+};
+constexpr uint16_t kLatchRead = 1u << 0, kLatchClear = 1u << 3, kLatched = 1u << 15;      // FGADC_CON1: SW_READ_PRE, SW_CLEAR, LATCHDATA_ST
+constexpr int64_t kRfg = 50, kCarTune = 1010;      // dtbo fragment 11: R_FG_VALUE 5, CAR_TUNE_VALUE 101, x10 as mtk_battery.c reads them
+// The 10 kOhm NTC, ohms at -40..+90 C in 5 C steps (Android's mtk_battery_table.h); its pull-up is 24 kOhm to VBIF28 (see the top).
+constexpr int32_t kNtcFirstC = -40, kNtcStepC = 5;
+constexpr uint32_t kNtc[] = {195652, 148171, 113347, 87559, 68237, 53650, 42506, 33892, 27219, 22021, 17926, 14674, 12081, 10000,
+                             8315, 6948, 5834, 4917, 4161, 3535, 3014, 2586, 2228, 1925, 1669, 1452, 1268};
+constexpr unsigned kNtcRows = sizeof(kNtc) / sizeof(kNtc[0]);
+bool ntcTenths(uint32_t ohms, int32_t *tenths)      // linear between table points in ohms, as mtk_battery.c's adc_battemp
+{
+  if (ohms > kNtc[0] || ohms < kNtc[kNtcRows - 1]) return false;
+  unsigned i = 1;
+  while (i < kNtcRows - 1 && kNtc[i] > ohms) i++;
+  const uint32_t hi = kNtc[i - 1], lo = kNtc[i];
+  *tenths = (kNtcFirstC + kNtcStepC * int32_t(i - 1)) * 10 + int32_t(uint64_t(hi - ohms) * kNtcStepC * 10 / (hi - lo));
+  return true;
+}
+// Gauge units at the reference 10 mOhm sense resistor (DEFAULT_R_FG 100), then x100/R_FG and xCAR_TUNE/1000 as mt6358-gauge.c does:
+// current 381.47 uA a step (FG_CURRENT_OUT, 16-bit signed), average 190.735 uA (FG_IAVG, 28-bit signed), counter 190.735 uAs (FG_CAR,
+// 32-bit signed; Linux drops the low 11 bits). Linux's sign handling is off by one step; plain two's complement here.
+int64_t gaugeScale(int64_t atTenMilliOhm) { return atTenMilliOhm * 100 / kRfg * kCarTune / 1000; }
+
+struct GaugeSample {
+  bool ok = false, avgValid = false, adcOk = false, tempOk = false;
+  uint16_t cur = 0, iavgHi = 0, iavgLo = 0, rawVbat = 0, rawNtc = 0, rawVbif = 0;
+  uint32_t car = 0;
+  int32_t ua = 0, avgUa = 0, temp = 0;      // uA (+ into the battery), 0.1 C
+  int64_t uah = 0;                          // the coulomb counter, uAh
+  uint32_t vbat = 0, ntc = 0, vbif = 0, ohms = 0;      // mV, mV, mV, NTC ohms
+};
 }
 
 // ---- the battery for macOS: upstream's shape (drivers/soc/power/PowerSource.cpp), with our few readings ----
@@ -193,7 +260,7 @@ public:
     return bank->attach(pack) && pack->attach(this);
   }
   void registerPack() { pack->registerService(kIOServiceSynchronous); bank->registerService(kIOServiceSynchronous); }
-  void apply(const Sample &s, uint32_t percent, uint32_t designMah)
+  void apply(const Sample &s, const GaugeSample &g, uint32_t percent, uint32_t designMah)
   {
     setBatteryInstalled(true);
     setExternalConnected(s.power);
@@ -202,11 +269,14 @@ public:
     setAtWarnLevel(false); setAtCriticalLevel(false);      // never: see the top of the file
     setCurrentCapacity(percent); setMaxCapacity(100);
     setVoltage(s.vbat);
-    const int amperage = s.charging ? static_cast<int>(s.ibat) : 0;      // the charger's ADC sees only charge current; the drain is unknown
+    // The gauge sees the battery current both ways (- discharging, as macOS wants it); without it only the charger's charge current.
+    const int instant = g.ok ? g.ua / 1000 : s.charging ? static_cast<int>(s.ibat) : 0;
+    const int amperage = g.ok && g.avgValid ? g.avgUa / 1000 : instant;
+    const int temperature = g.tempOk ? g.temp * 10 : 2500;      // 0.01 C; 25.00 C when the NTC is not read
     setAmperage(amperage);
     setTimeRemaining(0xffff);
-    numberProperty("InstantAmperage", amperage);
-    numberProperty("Temperature", 2500);      // 25.00 C: no battery temperature yet (the NTC is read through the PMIC)
+    numberProperty("InstantAmperage", instant);
+    numberProperty("Temperature", temperature);
     numberProperty("DesignCapacity", designMah);
     numberProperty("AppleRawCurrentCapacity", designMah * percent / 100);
     numberProperty("AppleRawMaxCapacity", designMah);
@@ -237,8 +307,8 @@ public:
       put(data, "Voltage", s.vbat); put(data, "StateOfCharge", percent); put(data, "DesignCapacity", designMah);
       put(data, "FullChargeCapacity", designMah); put(data, "MaxCapacity", designMah); put(data, "RemainingCapacity", designMah * percent / 100);
       put(data, "NominalChargeCapacity", designMah); put(data, "AppleRawCurrentCapacity", designMah * percent / 100);
-      put(data, "AppleRawMaxCapacity", designMah); put(data, "InstantAmperage", amperage, 64); put(data, "AverageCurrent", amperage, 64);
-      put(data, "Temperature", 2500, 64); put(data, "FullyCharged", s.done ? 1 : 0);
+      put(data, "AppleRawMaxCapacity", designMah); put(data, "InstantAmperage", instant, 64); put(data, "AverageCurrent", amperage, 64);
+      put(data, "Temperature", temperature, 64); put(data, "FullyCharged", s.done ? 1 : 0);
       property("BatteryData", data);
       if (pack) { pack->setProperty("BatteryData", data); bank->setProperty("BatteryData", data); }
       data->release();
@@ -256,9 +326,18 @@ class T30Battery : public IOService {
 public:
   bool start(IOService *provider) override;
 private:
-  Area top, infra, wrap, gpio, i2c5, i2c6;
+  Area top, infra, wrap, gpio, i2c5, i2c6, pwrap;
   Area *bus = nullptr;
-  uint8_t level = 0;
+  uint8_t level = 0, gaugeLevel = 0;      // gaugeLevel: t30-battery-gauge, lowered to 1 (read only) when a check or a write fails
+  bool gaugeOk = false;
+  GaugeSample gauge;
+  unsigned pmicErrors = 0, pmicWrites = 0, gaugeFailures = 0;
+  uint32_t cvTarget = 0, cvBack = 0;      // t30-battery-cv, and the voltage put back outside the window (set at the first reading)
+  uint8_t cvHeat = 0;                     // 0 inside Android's window, 1 hot (>= 50 C until < 47 C), 2 cold (< 0 C until >= 6 C)
+  const char *cvWhy = nullptr;            // the last reason logged for the voltage, so that a reason is logged once
+  bool teWanted = false, teDone = false;  // t30-battery-te; termination written and read back
+  unsigned teTries = 0;
+  bool chgEnOff = false;                  // we turned charge enable off (raise after full) and have not seen it on again
   bool fake = false, cvWarned = false, ledOk = false;
   uint8_t ledShown = 0xff;      // 0 off, 1 red, 2 green
   AppleSmartBattery *battery = nullptr;
@@ -277,6 +356,7 @@ private:
   bool adc(Adc channel, uint32_t *raw);
   bool measure(Sample &s);
   void manage(const Sample &s);
+  void termination(const Sample &s);
   void fakeSample(Sample &s, unsigned round);
   void publish(const Sample &s, uint32_t percent);
   uint32_t estimate(const Sample &s);
@@ -284,6 +364,13 @@ private:
   void secondary();
   void ledSetUp();
   void led(const Sample &s);
+  int32_t pmicRead(uint16_t adr);
+  bool pmicWrite(uint16_t adr, uint16_t v);
+  bool pmicIdle();
+  bool auxadc(unsigned channel, uint16_t out, unsigned bits, unsigned averages, uint16_t *raw);
+  void gaugeStart();
+  bool gaugeRead(GaugeSample &g);
+  void gaugeLine(const char *why, const GaugeSample &g);
 };
 OSDefineMetaClassAndStructors(T30Battery, IOService)
 
@@ -360,8 +447,12 @@ bool T30Battery::measure(Sample &s)
   if (adc(IBUS, &raw)) s.ibus = raw * 2500 / 1000;
   if (adc(VSYS, &raw)) s.vsys = raw * 1250 / 1000;
   if (adc(TEMPJC, &raw)) s.die = int32_t(raw) - 56;
-  s.charging = s.power && s.icStat >= 2 && s.icStat <= 6;
-  s.done = s.icStat == 7; s.fault = s.icStat == 8;
+  // IC_STAT (mt6375-charger.c): 2 trickle, 3 pre-charge, 4 fast = charging; 5 end of charge, 6 background, 7 done = the charge has
+  // ended at the charge voltage. The bootloader leaves termination off (CHG_EOC 0x20: TE 0, IEOC 150 mA), so the charger never gets to
+  // 7: it stays at 5 or 6 and tops the battery up at CV (seen 2026-12-21: hours at 5 with 30 mA). Linux reports 5 and 6 as charging
+  // and lets Android's charger service decide "full"; here 5 and 6 count as charged (LED green, FullyCharged, not charging).
+  s.charging = s.power && s.icStat >= 2 && s.icStat <= 4;
+  s.done = s.power && s.icStat >= 5 && s.icStat <= 7; s.fault = s.icStat == 8;
   s.ok = true;
   return true;
 }
@@ -379,7 +470,9 @@ uint32_t T30Battery::estimate(const Sample &s)      // open-circuit voltage = te
   const uint32_t drop = s.charging ? s.ibat * r / 1000 : 0, ocv = s.vbat > drop ? s.vbat - drop : 0;
   const uint32_t now = socFromOcv(ocv, &r) * 16;
   socSmooth = socSmooth ? (socSmooth * 3 + now) / 4 : now;
-  if (s.done) socSmooth = 100 * 16;
+  // Only a charge that ended at Android's own charge voltage for this battery (dtbo fragment 40: battery_cv 4400000 uV) is the
+  // curve's 100 %; ended at the bootloader's 4350 mV the cell is at about 97 %, and the voltage estimate says so.
+  if (s.done && s.cv >= 4400) socSmooth = 100 * 16;
   return (socSmooth + 8) / 16;
 }
 
@@ -392,8 +485,13 @@ void T30Battery::line(const char *why, const Sample &s, uint32_t percent)
   lastLine = microseconds();
 }
 
-void T30Battery::manage(const Sample &s)      // level 2: the input current limit and the charge current, nothing else
+void T30Battery::manage(const Sample &s)      // level 2: input current limit, charge current; charge voltage and termination when asked
 {
+  if (chgEnOff) {      // charge enable back on after a raise after full, whatever else is going on
+    const uint8_t top1 = byte(CHG_TOP1);
+    if (top1 & 1) chgEnOff = false;
+    else { const int rc = write(CHG_TOP1, uint8_t(top1 | 1)); note("BATMANAGE: charge enable was still off: TOP1 %#x -> %#x, rc %d", top1, top1 | 1, rc); }
+  }
   if (!s.power || s.fault) return;
   if (s.cv > 4400) { if (!cvWarned) note("BATMANAGE: charge voltage %u mV is above 4400 mV: nothing is written", s.cv); cvWarned = true; return; }
   uint32_t port = s.port == 13 ? 500 : s.port == 14 ? 1500 : s.port >= 8 ? 1650 : 500;
@@ -413,6 +511,61 @@ void T30Battery::manage(const Sample &s)      // level 2: the input current limi
     const int rc = write(CHG_ICHG, v);
     note("BATMANAGE: charge current %u -> %u mA: ICHG %#x -> %#x, rc %d", s.ichg, ichgMa(v), old, v, rc);
   }
+  if (!cvTarget || !cvBack || cvTarget <= cvBack) { termination(s); return; }
+  // The charge voltage: cvTarget only inside Android's temperature window (see t30-battery-cv at the top), cvBack otherwise.
+  const char *why;
+  if (!gauge.ok || !gauge.tempOk) { why = "no battery temperature"; cvHeat = 0; }
+  else {
+    if (gauge.temp >= 500) cvHeat = 1; else if (cvHeat == 1 && gauge.temp < 470) cvHeat = 0;
+    if (gauge.temp < 0) cvHeat = 2; else if (cvHeat == 2 && gauge.temp >= 60) cvHeat = 0;
+    why = cvHeat == 1 ? "battery 50 C or more (back below 47 C)" : cvHeat == 2 ? "battery below 0 C (back at 6 C)" : "battery inside 0..50 C";
+  }
+  const uint32_t want = !gauge.tempOk || cvHeat ? cvBack : cvTarget;
+  if (cvMv(cvReg(want)) == s.cv) {
+    if (why != cvWhy) note("BATMANAGE: charge voltage stays %u mV (%s)", s.cv, why);
+    cvWhy = why;
+    if (gauge.tempOk) termination(s);      // settled with a temperature: termination may go on now
+    return;
+  }
+  const uint8_t old = byte(CHG_VCHG), v = uint8_t((old & 0x80) | cvReg(want));
+  int rc = -9;      // -9: the register changed under us, written next time
+  const bool restart = cvMv(v) > s.cv && cvMv(v) < s.cv + 100 && s.icStat == 7 && (s.top1 & 1);      // mt6375_chg_set_cv's case
+  uint8_t top1 = 0;
+  if (cvMv(old) == s.cv) {
+    if (restart && (top1 = byte(CHG_TOP1)) == s.top1) {
+      const int off = write(CHG_TOP1, uint8_t(top1 & ~1));
+      if (!off) chgEnOff = true;
+      rc = write(CHG_VCHG, v);
+      if (!off && !write(CHG_TOP1, uint8_t(top1 | 1)) && (byte(CHG_TOP1) & 1)) chgEnOff = false;      // else the next round puts it back
+    } else if (!restart) rc = write(CHG_VCHG, v);
+  }
+  const int32_t at = gauge.temp < 0 ? -gauge.temp : gauge.temp;
+  note("BATMANAGE: charge voltage %u -> %u mV (%s, %s%d.%d C): VCHG %#x -> %#x, rc %d%s", s.cv, cvMv(v), why, gauge.temp < 0 ? "-" : "", at / 10,
+       at % 10, old, v, rc, restart ? (chgEnOff ? "; charge enable NOT back on yet" : "; charge restarted (charge enable off and on)") : "");
+  cvWhy = why;
+}
+
+// Termination as Android's (see t30-battery-te at the top): CHG_EOC = TE on, IEOC 350 mA (bits 7:4 = 6), bits 3:2 as found, EOC_RST (bit 0)
+// never set; VCHG bit 7 (VREC) 0 = 100 mV, its CV bits as found. Only when the readings agree with what was read a moment before.
+void T30Battery::termination(const Sample &s)
+{
+  if (!teWanted) return;
+  if (teDone) {      // still as written? (a charger reset would lose it)
+    uint8_t e = 0;
+    if (read(CHG_EOC, &e) || (e & 0xf2) == 0x62) return;
+    note("BATMANAGE: termination lost (CHG_EOC %#x): written again", e);
+    teDone = false;
+  }
+  const uint8_t eoc = byte(CHG_EOC), wantEoc = uint8_t((eoc & 0x0c) | 6u << 4 | 1u << 1), vchg = byte(CHG_VCHG);
+  if (cvMv(vchg) != s.cv) return;      // a failed read or a change: next round
+  int rcEoc = 0, rcVrec = 0;
+  if (eoc != wantEoc) rcEoc = write(CHG_EOC, wantEoc);
+  if (vchg & 0x80) rcVrec = write(CHG_VCHG, uint8_t(vchg & 0x7f));
+  const uint8_t eocNow = byte(CHG_EOC), vchgNow = byte(CHG_VCHG);
+  teDone = (eocNow & 0xf2) == 0x62 && !(vchgNow & 0x80);
+  if (!teDone && ++teTries > 1 && teTries % 60) return;      // a failure: logged the first time and every 60th
+  note("BATMANAGE: termination as Android: CHG_EOC %#x -> %#x (TE on, IEOC 350 mA), VCHG %#x -> %#x (VREC 100 mV), rc %d %d; %s (charger %s, CV %u mV)",
+       eoc, eocNow, vchg, vchgNow, rcEoc, rcVrec, teDone ? "on" : "NOT confirmed, again next round", kIcStat[s.icStat & 0xf], s.cv);
 }
 
 void T30Battery::publish(const Sample &s, uint32_t percent)
@@ -422,7 +575,7 @@ void T30Battery::publish(const Sample &s, uint32_t percent)
   if (!battery) {
     AppleSmartBattery *b = OSTypeAlloc(AppleSmartBattery);
     if (!b || !b->init() || !b->makePack() || !b->attach(this)) { OSSafeReleaseNULL(b); note("battery for macOS: NOT made"); return; }
-    b->apply(s, percent, design);
+    b->apply(s, gauge, percent, design);
     b->registerPack();
     b->updateStatus();
     b->registerService();
@@ -430,7 +583,7 @@ void T30Battery::publish(const Sample &s, uint32_t percent)
     note("battery for macOS published (AppleSmartBattery, IOPMPowerSource, design %u mAh)", design);
     return;
   }
-  battery->apply(s, percent, design);
+  battery->apply(s, gauge, percent, design);
   battery->updateStatus();
 }
 
@@ -486,9 +639,161 @@ void T30Battery::led(const Sample &s)
     gpio.write(0x100 + kLedBank + 8, (red | green | blue) & ~on);
     if (on) gpio.write(0x100 + kLedBank + 4, on);
   }
-  note("charge LED: %s (power-ready %u, CC %s rp %u, charger %s)", want == 1 ? "red (charging)" : want == 2 ? "green (done)" : "off", s.power,
+  note("charge LED: %s (power-ready %u, CC %s rp %u, charger %s)", want == 1 ? "red (charging)" : want == 2 ? "green (charge ended)" : "off", s.power,
        s.ccKnown ? "read" : "not answering", s.rp, kIcStat[s.icStat & 0xf]);
   ledShown = want;
+}
+
+// ---- the fuel gauge, through the PMIC wrapper. MT6789's is an ARB wrapper with one software channel (mtk-pmic-wrap.c, mt6789_regs):
+// 0x880 command (the address; bit 29 = write), 0x884 write data, 0x894 read data, 0x8a4 valid-clear, 0x8a8 state (FSM in bits 3:1:
+// 0 idle, 6 read data waiting for valid-clear; bit 15 once the bootloader has set the wrapper up). T30Gpu reads the same way. ----
+bool T30Battery::pmicIdle()
+{
+  for (int t = 0; (pwrap.read(0x8a8) >> 1 & 7) != 0; t++) {
+    if (t > 1000) { if ((pwrap.read(0x8a8) >> 1 & 7) == 6) pwrap.write(0x8a4, 1); pmicErrors++; return false; }
+    IODelay(10);
+  }
+  return true;
+}
+
+int32_t T30Battery::pmicRead(uint16_t adr)      // pwrap_read16; -1 on time out
+{
+  if (!pmicIdle()) return -1;
+  pwrap.write(0x880, adr);
+  for (int t = 0; (pwrap.read(0x8a8) >> 1 & 7) != 6; t++) { if (t > 1000) { pmicErrors++; return -1; } IODelay(10); }
+  const int32_t v = int32_t(pwrap.read(0x894) & 0xffff);
+  pwrap.write(0x8a4, 1);
+  return v;
+}
+
+// pwrap_write16, for two registers and these values only: the gauge's read latch (FGADC_CON1 = SW_READ_PRE or SW_CLEAR or neither, with
+// the status bit as read back, as mt6358-gauge.c writes it) and one AUXADC conversion request. Anything else is refused and ends the writes.
+bool T30Battery::pmicWrite(uint16_t adr, uint16_t v)
+{
+  const uint16_t c = uint16_t(v & ~kLatched);
+  const bool allowed = gaugeLevel >= 2 && ((adr == FG_CON1 && (c == 0 || c == kLatchRead || c == kLatchClear)) ||
+                                           (adr == AUX_RQST0 && (v == 1u << 0 || v == 1u << 3 || v == 1u << 11)));
+  if (!allowed) { note("GAUGE: write %#x to PMIC %#x refused: read only from now", v, adr); gaugeLevel = 1; return false; }
+  if (!pmicIdle()) return false;
+  pwrap.write(0x884, v);
+  pwrap.write(0x880, 1u << 29 | adr);
+  pmicWrites++;
+  return pmicIdle();
+}
+
+bool T30Battery::auxadc(unsigned channel, uint16_t out, unsigned bits, unsigned averages, uint16_t *raw)      // get_auxadc_out (mt635x-auxadc.c)
+{
+  if (!pmicWrite(AUX_RQST0, uint16_t(1u << channel))) return false;
+  IODelay(averages * 10);
+  for (unsigned t = 0; t <= 320; t++) {      // every 100 us, 32 ms at most
+    const int32_t v = pmicRead(out);
+    if (v < 0) return false;
+    if (v & 0x8000) { *raw = uint16_t(v & ((1 << bits) - 1)); return true; }
+    IODelay(100);
+  }
+  return false;
+}
+
+bool T30Battery::gaugeRead(GaugeSample &g)
+{
+  g = GaugeSample();
+  if (!gaugeOk) return false;
+  int32_t cur = -1, car0 = -1, car1 = -1, iavg0 = -1, iavg1 = -1;
+  bool latched = false;
+  if (gaugeLevel >= 2 && pmicWrite(FG_CON1, kLatchRead)) {      // pre_gauge_update
+    int32_t c = -1;
+    for (int t = 0; t < 1000; t++) { c = pmicRead(FG_CON1); if (c < 0 || c & kLatched) break; IODelay(5); }
+    latched = c >= 0 && (c & kLatched);
+  }
+  if (gaugeLevel < 2 || latched) {
+    cur = pmicRead(FG_CUR); car0 = pmicRead(FG_CAR0); car1 = pmicRead(FG_CAR1); iavg0 = pmicRead(FG_IAVG0); iavg1 = pmicRead(FG_IAVG1);
+  }
+  if (gaugeLevel >= 2) {      // post_gauge_update, also after a latch that did not come
+    int32_t c = pmicRead(FG_CON1);
+    if (c >= 0 && pmicWrite(FG_CON1, uint16_t((c & ~(kLatchRead | kLatchClear)) | kLatchClear))) {
+      for (int t = 0; t < 1000; t++) { c = pmicRead(FG_CON1); if (c < 0 || !(c & kLatched)) break; IODelay(5); }
+      c = pmicRead(FG_CON1);
+      if (c >= 0) pmicWrite(FG_CON1, uint16_t(c & ~kLatchClear));
+    }
+  }
+  if (cur < 0 || car0 < 0 || car1 < 0 || iavg0 < 0 || iavg1 < 0) return false;
+  g.cur = uint16_t(cur); g.car = uint32_t(car1) << 16 | uint32_t(car0); g.iavgHi = uint16_t(iavg1); g.iavgLo = uint16_t(iavg0);
+  g.ua = int32_t(gaugeScale(int64_t(int16_t(g.cur)) * 381470) / 1000);                // nA -> uA
+  g.uah = gaugeScale(int64_t(int32_t(g.car)) * 190735 / 3600) / 1000;                  // nAs -> nAh -> uAh
+  int32_t iavg = int32_t((uint32_t(g.iavgHi) & 0xfff) << 16 | g.iavgLo);
+  if (iavg & (1 << 27)) iavg -= 1 << 28;
+  g.avgValid = g.iavgHi & 0x8000;
+  g.avgUa = int32_t(gaugeScale(int64_t(iavg) * 190735) / 1000);
+  if (gaugeLevel >= 2) {      // battery voltage (15 bits, x3), the NTC and VBIF28 (12 bits, x2), of 1800 mV; averaging as mt6366.dtsi
+    uint16_t a = 0, n = 0, b = 0;
+    if (auxadc(0, AUX_BATADC, 15, 128, &a) && auxadc(3, AUX_BATTEMP, 12, 8, &n) && auxadc(11, AUX_VBIF, 12, 8, &b)) {
+      g.adcOk = true; g.rawVbat = a; g.rawNtc = n; g.rawVbif = b;
+      g.vbat = a * 3u * 1800 / 32768; g.ntc = n * 2u * 1800 / 4096; g.vbif = b * 2u * 1800 / 4096;
+      if (g.vbif >= 2600 && g.vbif <= 3000 && n > 0 && n + 20u < b) {      // VBIF28 on, NTC neither shorted nor open
+        g.ohms = uint32_t(24000ull * n / (b - n));
+        g.tempOk = ntcTenths(g.ohms, &g.temp);
+      }
+    }
+  }
+  g.ok = true;
+  return true;
+}
+
+namespace {
+const char *milli(char *b, size_t n, int64_t micro)      // micro units as "+1234.5" (milli units, one decimal)
+{
+  const int64_t tenths = (micro < 0 ? micro - 50 : micro + 50) / 100, a = tenths < 0 ? -tenths : tenths;
+  snprintf(b, n, "%c%lld.%lld", tenths < 0 ? '-' : '+', static_cast<long long>(a / 10), static_cast<long long>(a % 10));
+  return b;
+}
+}
+
+void T30Battery::gaugeLine(const char *why, const GaugeSample &g)
+{
+  char i[16], a[16], q[20], t[12];
+  const int32_t at = g.temp < 0 ? -g.temp : g.temp;
+  if (g.tempOk) snprintf(t, sizeof(t), "%s%d.%d", g.temp < 0 ? "-" : "", at / 10, at % 10); else snprintf(t, sizeof(t), "?");
+  note("T30GAUGE| %s: current %s mA, average %s mA%s, counter %s mAh; battery %u mV, NTC %u of %u mV = %s C; raw CUR %#x CAR %#x IAVG %#x:%04x "
+       "ADC %#x %#x %#x", why, milli(i, sizeof(i), g.ua), milli(a, sizeof(a), g.avgUa), g.avgValid ? "" : " (not valid)", milli(q, sizeof(q), g.uah),
+       g.vbat, g.ntc, g.vbif, t, g.cur, g.car, g.iavgHi, g.iavgLo, g.rawVbat, g.rawNtc, g.rawVbif);
+}
+
+void T30Battery::gaugeStart()
+{
+  if (!gaugeLevel) return;
+  if (OSDictionary *m = IOService::serviceMatching("T30Gpu")) {      // T30Gpu reads the PMIC at its start, on the same software channel
+    IOService *gpu = IOService::waitForMatchingService(m, 60000000000ull);
+    note("GAUGE: %s", gpu ? "T30Gpu has started (its PMIC reads are done)" : "no T30Gpu after 60 s: going on");
+    OSSafeReleaseNULL(gpu);
+    m->release();
+  }
+  const uint32_t st = pwrap.read(0x8a8);
+  if (!(st & 0x8000)) { note("GAUGE: PMIC wrapper not set up by the bootloader (0x8A8 %#x): no gauge", st); gaugeLevel = 0; return; }
+  const int32_t sw = pmicRead(PMIC_SWCID), hw = pmicRead(PMIC_HWCID), con0 = pmicRead(FG_CON0), con1 = pmicRead(FG_CON1), rst = pmicRead(FG_RST_CON0),
+                car0 = pmicRead(FG_CAR0), car1 = pmicRead(FG_CAR1), cur = pmicRead(FG_CUR), cic2 = pmicRead(FG_CIC2), iavg0 = pmicRead(FG_IAVG0),
+                iavg1 = pmicRead(FG_IAVG1), nter0 = pmicRead(FG_NTER0), nter1 = pmicRead(FG_NTER1), offset = pmicRead(FG_OFFSET),
+                info = pmicRead(FG_SYSINFO), baton = pmicRead(BATON_MON0), ldo = pmicRead(LDO_VBIF28), a0 = pmicRead(AUX_BATADC),
+                a3 = pmicRead(AUX_BATTEMP), a11 = pmicRead(AUX_VBIF), rq = pmicRead(AUX_RQST0);
+  note("GAUGE: PMIC SWCID %#x HWCID %#x; FGADC CON0 %#x CON1 %#x RST_CON0 %#x; CAR %#x:%04x CUR %#x CIC2 %#x IAVG %#x:%04x NTER %#x:%04x", sw, hw,
+       con0, con1, rst, car1, car0, cur, cic2, iavg1, iavg0, nter1, nter0);
+  note("GAUGE: OFFSET %#x SYSTEM_INFO %#x BATON_MON0 %#x LDO_VBIF28 %#x; AUXADC as left: BATADC %#x BAT_TEMP %#x VBIF %#x (bit 15 = done), "
+       "RQST0 %#x; wrapper errors %u", offset, info, baton, ldo, a0, a3, a11, rq, pmicErrors);
+  if (a0 >= 0 && a3 >= 0 && a11 >= 0)
+    note("GAUGE: as left: battery %u mV, NTC %u of %u mV", (a0 & 0x7fff) * 3u * 1800 / 32768, (a3 & 0xfff) * 2u * 1800 / 4096, (a11 & 0xfff) * 2u * 1800 / 4096);
+  if (sw < 0 || (sw >> 8 & 0xff) != 0x66) { note("GAUGETEST: FAILED, not an MT6366 (SWCID %#x): no gauge", sw); gaugeLevel = 0; return; }
+  gaugeOk = true;
+  if (gaugeLevel >= 2) {
+    const char *why = con1 < 0 ? "FGADC_CON1 not read" : (con1 & ~(kLatched | kLatchRead | kLatchClear)) ? "FGADC_CON1 has other bits set" : nullptr;
+    if (why) { note("GAUGE: no writes (%s): read only", why); gaugeLevel = 1; }
+  }
+  note("GAUGE: %s", gaugeLevel >= 2 ? "latched reads and conversions (t30-battery-gauge=2)" : "read only (t30-battery-gauge=1)");
+  GaugeSample g;
+  if (!gaugeRead(g)) { note("GAUGETEST: FAILED, gauge not read (%u wrapper errors, %u writes)", pmicErrors, pmicWrites); return; }
+  gauge = g;
+  gaugeLine("start", g);
+  char i[16];
+  note("GAUGETEST: PASSED, current %s mA, battery %u mV, temperature %s (%u PMIC writes, %u wrapper errors)", milli(i, sizeof(i), g.ua), g.vbat,
+       g.tempOk ? "read" : "not read", pmicWrites, pmicErrors);
 }
 
 void T30Battery::run()
@@ -527,11 +832,15 @@ void T30Battery::run()
   uint32_t p = estimate(s);
   line("start", s, p);
   note("BATTEST: PASSED, MT6375 read, battery %u mV", s.vbat);
+  cvBack = s.cv >= 4400 ? 4350 : s.cv;      // a voltage already raised (by an earlier start) goes back to the bootloader's 4350
+  if (level >= 2 && cvTarget) note("charge voltage: %u mV found; %u mV inside Android's 0..50 C window (battery NTC through the gauge), %u mV outside",
+                                   s.cv, cvTarget, cvBack);
   if (level >= 2) { manage(s); measure(s); p = estimate(s); line("after manage", s, p); }
   ledSetUp();
   led(s);
   publish(s, p);
   last = s;
+  gaugeStart();
   for (unsigned failures = 0;;) {
     IOSleep(period);
     if (!measure(s)) {
@@ -542,13 +851,15 @@ void T30Battery::run()
       continue;
     }
     failures = 0;
+    if (gaugeOk && !gaugeRead(gauge) && (++gaugeFailures == 1 || gaugeFailures % 60 == 0))      // before manage(): it needs the temperature
+      note("GAUGE: reading failed %u times (%u wrapper errors)", gaugeFailures, pmicErrors);
     if (level >= 2) manage(s);
     p = estimate(s);
     const bool changed = s.power != last.power || s.icStat != last.icStat || s.port != last.port || s.rp != last.rp || s.aicr != last.aicr ||
                          s.ichg != last.ichg;
     led(s);
-    if (changed) line("change", s, p);
-    else if (microseconds() - lastLine > 60000000) line("minute", s, p);
+    const char *why = changed ? "change" : microseconds() - lastLine > 60000000 ? "minute" : nullptr;
+    if (why) { line(why, s, p); if (gauge.ok) gaugeLine(why, gauge); }
     publish(s, p);
     last = s;
   }
@@ -558,7 +869,12 @@ bool T30Battery::start(IOService *provider)
 {
   fake = number("t30-battery-fake", 0);
   level = uint8_t(number("t30-battery", 0));
+  gaugeLevel = fake ? 0 : uint8_t(number("t30-battery-gauge", 0) > 2 ? 2 : number("t30-battery-gauge", 0));
+  cvTarget = number("t30-battery-cv", 0) > 4400 ? 4400 : number("t30-battery-cv", 0);
+  teWanted = number("t30-battery-te", 0) == 1;
+  if (cvTarget && cvTarget < 4000) cvTarget = 0;
   if ((!fake && !level) || !IOService::start(provider)) return false;
+  if (gaugeLevel && !pwrap.open(0x10026000, 0x1000)) { note("GAUGE: cannot map the PMIC wrapper: no gauge"); gaugeLevel = 0; }
   if (!fake && (!top.open(0x10000000, 0x1000) || !infra.open(0x10001000, 0x1000) || !wrap.open(0x1101b000, 0x1000) || !gpio.open(0x10005000, 0x1000) ||
                 !i2c5.open(0x11017000, 0x1000) || !i2c6.open(0x1101a000, 0x1000))) { note("no memory"); return false; }
   registerService();

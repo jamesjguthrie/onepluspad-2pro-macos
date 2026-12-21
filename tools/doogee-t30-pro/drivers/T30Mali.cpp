@@ -13,6 +13,8 @@
 //     fault or a 2 s timeout fails the chain and resets the GPU (soft reset, cores on again, all slots unbound)
 //   - power stays on (no runtime power management yet); heap BOs are backed in full (no grow on fault yet)
 // t30-gpu=6 also runs a self-test through the same calls the user client makes (GPUTEST lines).
+// t30-metal=1 also publishes the Metal accelerator (AGXAccelerator below): the service Metal's discovery looks for, naming the Metal
+// plugin bundle (T30MaliMetal.bundle in /Library/GPUBundles) whose device runs Metal on PanVK through this driver's user client.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
@@ -25,6 +27,8 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include "T30MaliABI.h"
+
+extern "C" void proc_selfname(char *buf, int size);
 
 extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 
@@ -68,7 +72,7 @@ constexpr uint64_t kTimeoutNs = 2000000000ull;
 // GPU registers (panfrost_regs.h)
 enum : uint32_t {
   GPU_IRQ_RAWSTAT = 0x20, GPU_IRQ_CLEAR = 0x24, GPU_IRQ_MASK = 0x28, GPU_IRQ_STATUS = 0x2c, GPU_COMMAND = 0x30, GPU_STATUS = 0x34,
-  GPU_FAULT_STATUS = 0x3c, GPU_FAULT_ADDRESS_LO = 0x40, GPU_TIMESTAMP_LO = 0x98, GPU_TIMESTAMP_HI = 0x9c,
+  GPU_FAULT_STATUS = 0x3c, GPU_FAULT_ADDRESS_LO = 0x40, GPU_TIMESTAMP_OFFSET_LO = 0x88, GPU_CYCLE_COUNT_LO = 0x90, GPU_TIMESTAMP_LO = 0x98,
   JOB_INT_CLEAR = 0x1004, JOB_INT_MASK = 0x1008, JOB_INT_STAT = 0x100c,
   MMU_INT_CLEAR = 0x2004, MMU_INT_MASK = 0x2008, MMU_INT_STAT = 0x200c,
 };
@@ -93,6 +97,24 @@ uint64_t memattr()
 }
 constexpr uint64_t kTranscfg = (2ull << 24) | (1ull << 30) | 6 | ((55ull - 48) << 6);      // PTW WB, PTW_RA, AARCH64_4K, INA_BITS
 
+// Clean and invalidate the CPU data cache over [p, p + bytes), to the point of coherency. XNU's kIOMemoryIncoherentIOFlush is
+// a DSB alone on every Apple arm64 platform (__ARM_COHERENT_IO__, pexpert apple_arm64_common.h), but this Mali does not snoop the
+// CPU caches: the VM zero-fills fresh pages through the kernel's cached physical map, and those dirty zero lines would land in
+// memory whenever they are evicted, over what the GPU or a write-combined mapping wrote since (PanVK on the tablet: 64-byte runs
+// of zeros in a buffer the CPU had just written, a zeroed job descriptor -> GPU read at address 0). Maintenance by VA acts on the
+// physical lines whatever the alias and memory type of the VA used, so any kernel mapping of the pages will do.
+void cleanInvalidate(const volatile void *p, size_t bytes)
+{
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 0xf);      // DminLine: the smallest data cache line
+  uintptr_t a = uintptr_t(p) & ~(line - 1);
+  const uintptr_t end = uintptr_t(p) + bytes;
+  __asm__ volatile("dsb sy" ::: "memory");
+  for (; a < end; a += line) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
 // One 4 KiB page-table page and the software tree beside it
 struct Table {
   volatile uint64_t *hw;
@@ -110,6 +132,7 @@ Table *newTable()
   t->hw = static_cast<volatile uint64_t *>(t->md->getBytesNoCopy());
   t->pa = t->md->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
   for (unsigned i = 0; i < 512; i++) t->hw[i] = 0;
+  cleanInvalidate(t->hw, 4096);      // the allocator's zero fill may sit dirty in the cache, over entries written later
   return t;
 }
 void freeTable(Table *t)
@@ -122,6 +145,7 @@ void freeTable(Table *t)
 }  // namespace
 
 class T30Mali;
+class AGXAccelerator;
 
 // A GPU address space: page tables, a GPU address allocator, its AS slot while it has one
 class T30MaliVm : public OSObject {
@@ -209,6 +233,7 @@ public:
   Job *ring = nullptr;      // kRing entries
   uint64_t nextFence = 1, lruClock = 0, resets = 0;
   uint64_t running[kSlots] = {};
+  bool counting = false;      // GPU_STATUS CYCLE_COUNT_ACTIVE seen after the last CYCLE_COUNT_START
 
   // interrupts
   static void gpuLine(void *c);
@@ -230,8 +255,12 @@ public:
   void finish(unsigned slot, bool ok);
   void reset(const char *why);
   bool powerOn();
+  uint64_t counter(uint32_t lo);      // a 64-bit GPU counter (LO, HI = LO + 4) read high, low, high
   void contextClosed(T30MaliContext *ctx);
   void armTimer();
+  // Metal
+  AGXAccelerator *accelerator = nullptr;
+  void publishAccelerator();
   // self-test
   void selfTest();
   template <typename F> IOReturn gated(F f)
@@ -241,8 +270,8 @@ public:
 };
 OSDefineMetaClassAndStructors(T30Mali, IOService)
 
-class T30MaliClient : public IOUserClient {
-  OSDeclareDefaultStructors(T30MaliClient)
+class AGXDeviceUserClient : public IOUserClient {
+  OSDeclareDefaultStructors(AGXDeviceUserClient)
 public:
   T30Mali *dev = nullptr;
   T30MaliContext *ctx = nullptr;
@@ -253,7 +282,32 @@ public:
   IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
   static IOReturn method(OSObject *target, void *reference, IOExternalMethodArguments *args);
 };
-OSDefineMetaClassAndStructors(T30MaliClient, IOUserClient)
+OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
+
+// The Metal accelerator. Metal's discovery (MTLIOAccelServiceGlobalContext) watches IOServiceMatching("IOAccelerator") and reads
+// MetalPluginName and MetalPluginClassName; IOGPU's +[IOGPUMetalDevice registerAcceleratorService:] then loads <MetalPluginName>.bundle
+// from /Library/GPUBundles or /System/Library/Extensions and makes the device with MetalPluginClassName (the strings are in our
+// 26C5035r shared cache; upstream 0.13.0's macOS path, drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp, works the same way). Apple's
+// IOAccelerator lives in IOGraphicsFamily, which is not in our collection: the base here is our own, an IOService with nothing added,
+// under the name the discovery matches. The class is named after Apple's accelerator as upstream's is, so sandbox profiles that name
+// the class accept opens of it; no Apple device identity is claimed (no AGX properties). Opens of type 0 get an ordinary T30Mali
+// connection; other types are refused. Reads of the two plugin keys are logged per process (the first 40), to see who looks.
+// The user client class is named AGXDeviceUserClient too (upstream's is): sandboxed clients, WindowServer among them, may open only
+// the user client classes their profiles name, and the system's profiles name that one (metal1 on the tablet: WindowServer loaded the
+// plugin, PanVK found no GPU there while it found it as the same user outside WindowServer, and no T30Mali connection was made).
+class IOAccelerator : public IOService {
+  OSDeclareDefaultStructors(IOAccelerator)
+};
+OSDefineMetaClassAndStructors(IOAccelerator, IOService)
+
+class AGXAccelerator : public IOAccelerator {
+  OSDeclareDefaultStructors(AGXAccelerator)
+public:
+  IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+  using IOService::copyProperty;
+  OSObject *copyProperty(const OSSymbol *key) const override;
+};
+OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
 // ---------------------------------------------------------------------------------------------------------------- address spaces
 
@@ -543,39 +597,46 @@ int T30Mali::fenceState(uint64_t fence)
 
 void T30Mali::schedule()
 {
-  for (unsigned s = 0; s < kSlots; s++) {
-    while (!running[s]) {
-      Job *pick = nullptr;
-      const uint64_t first = nextFence > kRing ? nextFence - kRing : 1;
-      for (uint64_t f = first; f < nextFence; f++) {
-        Job &j = ring[f % kRing];
-        if (j.fence == f && j.state == Queued && j.slot == s) { pick = &j; break; }
-      }
-      if (!pick) break;
-      bool ready = true, dependencyFailed = false;
-      for (unsigned w = 0; w < pick->waitCount; w++) {
-        const int st = fenceState(pick->waits[w]);
-        if (st == Queued || st == Running) ready = false;
-        if (st == Failed) dependencyFailed = true;
-      }
-      if (dependencyFailed) {      // drm_sched: a job whose dependency failed is not run
+  // Failing a chain whose dependency failed can settle a chain of the other slot, which this pass may have looked at
+  // already (a fragment chain waiting for the vertex chain failed here): pass again until nothing changes, or that
+  // chain would stay queued with nothing left to call us.
+  for (bool again = true; again;) {
+    again = false;
+    for (unsigned s = 0; s < kSlots; s++) {
+      while (!running[s]) {
+        Job *pick = nullptr;
+        const uint64_t first = nextFence > kRing ? nextFence - kRing : 1;
+        for (uint64_t f = first; f < nextFence; f++) {
+          Job &j = ring[f % kRing];
+          if (j.fence == f && j.state == Queued && j.slot == s) { pick = &j; break; }
+        }
+        if (!pick) break;
+        bool ready = true, dependencyFailed = false;
+        for (unsigned w = 0; w < pick->waitCount; w++) {
+          const int st = fenceState(pick->waits[w]);
+          if (st == Queued || st == Running) ready = false;
+          if (st == Failed) dependencyFailed = true;
+        }
+        if (dependencyFailed) {      // drm_sched: a job whose dependency failed is not run
+          running[s] = pick->fence;
+          finish(s, false);
+          again = true;
+          continue;
+        }
+        if (!ready) break;
+        if (!acquire(pick->vm)) break;      // every slot busy with running chains: the next completion schedules again
+        pick->vm->active++;
+        // panfrost_job_hw_submit: address space, thread priority 8, clean+invalidate before and after
+        const uint32_t cfg = uint32_t(pick->vm->slot) | (8u << 16) | (3u << 8) | (3u << 12);
+        regs.write(js(s, 0x40), uint32_t(pick->jc)); regs.write(js(s, 0x44), uint32_t(pick->jc >> 32));
+        regs.write(js(s, 0x50), uint32_t(params.shader_present)); regs.write(js(s, 0x54), uint32_t(params.shader_present >> 32));
+        regs.write(js(s, 0x58), cfg);
+        absolutetime_to_nanoseconds(mach_absolute_time(), &pick->started);
+        pick->state = Running;
         running[s] = pick->fence;
-        finish(s, false);
-        continue;
+        regs.write(js(s, 0x60), 1);      // START
+        armTimer();
       }
-      if (!ready) break;
-      if (!acquire(pick->vm)) break;      // every slot busy with running chains: the next completion schedules again
-      pick->vm->active++;
-      // panfrost_job_hw_submit: address space, thread priority 8, clean+invalidate before and after
-      const uint32_t cfg = uint32_t(pick->vm->slot) | (8u << 16) | (3u << 8) | (3u << 12);
-      regs.write(js(s, 0x40), uint32_t(pick->jc)); regs.write(js(s, 0x44), uint32_t(pick->jc >> 32));
-      regs.write(js(s, 0x50), uint32_t(params.shader_present)); regs.write(js(s, 0x54), uint32_t(params.shader_present >> 32));
-      regs.write(js(s, 0x58), cfg);
-      absolutetime_to_nanoseconds(mach_absolute_time(), &pick->started);
-      pick->state = Running;
-      running[s] = pick->fence;
-      regs.write(js(s, 0x60), 1);      // START
-      armTimer();
     }
   }
 }
@@ -607,12 +668,24 @@ bool T30Mali::powerOn()      // panfrost_gpu_soft_reset + panfrost_gpu_power_on
     regs.write(p[1], present);
     if (!regs.wait(p[0] + 0x40, present, present, 20000)) { note("power on of %#x did not complete", p[0]); return false; }
   }
-  regs.write(GPU_COMMAND, 5);      // CYCLE_COUNT_START: GPU_TIMESTAMP counts
+  regs.write(GPU_COMMAND, 5);      // CYCLE_COUNT_START: GPU_TIMESTAMP and GPU_CYCLE_COUNT count
+  // kbase (kbase_backend_get_gpu_time) waits for CYCLE_COUNT_ACTIVE before it reads TIMESTAMP; GPU_TIMESTAMP itself is the SoC's
+  // system counter only once T30Gpu has set MFGCFG+0x130 (t30-gpu-ts)
+  const bool was = counting;
+  counting = regs.wait(GPU_STATUS, 1u << 6, 1u << 6, 10000);
+  if (!counting && (was || !resets)) note("CYCLE_COUNT_START: the counters did not start in 10 ms (GPU_STATUS %#x)", regs.read(GPU_STATUS));
   regs.write(GPU_IRQ_CLEAR, 0xffffffff); regs.write(JOB_INT_CLEAR, 0xffffffff); regs.write(MMU_INT_CLEAR, 0xffffffff);
   regs.write(GPU_IRQ_MASK, 1u | (1u << 7));      // GPU_FAULT, MULTIPLE_GPU_FAULTS
   regs.write(JOB_INT_MASK, 0x00030003u);      // done and failed of slots 0 and 1
   regs.write(MMU_INT_MASK, 0x00ff00ffu);
   return true;
+}
+
+uint64_t T30Mali::counter(uint32_t lo)
+{
+  uint32_t hi, low;
+  do { hi = regs.read(lo + 4); low = regs.read(lo); } while (hi != regs.read(lo + 4));
+  return uint64_t(hi) << 32 | low;
 }
 
 void T30Mali::reset(const char *why)
@@ -690,10 +763,21 @@ IOReturn T30MaliContext::boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCr
   if (rc != kIOReturnSuccess) { OSSafeReleaseNULL(bo->mem); bo->release(); return rc; }
   // The VM zero-fills fresh pages through the kernel's cached physical map; the GPU and our write-combined mappings bypass the
   // cache, so those dirty zero lines would land in memory whenever they are evicted, over what the GPU or the CPU wrote since
-  // (mali1/mali2 self-test 1: right data at completion, zeros a moment later at each BO's start). Clean and invalidate once here,
-  // as Linux's dma mapping does for panfrost.
-  rc = bo->mem->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
-  if (rc != kIOReturnSuccess) { bo->mem->complete(); OSSafeReleaseNULL(bo->mem); bo->release(); return rc; }
+  // (mali1/mali2 self-test 1: right data at completion, zeros a moment later at each BO's start; PanVK: zeros in buffers and
+  // descriptors). Clean and invalidate once here, as Linux's dma mapping does for panfrost; by hand, through the buffer's kernel
+  // address, as performOperation(kIOMemoryIncoherentIOFlush) does nothing on this kernel (see cleanInvalidate). The pageable
+  // buffer has no kernel address of its own (getBytesNoCopy() is null): kernel mappings for the duration, 2 MiB at a time (one
+  // of a whole 128 MiB pool was refused).
+  for (uint64_t off = 0; off < bytes; off += 2u << 20) {
+    const uint64_t n = bytes - off < (2u << 20) ? bytes - off : (2u << 20);
+    IOMemoryMap *km = bo->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere, off, n);
+    if (!km) {
+      IOLog("T30Mali: boCreate: no kernel window at %llu of %llu bytes for the cache clean\n", off, bytes);
+      bo->mem->complete(); OSSafeReleaseNULL(bo->mem); bo->release(); return kIOReturnNoMemory;
+    }
+    cleanInvalidate(reinterpret_cast<const void *>(km->getVirtualAddress()), n);
+    km->release();
+  }
   const bool exec = !(flags & T30MaliBoNoExec);
   if (!vm->reserve(bytes, exec, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
   bo->mapped = true;
@@ -834,8 +918,14 @@ bool T30Mali::start(IOService *provider)
   if (!up) { note("GPU did not come up: not started"); return false; }
   note("started: GPU_ID %#x, shader cores %#llx, MMU_FEATURES %#x, JS_FEATURES %#x %#x %#x, timestamp %llu Hz", p.gpu_id, p.shader_present,
        p.mmu_features, p.js_features[0], p.js_features[1], p.js_features[2], p.timestamp_frequency);
-  setProperty("IOUserClientClass", "T30MaliClient");
+  setProperty("IOUserClientClass", "AGXDeviceUserClient");
+  // Our kernel carries upstream's native_sandbox_grant (IOUserClient.cpp, is_io_service_open_extended): the one process named by the
+  // opened service's NativeSandboxGrantProcess gets its user client without the sandbox's verdict. WindowServer's profile names no
+  // class of ours (metal1/metal2 on the tablet: "IOUC T30MaliClient / AGXDeviceUserClient failed MACF" on every open), so PanVK there
+  // found no GPU. PanVK (t30drm) opens this service; the accelerator carries the same grant (upstream's place for it).
+  if (number("t30-metal", 0)) setProperty("NativeSandboxGrantProcess", "WindowServer");
   registerService();
+  if (number("t30-metal", 0)) publishAccelerator();
   if (number("t30-gpu", 0) >= 6 && number("t30-mali-test", 1)) selfTest();
   return true;
 }
@@ -843,7 +933,7 @@ bool T30Mali::start(IOService *provider)
 IOReturn T30Mali::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
 {
   if (type != 0) return kIOReturnBadArgument;
-  T30MaliClient *c = new T30MaliClient;
+  AGXDeviceUserClient *c = new AGXDeviceUserClient;
   if (!c || !c->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(c); return kIOReturnNoMemory; }
   if (!c->attach(this)) { c->release(); return kIOReturnError; }
   if (!c->start(this)) { c->detach(this); c->release(); return kIOReturnError; }
@@ -851,9 +941,54 @@ IOReturn T30Mali::newUserClient(task_t owningTask, void *securityID, UInt32 type
   return kIOReturnSuccess;
 }
 
+// ---------------------------------------------------------------------------------------------------------------- Metal accelerator
+
+void T30Mali::publishAccelerator()
+{
+  AGXAccelerator *a = new AGXAccelerator;
+  if (!a || !a->init()) { OSSafeReleaseNULL(a); note("Metal accelerator: no memory: not published"); return; }
+  a->setProperty("MetalPluginName", "T30MaliMetal");
+  a->setProperty("MetalPluginClassName", "T30MaliMetalDevice");
+  a->setProperty("IOUserClientClass", "AGXDeviceUserClient");
+  a->setProperty("NativeSandboxGrantProcess", "WindowServer");
+  if (!a->attach(this)) { a->release(); note("Metal accelerator: attach failed: not published"); return; }
+  if (!a->start(this)) { a->detach(this); a->release(); note("Metal accelerator: start failed: not published"); return; }
+  a->registerService();
+  accelerator = a;      // the reference from new stays with the driver
+  note("Metal accelerator published: AGXAccelerator (IOAccelerator), MetalPluginName T30MaliMetal, MetalPluginClassName T30MaliMetalDevice");
+}
+
+IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
+{
+  T30Mali *dev = OSDynamicCast(T30Mali, getProvider());
+  static unsigned refused;
+  if (!dev || type != 0) {
+    if (__atomic_fetch_add(&refused, 1u, __ATOMIC_RELAXED) < 20) {
+      char who[32] = {};
+      proc_selfname(who, sizeof(who));
+      IOLog("T30Mali: Metal accelerator: open of type %#x by %s refused\n", unsigned(type), who);
+    }
+    return kIOReturnUnsupported;
+  }
+  return dev->newUserClient(owningTask, securityID, type, handler);
+}
+
+OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
+{
+  OSObject *value = IOService::copyProperty(key);
+  static unsigned logged;
+  if (key && (key->isEqualTo("MetalPluginName") || key->isEqualTo("MetalPluginClassName")) &&
+      __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 40) {
+    char who[32] = {};
+    proc_selfname(who, sizeof(who));
+    IOLog("T30Mali: Metal accelerator: %s read %s\n", who, key->getCStringNoCopy());
+  }
+  return value;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- the user client
 
-bool T30MaliClient::start(IOService *provider)
+bool AGXDeviceUserClient::start(IOService *provider)
 {
   if (!IOUserClient::start(provider)) return false;
   dev = OSDynamicCast(T30Mali, provider);
@@ -862,16 +997,16 @@ bool T30MaliClient::start(IOService *provider)
   return ctx;
 }
 
-IOReturn T30MaliClient::clientClose()
+IOReturn AGXDeviceUserClient::clientClose()
 {
   if (dev && ctx) dev->gated([&]() -> IOReturn { ctx->close(); OSSafeReleaseNULL(ctx); return kIOReturnSuccess; });
   if (!isInactive()) terminate();
   return kIOReturnSuccess;
 }
 
-IOReturn T30MaliClient::clientDied() { return clientClose(); }
+IOReturn AGXDeviceUserClient::clientDied() { return clientClose(); }
 
-IOReturn T30MaliClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
   IOReturn rc = kIOReturnBadArgument;
   dev->gated([&]() -> IOReturn {
@@ -882,7 +1017,7 @@ IOReturn T30MaliClient::clientMemoryForType(UInt32 type, IOOptionBits *options, 
   return rc;
 }
 
-IOReturn T30MaliClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *)
+IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *)
 {
   static const IOExternalMethodDispatch table[T30MaliMethodCount] = {
     {&method, 0, 0, 0, sizeof(T30MaliAbiParams)},
@@ -898,9 +1033,9 @@ IOReturn T30MaliClient::externalMethod(uint32_t selector, IOExternalMethodArgume
   return IOUserClient::externalMethod(selector, args, const_cast<IOExternalMethodDispatch *>(&table[selector]), this, nullptr);
 }
 
-IOReturn T30MaliClient::method(OSObject *target, void *, IOExternalMethodArguments *args)
+IOReturn AGXDeviceUserClient::method(OSObject *target, void *, IOExternalMethodArguments *args)
 {
-  T30MaliClient *c = static_cast<T30MaliClient *>(target);
+  AGXDeviceUserClient *c = static_cast<AGXDeviceUserClient *>(target);
   T30Mali *d = c->dev;
   const void *in = args->structureInput;
   void *out = args->structureOutput;
@@ -964,9 +1099,7 @@ IOReturn T30MaliClient::method(OSObject *target, void *, IOExternalMethodArgumen
   case T30MaliMethodGetTimestamp: {
     T30MaliAbiTimestamp *t = static_cast<T30MaliAbiTimestamp *>(out);
     return d->gated([&]() -> IOReturn {
-      uint32_t hi, lo;
-      do { hi = d->regs.read(GPU_TIMESTAMP_HI); lo = d->regs.read(GPU_TIMESTAMP_LO); } while (hi != d->regs.read(GPU_TIMESTAMP_HI));
-      t->gpu = uint64_t(hi) << 32 | lo; t->cpu = mach_absolute_time();
+      t->gpu = d->counter(GPU_TIMESTAMP_LO); t->cpu = mach_absolute_time();
       return kIOReturnSuccess;
     });
   }
@@ -979,7 +1112,9 @@ IOReturn T30MaliClient::method(OSObject *target, void *, IOExternalMethodArgumen
 // The same calls the user client makes, from a context of the kernel's own: BOs, a chain of two Write Value jobs (Mesa genxml v9:
 // header 32 bytes, word 4 = is-64-bit | type << 1 | index << 16, word 5 = dependency 1, words 6-7 next; payload at +32: address,
 // type 6 = Immediate 32, value), a chain that waits on another's fence, 200 chains for the round trip, a write to an unmapped
-// address (must fail and reset), and one more chain after the reset.
+// address (must fail and reset), and one more chain after the reset; then a faulting chain whose dependants wait on both slots
+// (all must end failed, none left queued), and a chain after that; last GPU_TIMESTAMP against the CPU's counter across an idle
+// pause, and a System Timestamp job after it.
 void T30Mali::selfTest()
 {
   T30MaliContext *ctx = nullptr;
@@ -1117,6 +1252,86 @@ void T30Mali::selfTest()
     note("selftest 7 (chain of two, no dependency): %s; result %d, data %#x %#x, job status %#x %#x", t7 ? "PASSED" : "FAILED", r7, data[12],
          data[13], job[9 * 32], job[10 * 32]);
     if (!t7) dumpChain("7", 9, 10, 12);
+    // 8. the dependants of a failed chain, on both slots: A faults (slot 1), B waits for A (slot 1), C waits for B (slot 0),
+    //    all submitted before the fault is handled (one gated call), as a client's chains of a frame are. B and C must end
+    //    failed without running; C was left queued for good when slot 0 was looked at before slot 1 failed B.
+    tests++;
+    const uint64_t resets8 = resets, faults8 = ctx->vm->faults;
+    data[14] = 0x44444444; data[15] = 0x44444444;
+    writeJob(11, 1, 0, 0, 0x7f000000, 0xDEADBEEF);
+    writeJob(12, 1, 0, 0, dataBo.gpu_va + 56, 0xA3A3A033);
+    writeJob(13, 1, 0, 0, dataBo.gpu_va + 60, 0xB3B3B033);
+    uint64_t fa = 0, fb = 0, fc = 0;
+    rc = gated([&]() -> IOReturn {
+      uint64_t handles[2] = {jobBo.handle, dataBo.handle};
+      T30MaliAbiSubmit s = {};
+      s.bo_count = 2;
+      s.jc = jobBo.gpu_va + 11 * 128;
+      IOReturn r = ctx->submit(&s, handles, &fa);
+      s.wait_count = 1;
+      s.jc = jobBo.gpu_va + 12 * 128; s.wait_fences[0] = fa;
+      if (!r) r = ctx->submit(&s, handles, &fb);
+      s.jc = jobBo.gpu_va + 13 * 128; s.wait_fences[0] = fb; s.requirements = T30MaliSubmitFragment;
+      if (!r) r = ctx->submit(&s, handles, &fc);
+      return r;
+    });
+    const int32_t rc8 = rc ? 2 : wait(fc), rb8 = rc ? 2 : wait(fb), ra8 = rc ? 2 : wait(fa);
+    const bool t8 = ra8 == -1 && rb8 == -1 && rc8 == -1 && data[14] == 0x44444444 && data[15] == 0x44444444 &&
+                    resets == resets8 + 1 && ctx->vm->faults == faults8 + 1;
+    passed += t8;
+    note("selftest 8 (dependants of a failed chain, both slots): %s; submit %#x, results %d %d %d, data %#x %#x, faults %llu, resets %llu",
+         t8 ? "PASSED" : "FAILED", rc, ra8, rb8, rc8, data[14], data[15], ctx->vm->faults - faults8, resets - resets8);
+    // 9. the GPU works after that
+    tests++;
+    writeJob(14, 1, 0, 0, dataBo.gpu_va + 64, 0xE1E1E031);
+    uint64_t f9 = 0;
+    rc = run(jobBo.gpu_va + 14 * 128, 0, 0, &f9);
+    const int32_t r9 = rc ? 2 : wait(f9);
+    const bool t9 = r9 == 0 && data[16] == 0xE1E1E031;
+    passed += t9;
+    note("selftest 9 (after that): %s; result %d, data %#x", t9 ? "PASSED" : "FAILED", r9, data[16]);
+    // 10. GPU_TIMESTAMP against the CPU's system counter (CNTVCT_EL0) across 200 ms with the GPU idle: it must be nonzero and move
+    //     as far as CNTVCT did (bracketed by the CPU reads around each GPU read, +-10 us). Then a System Timestamp Write Value job
+    //     (type 2, what PanVK's vkCmdWriteTimestamp emits) after that idle time: its value must lie between CNTVCT before the
+    //     submit and after the wait, moved by the GPU-CPU offset just measured. The cycle counter's step gives the GPU clock.
+    tests++;
+    struct Sample { uint64_t c0, g, c1, cyc, mach, off; uint32_t status; };
+    auto cntvct = []() -> uint64_t { uint64_t v; __asm__ volatile("isb\n mrs %0, cntvct_el0" : "=r"(v)::"memory"); return v; };
+    auto sample = [&](Sample &x) {
+      gated([&]() -> IOReturn {
+        x.mach = mach_absolute_time();
+        x.c0 = cntvct(); x.g = counter(GPU_TIMESTAMP_LO); x.c1 = cntvct();
+        x.cyc = counter(GPU_CYCLE_COUNT_LO); x.off = counter(GPU_TIMESTAMP_OFFSET_LO); x.status = regs.read(GPU_STATUS);
+        return kIOReturnSuccess;
+      });
+    };
+    constexpr uint64_t slack = 130;      // 10 us of the 13 MHz counter (in case the GPU gets the count in coarser steps)
+    Sample s0 = {}, s1 = {};
+    sample(s0);
+    IOSleep(200);
+    sample(s1);
+    const uint64_t dg = s1.g - s0.g, dcLow = s1.c0 - s0.c1, dcHigh = s1.c1 - s0.c0, dcyc = s1.cyc - s0.cyc;
+    const bool moves = s0.g && dg + slack >= dcLow && dg <= dcHigh + slack;
+    uint64_t freq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    note("selftest 10: GPU_STATUS %#x, counting %d, TIMESTAMP_OFFSET %#llx; GPU_TIMESTAMP %#llx -> %#llx (+%llu), CNTVCT +%llu..%llu in "
+         "the 200 ms sleep; GPU - CPU %lld ticks; mach_absolute_time - CNTVCT %lld; cycle counter +%llu (%llu MHz)", s1.status, counting,
+         s1.off, s0.g, s1.g, dg, dcLow, dcHigh, int64_t(s1.g - s1.c1), int64_t(s1.mach - s1.c0), dcyc,
+         dcLow ? dcyc * freq / dcLow / 1000000 : 0);
+    data[20] = 0x5a5a5a5a; data[21] = 0x5a5a5a5a;
+    writeJob(15, 1, 0, 0, dataBo.gpu_va + 80, 0);
+    job[15 * 32 + 10] = 2;      // System Timestamp
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint64_t f10 = 0;
+    const uint64_t c4 = cntvct();
+    rc = run(jobBo.gpu_va + 15 * 128, 0, 0, &f10);
+    const int32_t r10 = rc ? 2 : wait(f10);
+    const uint64_t c5 = cntvct(), v10 = uint64_t(data[21]) << 32 | data[20];
+    const uint64_t low = c4 + (s1.g - s1.c1) - slack, high = c5 + (s1.g - s1.c0) + slack;      // GPU - CPU lies in [g - c1, g - c0]
+    const bool inside = r10 == 0 && v10 >= low && v10 <= high;
+    const bool t10 = moves && inside;
+    passed += t10;
+    note("selftest 10 (timestamp): %s; counter %s, write job result %d value %#llx, allowed %#llx..%#llx (submit to wait %llu ticks)",
+         t10 ? "PASSED" : "FAILED", moves ? "moves with CNTVCT" : "does NOT move with CNTVCT", r10, v10, low, high, c5 - c4);
   }
   OSSafeReleaseNULL(jm); OSSafeReleaseNULL(dm);
   gated([&]() -> IOReturn {

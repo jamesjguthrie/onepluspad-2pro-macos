@@ -30,11 +30,12 @@ As of 20 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | A panic's text is saved and printed at the next start | ✅ | ✅ |
 | Touch screen: our I2C driver, read by interrupt, up to 10 fingers, as a macOS touch-screen input device | Input device only, with made-up touches | ✅ Apple's event driver accepts every report; no program receives touches yet |
 | macOS's full system volume (Apple's 27.3 system, Preboot and Data volumes) from `userdata`, with `loginwindow` and `WindowServer` started | ✅ | ✅ No panic; no command line on this disk yet |
-| Display: the bootloader's framebuffer as a macOS display (the OnePlus project's `NativeGopDisplay`) | ✅ | ✅ Found by `WindowServer`; nothing drawn yet |
-| GPU (Mali-G57 MC2): powered on, reset, interrupts, MMU, and a kernel driver that runs jobs for programs | ❌ No GPU in QEMU | ✅ Kernel driver `T30Mali` (address spaces, buffers, job submission, fences, fault recovery): 7 of 7 self-tests; no user-space Vulkan yet |
+| Display: the bootloader's framebuffer as a macOS display (the OnePlus project's `NativeGopDisplay`) | ✅ | ✅ `WindowServer` draws on it (about 15 frames a second), with upstream's frame-presented notifications; the kernel's start-up trace stops at its first frame |
+| GPU (Mali-G57 MC2): powered on, reset, interrupts, MMU, and a kernel driver that runs jobs for programs | ❌ No GPU in QEMU | ✅ Kernel driver `T30Mali` (address spaces, buffers, job submission, fences, fault recovery): 7 of 7 self-tests. Metal: an `AGXAccelerator` service and the plugin `T30MaliMetal` (upstream's Metal-to-Vulkan translator over PanVK, `userland/t30metal`), opened by `WindowServer`; the PanVK build is not in this branch yet |
 | A built-in network interface `en0` (no hardware behind it yet), which `WindowServer` waits for | ✅ | Not tried |
-| Battery and charger (MT6375): readings, input and charge current from what the USB-C port offers, charge LED, a battery for macOS | Made-up readings | ✅ Charges from a 1.5 A port (about 500 mA into the battery with the GPU on); LED red while charging. The charge level is estimated from the voltage: no fuel gauge yet |
-| Desktop, network, sound, sleep | ❌ | ❌ |
+| Battery and charger (MT6375): readings, input and charge current from what the USB-C port offers, charge LED, a battery for macOS | Made-up readings | ✅ Charges from a 1.5 A port (about 500 mA into the battery with the GPU on); LED red while charging, green when full; charge level from the fuel gauge; charges to 4.4 V and stops as Android does |
+| Desktop | ❌ | Partly: `WindowServer` runs on the GPU and shows the pointer; the setup assistant hangs waiting for Bluetooth, so the next step skips it with a local account |
+| Network, sound, sleep | ❌ | ❌ |
 
 Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from one or two starts.
 
