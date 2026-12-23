@@ -47,6 +47,3 @@ index 2be9962..58594cc 100644
  	if (pc >= SHARED_REGION_BASE_ARM64 && pc < SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64) {
  		return false;
  	}
--- 
-2.53.0
-

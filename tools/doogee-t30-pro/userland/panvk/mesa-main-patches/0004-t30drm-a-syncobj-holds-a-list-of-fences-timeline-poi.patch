@@ -1,0 +1,194 @@
+SPDX-License-Identifier: MIT
+
+t30drm: a syncobj holds a list of fences (timeline-point transfers of vk_drm_syncobj_transfer_payloads)
+
+(cherry picked from commit fab8464cc64cd8f728183fedfdc9c91d8b7e1218)
+
+diff --git a/src/t30drm/t30drm.c b/src/t30drm/t30drm.c
+index 6a544db3e2b..2f4a5f8b3db 100644
+--- a/src/t30drm/t30drm.c
++++ b/src/t30drm/t30drm.c
+@@ -2,7 +2,8 @@
+ /* t30drm: the part of libdrm that Mesa's panfrost kmod, PanVK's job-manager queue and the Vulkan runtime's syncobj code use,
+  * answered on Darwin by T30Mali's IOKit user client (drivers/T30MaliABI.h). The panfrost ioctls map call for call onto T30Mali's
+  * methods (its ABI follows panfrost's uAPI). DRM syncobjs, which XNU does not have, are kept here per device fd: a syncobj is
+- * unsubmitted, signaled, or waiting on one T30Mali fence. Sync files are descriptors of /dev/null that carry a fence. */
++ * unsubmitted, signaled, or waiting on up to T30DRM_SYNC_FENCES T30Mali fences (all of them: a transfer onto a timeline point
++ * adds to the list, as a dma_fence_chain does). Sync files are descriptors of /dev/null that carry a copy of that state. */
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
+@@ -26,14 +27,20 @@
+ 
+ #define T30DRM_MAX_FDS 4096
+ #define T30DRM_MMAP_SHIFT 12          /* MMAP_BO offset = handle << 12 */
++#define T30DRM_SYNC_FENCES 8
+ #define T30DRM_DRIVER_MINOR 4         /* panfrost 1.4: timestamps, labels; no WB mmap (1.6), no JM contexts (1.5) */
+ 
+ enum { SYNC_UNSUBMITTED, SYNC_SIGNALED, SYNC_FENCE };
+ 
++struct t30_state {
++   uint8_t state;
++   uint8_t n;                         /* SYNC_FENCE: fences still pending */
++   uint64_t fence[T30DRM_SYNC_FENCES];
++};
++
+ struct t30_sync {
+    bool used;
+-   uint8_t state;
+-   uint64_t fence;
++   struct t30_state s;
+ };
+ 
+ struct t30_bo {
+@@ -53,8 +60,7 @@ struct t30_dev {
+ struct t30_fdent {
+    enum { FD_NONE, FD_DEVICE, FD_SYNCFILE } kind;
+    struct t30_dev *dev;
+-   uint8_t state;                     /* sync file: SYNC_SIGNALED or SYNC_FENCE */
+-   uint64_t fence;
++   struct t30_state sync;             /* sync file: SYNC_SIGNALED or SYNC_FENCE */
+ };
+ 
+ struct t30_map {
+@@ -444,10 +450,34 @@ static struct t30_sync *sync_get(struct t30_dev *d, uint32_t handle)
+    return &d->syncs[handle - 1];
+ }
+ 
+-/* With the lock held: settle a fenced syncobj if its fence is done. */
+-static void sync_poll(struct t30_dev *d, struct t30_sync *s)
++/* With the lock held: drop the fences that are done; none left = signaled. */
++static void state_poll(struct t30_dev *d, struct t30_state *st)
+ {
+-   if (s->state == SYNC_FENCE && fence_wait(d, s->fence, 0) != 1) { s->state = SYNC_SIGNALED; s->fence = 0; }
++   if (st->state != SYNC_FENCE) return;
++   unsigned n = 0;
++   for (unsigned i = 0; i < st->n; i++) if (fence_wait(d, st->fence[i], 0) == 1) st->fence[n++] = st->fence[i];
++   st->n = n;
++   if (!n) st->state = SYNC_SIGNALED;
++}
++static void sync_poll(struct t30_dev *d, struct t30_sync *s) { state_poll(d, &s->s); }
++
++/* With the lock held (dropped while waiting for room): add src's pending fences to dst. */
++static void state_merge(struct t30_dev *d, struct t30_state *dst, const struct t30_state *src_in)
++{
++   struct t30_state src = *src_in;
++   if (dst->state != SYNC_FENCE) { dst->state = SYNC_SIGNALED; dst->n = 0; }
++   for (unsigned i = 0; src.state == SYNC_FENCE && i < src.n; i++) {
++      while (dst->n == T30DRM_SYNC_FENCES) {
++         state_poll(d, dst);
++         if (dst->n < T30DRM_SYNC_FENCES) break;
++         uint64_t f = dst->fence[0];
++         pthread_mutex_unlock(&lock);
++         fence_wait(d, f, 1000000000ull);
++         pthread_mutex_lock(&lock);
++      }
++      dst->fence[dst->n++] = src.fence[i];
++      dst->state = SYNC_FENCE;
++   }
+ }
+ 
+ static int sync_create(struct t30_dev *d, struct drm_syncobj_create *a)
+@@ -464,7 +494,7 @@ static int sync_create(struct t30_dev *d, struct drm_syncobj_create *a)
+       d->syncs = n; d->sync_cap = cap;
+    }
+    d->syncs[i] = (struct t30_sync){ .used = true,
+-                                    .state = (a->flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? SYNC_SIGNALED : SYNC_UNSUBMITTED };
++                                    .s.state = (a->flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? SYNC_SIGNALED : SYNC_UNSUBMITTED };
+    pthread_mutex_unlock(&lock);
+    a->handle = i + 1;
+    return 0;
+@@ -484,7 +514,7 @@ static int sync_set_many(struct t30_dev *d, const struct drm_syncobj_array *a, u
+    const uint32_t *h = (const uint32_t *)(uintptr_t)a->handles;
+    pthread_mutex_lock(&lock);
+    for (uint32_t i = 0; i < a->count_handles; i++) if (!sync_get(d, h[i])) { pthread_mutex_unlock(&lock); return fail(ENOENT); }
+-   for (uint32_t i = 0; i < a->count_handles; i++) { struct t30_sync *s = sync_get(d, h[i]); s->state = state; s->fence = 0; }
++   for (uint32_t i = 0; i < a->count_handles; i++) sync_get(d, h[i])->s = (struct t30_state){ .state = state };
+    pthread_cond_broadcast(&submitted);
+    pthread_mutex_unlock(&lock);
+    return 0;
+@@ -508,11 +538,11 @@ static int sync_wait(struct t30_dev *d, struct drm_syncobj_wait *a)
+          struct t30_sync *s = sync_get(d, h[i]);
+          if (!s) { pthread_mutex_unlock(&lock); return fail(ENOENT); }
+          sync_poll(d, s);
+-         bool ok = s->state == SYNC_SIGNALED || (available && s->state == SYNC_FENCE);
+-         if (s->state == SYNC_UNSUBMITTED) {
++         bool ok = s->s.state == SYNC_SIGNALED || (available && s->s.state == SYNC_FENCE);
++         if (s->s.state == SYNC_UNSUBMITTED) {
+             if (!for_submit) { pthread_mutex_unlock(&lock); return fail(EINVAL); }
+             unsubmitted = true;
+-         } else if (!ok && !pending_fence) pending_fence = s->fence;
++         } else if (!ok && !pending_fence) pending_fence = s->s.fence[0];
+          if (ok) { done++; if (first == UINT32_MAX) first = i; }
+       }
+       if (all ? done == a->count_handles : done > 0) {
+@@ -539,11 +569,15 @@ static int sync_wait(struct t30_dev *d, struct drm_syncobj_wait *a)
+ 
+ static int sync_transfer(struct t30_dev *d, const struct drm_syncobj_transfer *a)
+ {
+-   if (a->src_point || a->dst_point) return fail(EINVAL);       /* binary syncobjs only (no timeline cap) */
++   /* Binary syncobjs, plus what vk_drm_syncobj_transfer_payloads does with a temporary one: transfers onto points 1..n gather
++    * fences, a transfer from point 0 takes them all. */
+    pthread_mutex_lock(&lock);
+    struct t30_sync *src = sync_get(d, a->src_handle), *dst = sync_get(d, a->dst_handle);
+    if (!src || !dst) { pthread_mutex_unlock(&lock); return fail(ENOENT); }
+-   dst->state = src->state; dst->fence = src->fence;
++   sync_poll(d, src);
++   if (src->s.state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); return fail(EINVAL); }
++   if (a->dst_point) state_merge(d, &dst->s, &src->s);
++   else dst->s = src->s;
+    pthread_cond_broadcast(&submitted);
+    pthread_mutex_unlock(&lock);
+    return 0;
+@@ -558,8 +592,8 @@ static int sync_to_fd(struct t30_dev *d, struct drm_syncobj_handle *a)
+    pthread_mutex_lock(&lock);
+    struct t30_sync *s = sync_get(d, a->handle);
+    if (s) sync_poll(d, s);
+-   if (!s || s->state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); close(fd); return fail(s ? EINVAL : ENOENT); }
+-   fds[fd] = (struct t30_fdent){ .kind = FD_SYNCFILE, .state = s->state, .fence = s->fence };
++   if (!s || s->s.state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); close(fd); return fail(s ? EINVAL : ENOENT); }
++   fds[fd] = (struct t30_fdent){ .kind = FD_SYNCFILE, .sync = s->s };
+    pthread_mutex_unlock(&lock);
+    a->fd = fd;
+    return 0;
+@@ -572,7 +606,7 @@ static int sync_from_fd(struct t30_dev *d, struct drm_syncobj_handle *a)
+    struct t30_sync *s = sync_get(d, a->handle);
+    bool ok = a->fd >= 0 && a->fd < T30DRM_MAX_FDS && fds[a->fd].kind == FD_SYNCFILE;
+    if (!s || !ok) { pthread_mutex_unlock(&lock); return fail(s ? EINVAL : ENOENT); }
+-   s->state = fds[a->fd].state; s->fence = fds[a->fd].fence;
++   s->s = fds[a->fd].sync;
+    pthread_cond_broadcast(&submitted);
+    pthread_mutex_unlock(&lock);
+    return 0;
+@@ -600,14 +634,15 @@ static int submit(struct t30_dev *d, const struct drm_panfrost_submit *a)
+    pthread_mutex_lock(&lock);
+    for (uint32_t i = 0; i < a->in_sync_count; i++) {
+       struct t30_sync *y = sync_get(d, in_syncs[i]);
+-      if (!y || y->state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); free(s); return fail(EINVAL); }
++      if (!y || y->s.state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); free(s); return fail(EINVAL); }
+       sync_poll(d, y);
+-      if (y->state != SYNC_FENCE) continue;
+-      if (s->wait_count < T30MaliMaxWaitFences) { s->wait_fences[s->wait_count++] = y->fence; continue; }
+-      uint64_t f = y->fence;
+-      pthread_mutex_unlock(&lock);
+-      while (fence_wait(d, f, 1000000000ull) == 1) {}
+-      pthread_mutex_lock(&lock);
++      struct t30_state st = y->s;
++      for (unsigned k = 0; st.state == SYNC_FENCE && k < st.n; k++) {
++         if (s->wait_count < T30MaliMaxWaitFences) { s->wait_fences[s->wait_count++] = st.fence[k]; continue; }
++         pthread_mutex_unlock(&lock);
++         while (fence_wait(d, st.fence[k], 1000000000ull) == 1) {}
++         pthread_mutex_lock(&lock);
++      }
+    }
+    pthread_mutex_unlock(&lock);
+ 
+@@ -631,7 +666,7 @@ static int submit(struct t30_dev *d, const struct drm_panfrost_submit *a)
+    if (a->out_sync) {
+       pthread_mutex_lock(&lock);
+       struct t30_sync *y = sync_get(d, a->out_sync);
+-      if (y) { y->state = SYNC_FENCE; y->fence = r.fence; }
++      if (y) y->s = (struct t30_state){ .state = SYNC_FENCE, .n = 1, .fence = { r.fence } };
+       pthread_cond_broadcast(&submitted);
+       pthread_mutex_unlock(&lock);
+    }

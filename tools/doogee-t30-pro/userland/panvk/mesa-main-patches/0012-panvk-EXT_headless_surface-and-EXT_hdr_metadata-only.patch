@@ -1,0 +1,45 @@
+SPDX-License-Identifier: MIT
+
+panvk: EXT_headless_surface and EXT_hdr_metadata only with a WSI platform
+
+They depend on VK_KHR_surface and VK_KHR_swapchain, which are compiled in
+only when PANVK_USE_WSI_PLATFORM is set. A build without a WSI platform
+(Darwin, -Dplatforms=macos) advertised them alone: the CTS cases
+dEQP-VK.info.instance_extension_dependencies and
+dEQP-VK.info.device_extension_dependencies failed on the T30.
+
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index 5a7768d6836..58c7e9821b5 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -127,7 +127,8 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
+ #endif
+    .EXT_debug_report = true,
+    .EXT_debug_utils = true,
+-#ifndef VK_USE_PLATFORM_WIN32_KHR
++#if defined(PANVK_USE_WSI_PLATFORM) && !defined(VK_USE_PLATFORM_WIN32_KHR)
++   /* needs VK_KHR_surface, which only a WSI platform build has */
+    .EXT_headless_surface = true,
+ #endif
+ };
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 516b2470438..32622ccac81 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -132,6 +132,8 @@ panvk_per_arch(get_physical_device_extensions)(
+       .KHR_swapchain = true,
+       .KHR_swapchain_mutable_format = true,
+       .KHR_swapchain_maintenance1 = true,
++      /* needs VK_KHR_swapchain */
++      .EXT_hdr_metadata = true,
+ #endif
+       .KHR_synchronization2 = true,
+       .KHR_timeline_semaphore = true,
+@@ -176,7 +178,6 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+-      .EXT_hdr_metadata = true,
+       .EXT_host_image_copy = true,
+       .EXT_host_query_reset = true,
+       .EXT_image_2d_view_of_3d = true,

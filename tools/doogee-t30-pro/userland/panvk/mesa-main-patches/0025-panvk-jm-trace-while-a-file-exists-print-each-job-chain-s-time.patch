@@ -1,0 +1,142 @@
+SPDX-License-Identifier: MIT
+
+panvk/jm: trace while a file exists, print each job chain's time
+
+PANVK_TRACE_GATE=PATH makes PANVK_DEBUG=trace decode only while PATH exists, so
+a program that already runs can be traced for a moment. Each traced chain's
+time from the submit to its fence goes into the dump. PANDECODE_NO_PROTECT=1
+leaves decoded BOs writable: the protection faults other threads of the program
+(seen: a shader upload while a batch was decoded).
+
+diff --git a/src/panfrost/genxml/decode_common.c b/src/panfrost/genxml/decode_common.c
+index c44e9f4899a..e66a0dd5e44 100644
+--- a/src/panfrost/genxml/decode_common.c
++++ b/src/panfrost/genxml/decode_common.c
+@@ -64,6 +64,8 @@ pandecode_find_mapped_gpu_mem_containing_rw(struct pandecode_context *ctx,
+    return to_mapped_memory(node);
+ }
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(no_protect, "PANDECODE_NO_PROTECT", false)
++
+ struct pandecode_mapped_memory *
+ pandecode_find_mapped_gpu_mem_containing(struct pandecode_context *ctx,
+                                          uint64_t addr)
+@@ -73,7 +75,10 @@ pandecode_find_mapped_gpu_mem_containing(struct pandecode_context *ctx,
+    struct pandecode_mapped_memory *mem =
+       pandecode_find_mapped_gpu_mem_containing_rw(ctx, addr);
+ 
+-   if (mem && mem->addr && !mem->ro) {
++   /* The protection catches writes by the decoder, but it also faults other
++    * threads of the program that write to the same BO in the meantime (a
++    * shader upload, a descriptor write). */
++   if (mem && mem->addr && !mem->ro && !debug_get_option_no_protect()) {
+       mprotect(mem->addr, mem->length, PROT_READ);
+       mem->ro = true;
+       util_dynarray_append(&ctx->ro_mappings, mem);
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index e012f55d1bd..464c150b1f8 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -30,6 +30,22 @@
+ #include "kmod/pan_kmod.h"
+ 
+ #include "drm-uapi/panfrost_drm.h"
++#include "util/os_misc.h"
++#include "util/os_time.h"
++
++#include <unistd.h>
++
++/* PANVK_DEBUG=trace with PANVK_TRACE_GATE=PATH traces only while PATH exists, so
++ * that a running program can be traced for a moment. */
++static bool
++panvk_trace_now(void)
++{
++   if (!PANVK_DEBUG(TRACE))
++      return false;
++
++   const char *gate = os_get_option("PANVK_TRACE_GATE");
++   return !gate || !access(gate, F_OK);
++}
+ 
+ static void
+ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+@@ -42,6 +58,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(dev->vk.physical);
+    ASSERTED int ret;
++   const bool trace = panvk_trace_now();
++   int64_t start = 0;
+ 
+    /* Reset the batch if it's already been issued */
+    if (batch->issued) {
+@@ -78,13 +96,15 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          .jc = batch->vtc_jc.first_job,
+       };
+ 
++      start = trace ? os_time_get_nano() : 0;
+       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+       assert(!ret);
+ 
+-      if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
++      if (trace || PANVK_DEBUG(SYNC)) {
+          ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
+                                   INT64_MAX, 0, NULL);
+          assert(!ret);
++         start = trace ? os_time_get_nano() - start : 0;
+ 
+          /* If we want to read the descriptors back, we need to invalidate the
+           * whole desc pool, otherwise we might end up with stale data. */
+@@ -92,9 +112,12 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+       }
+ 
+-      if (PANVK_DEBUG(TRACE)) {
++      if (trace) {
+          pandecode_jc(dev->debug.decode_ctx, batch->vtc_jc.first_job,
+                       phys_dev->kmod.dev->props.gpu_id);
++         pandecode_user_msg(dev->debug.decode_ctx,
++                            "vertex/tiler/compute chain 0x%" PRIx64 ": %" PRId64 " us\n\n",
++                            batch->vtc_jc.first_job, start / 1000);
+       }
+ 
+       if (PANVK_DEBUG(DUMP))
+@@ -122,12 +145,14 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          submit.in_sync_count = nr_in_fences;
+       }
+ 
++      start = trace ? os_time_get_nano() : 0;
+       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+       assert(!ret);
+-      if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
++      if (trace || PANVK_DEBUG(SYNC)) {
+          ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
+                                   INT64_MAX, 0, NULL);
+          assert(!ret);
++         start = trace ? os_time_get_nano() - start : 0;
+ 
+          /* If we want to read the descriptors back, we need to invalidate the
+           * whole desc pool, otherwise we might end up with stale data. */
+@@ -135,9 +160,13 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+       }
+ 
+-      if (PANVK_DEBUG(TRACE))
++      if (trace) {
+          pandecode_jc(dev->debug.decode_ctx, batch->frag_jc.first_job,
+                       phys_dev->kmod.dev->props.gpu_id);
++         pandecode_user_msg(dev->debug.decode_ctx,
++                            "fragment chain 0x%" PRIx64 ": %" PRId64 " us\n\n",
++                            batch->frag_jc.first_job, start / 1000);
++      }
+ 
+       if (PANVK_DEBUG(DUMP))
+          pandecode_dump_mappings(dev->debug.decode_ctx);
+@@ -147,7 +176,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                                   phys_dev->kmod.dev->props.gpu_id);
+    }
+ 
+-   if (PANVK_DEBUG(TRACE))
++   if (trace)
+       pandecode_next_frame(dev->debug.decode_ctx);
+ 
+    batch->issued = true;

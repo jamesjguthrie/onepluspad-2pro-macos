@@ -1,0 +1,111 @@
+SPDX-License-Identifier: MIT
+
+panvk/jm: on v9 lower gl_Layer writes and read the layer from a sysval, as on Bifrost
+
+The v9 job-manager path sizes the position buffer at 16 bytes a vertex, but
+the Valhall compiler stores gl_Layer into the extended (32-byte) position
+FIFO, over the next vertex position: vk_meta rect draws (which write gl_Layer)
+lost part of their second triangle, so graphics-path copies to images (every
+copy to an AFBC image) left a wedge of texels unwritten. v9 now draws one layer
+at a time with the layer_id sysval like Bifrost.
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 6b24a28965a..52637b7b8ae 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -2156,9 +2156,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+ 
+       draw->info.layer_id = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
+       if (draw->info.layer_id > 0) {
+-#if PAN_ARCH != 9
+          cmdbuf->state.gfx.sysvals.layer_id = draw->info.layer_id;
+-#endif
+          gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+       }
+ 
+@@ -2363,13 +2361,11 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+       if (result != VK_SUCCESS)
+          return;
+ 
+-#if PAN_ARCH != 9
+       draw->info.layer_id = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
+       if (draw->info.layer_id > 0) {
+          cmdbuf->state.gfx.sysvals.layer_id = draw->info.layer_id;
+          gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+       }
+-#endif
+ 
+       result = panvk_per_arch(cmd_prepare_push_uniforms)(
+          cmdbuf, vs, 1);
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index aac73645b8b..264f055ad96 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -162,12 +162,15 @@ struct panvk_graphics_sysvals {
+ 
+    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
+ 
+-#if PAN_ARCH < 9
+-   /* gl_Layer on Bifrost is a bit of hack. We have to issue one draw per
+-    * layer, and filter primitives at the VS level.
++#if PAN_ARCH < 10
++   /* gl_Layer on Bifrost and on Valhall with the job manager (v9) is a bit of
++    * hack. We have to issue one draw per layer, and filter primitives at the
++    * VS level.
+     */
+    int32_t layer_id;
++#endif
+ 
++#if PAN_ARCH < 9
+    struct {
+       aligned_u64 sets[PANVK_DESC_TABLE_GFX_COUNT];
+    } desc;
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 29ad63e650d..973ca22b31b 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -827,6 +827,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+ #if PAN_ARCH < 9
+    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.raw_vertex_offset,
+                   info->vertex.raw_offset);
++#endif
++#if PAN_ARCH < 10
+    set_gfx_sysval(cmdbuf, dirty_sysvals, layer_id, info->layer_id);
+ #endif
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index c696a103925..75dd4a48423 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -100,6 +100,10 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
+    case nir_intrinsic_load_raw_vertex_offset_pan:
+       val = load_sysval(b, graphics, bit_size, vs.raw_vertex_offset);
+       break;
++#endif
++#if PAN_ARCH < 10
++   /* v9 (job manager) draws one layer at a time like Bifrost: the layer and
++    * view index come from the sysval, not from the position FIFO. */
+    case nir_intrinsic_load_layer_id:
+       assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
+       val = load_sysval(b, graphics, bit_size, layer_id);
+@@ -239,7 +243,10 @@ panvk_lower_load_fs_input(nir_builder *b, nir_intrinsic_instr *intrin,
+    return false;
+ }
+ 
+-#if PAN_ARCH < 9
++#if PAN_ARCH < 10
++/* Also on v9 (job manager): there the position buffer has a 16-byte stride
++ * (PANVK_VARY_BUF_POSITION), while the Valhall compiler would store gl_Layer
++ * into the extended position FIFO, over the next vertex's position. */
+ static bool
+ lower_gl_pos_layer_writes(nir_builder *b, nir_instr *instr, void *data)
+ {
+@@ -395,7 +402,7 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
+             nir_shader_get_entrypoint(nir), nir_var_shader_out);
+ 
+-#if PAN_ARCH < 9
++#if PAN_ARCH < 10
+    /* This needs to be done just after the io_to_temporaries pass, because we
+     * rely on out temporaries to collect the final layer_id value.
+     */

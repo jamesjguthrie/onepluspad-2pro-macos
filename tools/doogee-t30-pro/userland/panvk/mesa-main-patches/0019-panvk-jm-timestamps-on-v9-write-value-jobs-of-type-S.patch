@@ -1,0 +1,152 @@
+SPDX-License-Identifier: MIT
+
+panvk/jm: timestamps on v9 (write value jobs of type System Timestamp)
+
+v9 reports timestampValidBits 64 on both queue families (when the kernel
+driver can read the GPU timestamp), timestampComputeAndGraphics and the
+system timestamp period. CmdWriteTimestamp2 closes the current batch (as
+CmdEndQuery) so the write runs after all earlier work, then writes the
+GPU system timestamp and the availability; in a multiview render pass
+each of the view count queries gets a timestamp. EndRendering clears the
+view mask so a later timestamp outside a render pass takes one query.
+Before v9 CmdWriteTimestamp2 stays a stub (timestampValidBits 0).
+
+diff --git a/src/panfrost/libpan/query_pool.cl b/src/panfrost/libpan/query_pool.cl
+index 4ec36de5bc4..f64c6641509 100644
+--- a/src/panfrost/libpan/query_pool.cl
++++ b/src/panfrost/libpan/query_pool.cl
+@@ -131,7 +131,7 @@ panlib_copy_query_result(uint64_t pool_addr, global uint32_t *available_addr,
+          write_occlusion_query_result(dst, 0, flags, report_addr, report_count);
+          break;
+       case VK_QUERY_TYPE_TIMESTAMP:
+-         /* JM: never written (timestampValidBits = 0), the reset value */
++         /* JM: written by CmdWriteTimestamp2 on v9, else the reset value */
+          vk_write_query(dst, 0, flags, report_addr[0]);
+          break;
+       default:
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 042d21e646e..62394e91381 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -3066,5 +3066,7 @@ panvk_per_arch(CmdEndRendering2KHR)(
+       panvk_per_arch(cmd_close_batch)(cmdbuf);
+       cmdbuf->cur_batch = NULL;
+       panvk_per_arch(cmd_meta_resolve_attachments)(cmdbuf);
++      /* Outside a render pass there are no views (CmdWriteTimestamp2) */
++      cmdbuf->state.gfx.render.view_mask = 0;
+    }
+ }
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+index e2d79e3c11f..861debf5270 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+@@ -124,7 +124,36 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
+    UNUSED VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    UNUSED VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
++#if PAN_ARCH >= 9
++   /* As CmdEndQuery: a batch of its own after everything recorded so far.
++    * Batches run in order (a batch's vertex/tiler chain waits for the
++    * previous fragment chain) and the write job is a barrier in its chain,
++    * so the GPU's system timestamp is taken after all earlier work. In a
++    * multiview render pass the write takes one query per view: each gets a
++    * timestamp (one of the behaviours the spec allows).
++    */
++   const uint32_t view_mask = cmd->state.gfx.render.view_mask;
++   const uint32_t n = view_mask ? util_bitcount(view_mask) : 1;
++   bool end_sync = cmd->cur_batch != NULL;
++
++   if (end_sync)
++      panvk_per_arch(cmd_close_batch)(cmd);
++
++   bool had_batch;
++   struct panvk_batch *batch = open_batch(cmd, &had_batch);
++   had_batch |= end_sync;
++
++   for (uint32_t i = 0; i < n; i++) {
++      panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP,
++                           panvk_query_report_dev_addr(pool, query + i), 0);
++      panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_32,
++                           panvk_query_available_dev_addr(pool, query + i), 1);
++   }
++
++   close_batch(cmd, had_batch);
++#else
+    panvk_stub();
++#endif
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 5818bfb2823..6eda1510468 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -583,8 +583,9 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
+          /* On v10+ we can support up to 127 queues but this causes timeout on
+             some CTS tests */
+          .queueCount = arch >= 10 ? 2 : 1,
++         /* v9 (JM): write value jobs of type System Timestamp */
+          .timestampValidBits =
+-            arch >= 10 &&
++            arch >= 9 &&
+                   physical_device->kmod.dev->props.gpu_can_query_timestamp
+                ? 64
+                : 0,
+@@ -597,7 +598,12 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
+       [PANVK_QUEUE_FAMILY_COMPUTE] = {
+          .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+          .queueCount = 1,
+-         .timestampValidBits = 0,
++         /* the same JM queue code as the GPU family (v9 only) */
++         .timestampValidBits =
++            arch == 9 &&
++                  physical_device->kmod.dev->props.gpu_can_query_timestamp
++               ? 64
++               : 0,
+          .minImageTransferGranularity = {1, 1, 1},
+       },
+    };
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index ecfaf5d2685..74920f658a8 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -1075,9 +1075,9 @@ panvk_per_arch(get_physical_device_properties)(
+       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+       .maxSampleMaskWords = 1,
+       .timestampComputeAndGraphics =
+-         PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
++         PAN_ARCH >= 9 && device->kmod.dev->props.gpu_can_query_timestamp,
+       .timestampPeriod =
+-         PAN_ARCH >= 10 ? panvk_get_gpu_system_timestamp_period(device) : 0,
++         PAN_ARCH >= 9 ? panvk_get_gpu_system_timestamp_period(device) : 0,
+       .maxClipDistances = 0,
+       .maxCullDistances = 0,
+       .maxCombinedClipAndCullDistances = 0,
+diff --git a/src/panfrost/vulkan/panvk_vX_query_pool.c b/src/panfrost/vulkan/panvk_vX_query_pool.c
+index d21ef364416..8e08438a118 100644
+--- a/src/panfrost/vulkan/panvk_vX_query_pool.c
++++ b/src/panfrost/vulkan/panvk_vX_query_pool.c
+@@ -72,9 +72,9 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
+    }
+ #else
+    case VK_QUERY_TYPE_TIMESTAMP: {
+-      /* JM reports timestampValidBits = 0, so nothing can write these, but
+-       * an application may still create the pool (only writing a timestamp
+-       * needs valid bits): its queries just never become available.
++      /* v9 writes one GPU system timestamp per query (CmdWriteTimestamp2).
++       * Before v9 timestampValidBits is 0 and nothing writes these, but an
++       * application may still create the pool.
+        */
+       reports_per_query = 1;
+       break;
+@@ -294,8 +294,8 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
+          }
+ #else
+          case VK_QUERY_TYPE_TIMESTAMP: {
+-            /* Never written on JM (see CreateQueryPool): only a partial
+-             * result can be asked for, and it is the reset value. */
++            /* JM: the timestamp written by CmdWriteTimestamp2 (v9), else
++             * the reset value (nothing writes it before v9) */
+             if (write_results)
+                cpu_write_query_result(dst, 0, flags, src[0].value);
+             break;

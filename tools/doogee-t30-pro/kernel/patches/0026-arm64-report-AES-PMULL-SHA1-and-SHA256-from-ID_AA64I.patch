@@ -43,6 +43,3 @@ index 1f672e9..802a6bf 100644
  #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
  
  	*commpage_bits |= bits;
--- 
-2.53.0
-

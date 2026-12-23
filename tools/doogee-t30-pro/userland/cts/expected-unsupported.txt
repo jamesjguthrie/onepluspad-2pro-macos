@@ -1,0 +1,19 @@
+# NotSupported that stays NotSupported on the T30 (Mali-G57 MC2, Valhall v9, PanVK through T30Mali on XNU): the hardware or
+# the platform lacks it, so no driver work turns these into Pass. ctsns.py counts them apart from the rest.
+# Format: an extended regular expression on "case<TAB>reason" (the reason as deqp-vk prints it, without " at file:line"),
+# a TAB, then why. Keep an entry only when the reason is certain; anything unsure stays out (it is then counted as work).
+VK_KHR_fragment_shading_rate is not supported$	hardware: variable rate shading came with Valhall v10 (Mali-G710/G610)
+CooperativeMatrixFeatures(KHR|NV)::cooperativeMatrix not supported$	hardware: no matrix units on v9 (PanVK has it from v11)
+VK_(KHR_ray_tracing_pipeline|KHR_acceleration_structure|NV_ray_tracing) is not supported$	hardware: no ray tracing on v9
+VK_(EXT|NV)_mesh_shader is not supported$	hardware: no mesh/task stages on v9
+VK_EXT_fragment_density_map(_offset)? is not supported$	hardware: no fragment density maps on Mali
+VK_EXT_conservative_rasterization is not supported$	hardware: conservative rasterization came with v11 (PanVK: PAN_ARCH >= 11)
+shaderFloat64 not supported$	hardware: no fp64 on Mali
+(Unsupported subgroup size|Required subgroup size is not supported for shader stage)$	hardware: v9 has one subgroup size
+(D16_UNORM_S8_UINT|d16_unorm_s8_uint)	hardware: Mali has no D16 + S8 depth/stencil format
+VK_ANDROID_external_format_resolve is not supported$	platform: Android only
+Android Hardware Buffer not supported$	platform: Android only
+VK_AMD_[a-z_]+ is not supported$	platform: another vendor's extension
+Protected memory feature is not supported$	platform: no protected content path (needs the secure world)
+nonlocal.*\tTest variant uses (memory type which is not supported|non-device-local memory, which is not supported)$	hardware: unified memory, so every PanVK memory type is device-local (the "nonlocal" variants need one that is not)
+_(double|dvec[234])[a-z0-9_]*\tDevice does not support the specified format in subgroup operations$	hardware: no fp64 on Mali (64-bit float subgroup cases)

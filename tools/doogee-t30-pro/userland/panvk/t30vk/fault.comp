@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#version 450
+// t30vk's fault check: every invocation writes through a buffer device address from the push constants. t30vk passes 0x1000,
+// below PanVK's lowest mapping (32 MiB), so the job takes an MMU fault and the Vulkan device must be lost.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430) buffer P { uint v[]; };
+layout(push_constant) uniform C { uvec2 addr; } c;
+void main()
+{
+   P(c.addr).v[gl_GlobalInvocationID.x] = 0xbadu;
+}

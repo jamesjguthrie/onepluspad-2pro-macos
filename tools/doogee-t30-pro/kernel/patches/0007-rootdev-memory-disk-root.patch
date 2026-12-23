@@ -19,6 +19,3 @@ index 5362b32..811ab73 100644
  		if (strncmp(dev_path, RAMDEV, strlen(RAMDEV)) == 0) {
  			is_ramdisk = true;
  		}
--- 
-2.53.0
-

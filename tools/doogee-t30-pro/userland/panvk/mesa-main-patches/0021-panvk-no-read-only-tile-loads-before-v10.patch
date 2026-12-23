@@ -1,0 +1,24 @@
+SPDX-License-Identifier: MIT
+
+panvk: no read-only tile loads before v10
+
+An input attachment load of a color the shader does not write became
+load_tile_res_pan, whose .wait_resource flow exists on v10+ only: on v9
+va_insert_flow_control_nops() asserted. Take the ordinary tile load, which
+waits for the earlier fragments of the pixel, before v10.
+
+diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_input_attachment_loads.c b/src/panfrost/vulkan/panvk_vX_nir_lower_input_attachment_loads.c
+index 7b74d4d8c85..320914224c9 100644
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_input_attachment_loads.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_input_attachment_loads.c
+@@ -52,6 +52,10 @@ static uint32_t
+ readonly_color_mask(nir_shader *nir,
+                     const struct vk_graphics_pipeline_state *state)
+ {
++   /* The read-only load waits with .wait_resource, which needs v10+ */
++   if (PAN_ARCH < 10)
++      return 0;
++
+    if (!state || !state->ial || !state->cal)
+       return 0;
+ 

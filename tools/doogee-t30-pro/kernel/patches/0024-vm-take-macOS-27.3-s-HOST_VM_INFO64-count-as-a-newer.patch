@@ -37,6 +37,3 @@ index 891abed..1db72ad 100644
  	}
  
  	if (*count < HOST_VM_INFO64_REV0_COUNT) {
--- 
-2.53.0
-

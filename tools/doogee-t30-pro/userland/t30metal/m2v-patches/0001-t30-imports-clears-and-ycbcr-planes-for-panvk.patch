@@ -1,0 +1,1301 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
+t30: imported memory, clears in tiles and two-plane video surfaces for PanVK on the Mali-G57
+
+For metal2vulkan 46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71 with this repository's userland/metal/patches (the 28 of
+0.13.0's series) on top; apply with git apply. What it does:
+- a video surface with two planes is bound as one YCbCr image, so that the GPU converts it, not a long shader;
+- memory of the CPU that a Metal buffer or IOSurface brings along is used in place (T30Mali imports it), with the cache
+  maintenance around each command buffer that this GPU needs because it does not see the CPU's caches;
+- a memoryless color loaded with "don't care" is cleared at the start of the pass, inside the tiles, instead of being filled later.
+
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 6a20aca..af4a397 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -1242,6 +1242,10 @@ impl HostPages {
+             if self.named.set(key).is_ok() {
+                 copied.name(key);
+             }
++        } else if let Some(synced) = self.import.synced() {
++            if self.named.set(key).is_ok() {
++                synced.name(key);
++            }
+         }
+     }
+ 
+@@ -1560,6 +1564,10 @@ pub(super) struct HostImport {
+     /// Its place among its device's copied host buffers, where its memory is a copy of the
+     /// caller's pages, not their import (`copied.rs`): unregistered as it goes, before its memory.
+     copied: OnceLock<crate::copied::Copied>,
++    /// Its place among the imports whose pages take cache maintenance, on a device whose GPU does
++    /// not snoop (`host_sync.rs`): from its first named buffer on, unregistered as it goes, before
++    /// its memory.
++    synced: OnceLock<crate::host_sync::Synced>,
+     /// The logs of the writes to its pages, where their memory came with one
+     /// (`dirty_pages::PagesLog`): every buffer lying in it shares them.
+     log: OnceLock<Arc<PagesLog>>,
+@@ -1759,6 +1767,7 @@ impl HostImport {
+             kept: Mutex::new(None),
+             after_free: Mutex::new(Vec::new()),
+             copied: OnceLock::new(),
++            synced: OnceLock::new(),
+             log: OnceLock::new(),
+             #[cfg(unix)]
+             parked_images: Default::default(),
+@@ -1787,12 +1796,43 @@ impl HostImport {
+             kept: Mutex::new(None),
+             after_free: Mutex::new(Vec::new()),
+             copied: OnceLock::new(),
++            synced: OnceLock::new(),
+             log: OnceLock::new(),
+             #[cfg(unix)]
+             parked_images: Default::default(),
+         }
+     }
+ 
++    /// Its place among the imports whose pages take cache maintenance (`host_sync.rs`), taken the
++    /// first time asked: `None` for a copy of the pages, an import of dma-bufs, one the device
++    /// releases while idle (none is, on such a device), and on a device whose GPU snoops.
++    fn synced(&self) -> Option<&crate::host_sync::Synced> {
++        if self.copied() || self.shape.over_dma_buf {
++            return None;
++        }
++        if let Some(synced) = self.synced.get() {
++            return Some(synced);
++        }
++        let shared = self.device.shared();
++        let syncs = (shared.host_import.as_ref().ok())
++            .and_then(|importer| importer.pointers())
++            .is_some_and(|pointers| pointers.syncs());
++        let Objects::Fixed(imported) = &*self.objects else {
++            return None;
++        };
++        if !syncs {
++            return None;
++        }
++        let placement = &imported.pages.memory.placement;
++        Some(self.synced.get_or_init(|| {
++            shared.copied.synced.add(crate::host_sync::SyncedRange {
++                memory: placement.memory,
++                offset: placement.offset,
++                size: placement.size(),
++            })
++        }))
++    }
++
+     /// The images parked under it (`dma_buf/parked.rs`).
+     #[cfg(unix)]
+     pub(super) fn parked_images(&self) -> &crate::dma_buf::parked::ParkedImages {
+@@ -1994,8 +2034,10 @@ impl Device {
+ 
+ impl Drop for HostImport {
+     fn drop(&mut self) {
+-        // A copy leaves its device's comparisons before its memory can go (`copied.rs`).
++        // A copy leaves its device's comparisons before its memory can go (`copied.rs`), and an
++        // import its cache maintenance (`host_sync.rs`).
+         drop(self.copied.take());
++        drop(self.synced.take());
+         // The Vulkan teardown is a section of the exit guard.
+         let Some(busy) = exit_guard::enter() else {
+             // The process is exiting: the pages stay imported to its end (`exit_guard`), so no
+@@ -2314,6 +2356,9 @@ impl Drop for HostPages {
+         if let (Some(key), Some(copied)) = (self.named.get(), self.import.copied.get()) {
+             copied.unname(*key);
+         }
++        if let (Some(key), Some(synced)) = (self.named.get(), self.import.synced.get()) {
++            synced.unname(*key);
++        }
+         // The images and views a rebind or a detach parked go first: they may hold the import.
+         lock(&self.parked).clear();
+         let others = self.import.lying.fetch_sub(1, Ordering::AcqRel) > 1;
+@@ -3508,7 +3553,9 @@ impl Device {
+             && !plain
+             && lead == 0
+             && takes
+-            && (shared.host_import.as_ref()).is_ok_and(|importer| importer.pointers().is_some())
++            && (shared.host_import.as_ref()).is_ok_and(|importer| {
++                (importer.pointers()).is_some_and(|pointers| !pointers.syncs())
++            })
+             && paid;
+         let parks = matches!(fresh, FreshPages::WherePaid | FreshPages::Records);
+         let making = (!of_heap && !plain && lead == 0 && parks).then_some(BufferMaking {
+@@ -4452,6 +4499,18 @@ impl Buffer {
+     /// Whether the buffer lies in fresh pages it imported (`fresh_pages.rs`), to which no image
+     /// is bound: false for a no-copy buffer, a heap's and one over the caller's `VkBuffer`.
+     pub(super) fn in_fresh_pages(&self) -> bool {
++        self.lies_in_fresh_pages()
++    }
++
++    /// Its import's bytes, where the import takes cache maintenance (`host_sync.rs`): for the
++    /// in-place check's stores, which no command buffer commits.
++    pub(super) fn synced_range(&self) -> Option<crate::host_sync::SyncedRange> {
++        let pages = self.host_pages()?;
++        pages.import().synced()?.range()
++    }
++
++    /// [`in_fresh_pages`](Self::in_fresh_pages).
++    fn lies_in_fresh_pages(&self) -> bool {
+         match &self.s().bytes {
+             Bytes::Own(OwnBytes {
+                 lie: Lie::Fixed(fixed),
+diff --git a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+index a3466fa..791a4c9 100644
+--- a/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_descriptor.rs
+@@ -1069,7 +1069,10 @@ impl Device {
+                     match unsafe { self.import_by_pointer(importer, pointer, length, host, class) }
+                     {
+                         Ok(Ok((buffer, memory))) => {
+-                            let again = (!of_heap && !drops_writes)
++                            // One that takes cache maintenance stays (`host_sync.rs`).
++                            let syncs =
++                                (importer.pointers()).is_some_and(|pointers| pointers.syncs());
++                            let again = (!of_heap && !drops_writes && !syncs)
+                                 .then(|| Again::pointer(self, pointer, (length, window, class)))
+                                 .flatten();
+                             Ok((buffer, memory, again))
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/completion.rs b/crates/metal2vulkan-runtime/src/command_buffer/completion.rs
+index 39f2e65..349b427 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/completion.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/completion.rs
+@@ -712,6 +712,10 @@ fn finish(watch: &Watch, lists: &mut FenceLists, mut finished: Vec<(usize, Submi
+             }
+             lock(&buffer.dirty).copies_written(&mut written);
+         }
++        // The imports they may have written are read from memory from here on (`host_sync.rs`).
++        (copied.synced).after(&written, |ranges, maintenance| {
++            device.maintain_imports(ranges, maintenance)
++        });
+         copied.merge_back(&device.shared().counts, &written);
+     }
+     // So do their command buffers' shadows' copies back and merges and writes into logged host
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/copies_again.rs b/crates/metal2vulkan-runtime/src/command_buffer/copies_again.rs
+index 5420f6a..e43ca81 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/copies_again.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/copies_again.rs
+@@ -94,6 +94,9 @@ impl CommandBufferShared {
+                 Error::OutOfMemory(MemoryKind::Host),
+             ));
+         }
++        (shared.copied.synced).before((used, written), |ranges, maintenance| {
++            device.maintain_imports(ranges, maintenance)
++        });
+         shared.counts.copied_copy_ins_after_waits();
+         Ok(())
+     }
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+index 0bebba9..badf91b 100644
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -4805,6 +4805,11 @@ impl CommandBuffer {
+                 self.state().committing = false;
+                 return Err(Error::OutOfMemory(MemoryKind::Host));
+             }
++            // So is every byte the CPU wrote in the pages of an import, on a device whose GPU does
++            // not snoop (`host_sync.rs`).
++            (shared.copied.synced).before((&used, &written), |ranges, maintenance| {
++                device.maintain_imports(ranges, maintenance)
++            });
+             copies_again = CopiesAgain::new(unreached, (used, written));
+         }
+         let (waits, away, reaches, unreplayable, (reset, splits, raced)) = {
+diff --git a/crates/metal2vulkan-runtime/src/copied.rs b/crates/metal2vulkan-runtime/src/copied.rs
+index aee1bcf..ba5b74d 100644
+--- a/crates/metal2vulkan-runtime/src/copied.rs
++++ b/crates/metal2vulkan-runtime/src/copied.rs
+@@ -228,6 +228,9 @@ pub(crate) struct CopiedBuffers {
+     /// The tests' stand-in for a host with no memory for a base ([`CopiedBuffers::refuse_bases`]).
+     #[cfg(test)]
+     bases_refused: AtomicBool,
++    /// The pointer imports whose pages take cache maintenance where a copy is copied
++    /// (`host_sync.rs`): live ones count as copies do ([`any`](Self::any)).
++    pub(crate) synced: Arc<crate::host_sync::SyncedImports>,
+     /// The device's memory log, where it is on: each copy's making and going are lines of it
+     /// (`memory_log.rs`).
+     log: Option<MemoryLog>,
+@@ -292,7 +295,7 @@ impl CopiesReached {
+     }
+ 
+     /// Whether a command may have reached the copy whose uses take `keys`.
+-    fn meets(&self, keys: &[(ResourceKey, usize)]) -> bool {
++    pub(crate) fn meets(&self, keys: &[(ResourceKey, usize)]) -> bool {
+         self.all || keys.iter().any(|(key, _)| self.keys.contains_key(key))
+     }
+ }
+@@ -1214,7 +1217,7 @@ impl CopiedBuffers {
+     /// Whether a copy is live: a batch submitted now may write one, so its event signals are seen
+     /// at its completion turn alone (`event_timeline.rs`).
+     pub(crate) fn any(&self) -> bool {
+-        self.live.load(Ordering::Relaxed) > 0
++        self.live.load(Ordering::Relaxed) > 0 || self.synced.any()
+     }
+ 
+     /// The first read of the `length` bytes at `pages` for a copy of them ([`read_caller`]:
+@@ -1663,9 +1666,9 @@ impl CopiedBuffers {
+     /// [`merge_back`](Self::merge_back) compares (`command_buffer/sync_file.rs`).
+     #[cfg(unix)]
+     pub(crate) fn merges_back(&self, written: &CopiesReached) -> bool {
+-        self.live.load(Ordering::Relaxed) > 0
+-            && (lock(&self.entries).iter())
+-                .any(|entry| {
++        self.synced.reads_back(written)
++            || self.live.load(Ordering::Relaxed) > 0
++                && (lock(&self.entries).iter()).any(|entry| {
+                     entry.base.is_some() && !entry.keys.is_empty() && written.meets(&entry.keys)
+                 })
+     }
+@@ -1674,6 +1677,7 @@ impl CopiedBuffers {
+     /// compares every copy.
+     pub(crate) fn owe(&self) {
+         self.owed.store(true, Ordering::Release);
++        self.synced.owe();
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/device/prime.rs b/crates/metal2vulkan-runtime/src/device/prime.rs
+index 39793ea..c58b6a5 100644
+--- a/crates/metal2vulkan-runtime/src/device/prime.rs
++++ b/crates/metal2vulkan-runtime/src/device/prime.rs
+@@ -104,12 +104,13 @@ use super::QueueSlot;
+ 
+ /// The table's entry points priming cannot make before the hook is registered for the device it
+ /// primes: the release of a device, an instance and a messenger, the commands of a mesh draw
+-/// and of an execution of commands the GPU generates, which take pipelines of their own kinds, and
+-/// the layout of a linear image, of which a device need make none of any format. The first
++/// and of an execution of commands the GPU generates, which take pipelines of their own kinds, the
++/// layout of a linear image, of which a device need make none of any format, and the cache
++/// maintenance of imported pages, which few devices need (`host_sync.rs`). The first
+ /// release of each in the process, the first call of each command in a section, and the first
+ /// layout read in a section, registers the hook again as its section ends
+ /// (`exit_guard::called`).
+-pub(crate) const UNPRIMED: [Call; 9] = [
++pub(crate) const UNPRIMED: [Call; 11] = [
+     Call::DestroyDevice,
+     Call::DestroyDebugUtilsMessenger,
+     Call::DestroyInstance,
+@@ -119,6 +120,8 @@ pub(crate) const UNPRIMED: [Call; 9] = [
+     Call::CmdExecuteGeneratedCommands,
+     Call::CmdPreprocessGeneratedCommands,
+     Call::GetImageSubresourceLayout,
++    Call::FlushMappedMemoryRanges,
++    Call::InvalidateMappedMemoryRanges,
+ ];
+ 
+ /// The table's entry points a queue family that writes no timestamps (`timestampValidBits` 0)
+diff --git a/crates/metal2vulkan-runtime/src/exit_guard.rs b/crates/metal2vulkan-runtime/src/exit_guard.rs
+index 3445f76..feb99bd 100644
+--- a/crates/metal2vulkan-runtime/src/exit_guard.rs
++++ b/crates/metal2vulkan-runtime/src/exit_guard.rs
+@@ -574,6 +574,11 @@ calls! {
+     AllocateMemory => c"vkAllocateMemory",
+     BindBufferMemory => c"vkBindBufferMemory",
+     MapMemory => c"vkMapMemory",
++    // The cache maintenance of imported pages at a commit and at a completion turn, on a device
++    // whose GPU does not snoop (`host_sync.rs`): never primed
++    // ([`UNPRIMED`](crate::device::prime::UNPRIMED)).
++    FlushMappedMemoryRanges => c"vkFlushMappedMemoryRanges",
++    InvalidateMappedMemoryRanges => c"vkInvalidateMappedMemoryRanges",
+     GetBufferDeviceAddress => c"vkGetBufferDeviceAddress",
+     CreateImageView => c"vkCreateImageView",
+     CreateBufferView => c"vkCreateBufferView",
+diff --git a/crates/metal2vulkan-runtime/src/fresh_pages.rs b/crates/metal2vulkan-runtime/src/fresh_pages.rs
+index fe251a0..1bdb7fa 100644
+--- a/crates/metal2vulkan-runtime/src/fresh_pages.rs
++++ b/crates/metal2vulkan-runtime/src/fresh_pages.rs
+@@ -205,6 +205,9 @@ pub(super) unsafe fn own_page_types(
+     device: &ash::Device,
+     unit: u64,
+ ) -> Result<u32, &'static str> {
++    if pointers.syncs() {
++        return Err("the device's GPU does not snoop the CPU's caches in them");
++    }
+     let Some(pages) = OwnPages::map(unit) else {
+         return Err("the system maps no anonymous pages for them");
+     };
+@@ -243,7 +246,10 @@ impl Device {
+         pages: Option<Arc<OwnPages>>,
+     ) -> Result<Option<(vk::Buffer, Placement)>, Error> {
+         let shared = self.shared();
+-        let Some(pointers) = (shared.host_import.as_ref().ok()).and_then(Importer::pointers) else {
++        let Some(pointers) = (shared.host_import.as_ref().ok())
++            .and_then(Importer::pointers)
++            .filter(|pointers| !pointers.syncs())
++        else {
+             return Ok(None);
+         };
+         let raw_device = shared.vk();
+diff --git a/crates/metal2vulkan-runtime/src/host_memory.rs b/crates/metal2vulkan-runtime/src/host_memory.rs
+index 9d93ab0..d39e207 100644
+--- a/crates/metal2vulkan-runtime/src/host_memory.rs
++++ b/crates/metal2vulkan-runtime/src/host_memory.rs
+@@ -1375,6 +1375,8 @@ pub(super) struct PointerImport {
+     page: u64,
+     /// `minImportedHostPointerAlignment`.
+     pub(super) alignment: u64,
++    /// The GPU does not snoop the CPU's caches in imported pages ([`syncs`](Self::syncs)).
++    syncs: bool,
+ }
+ 
+ impl Importer {
+@@ -1554,8 +1556,12 @@ impl PointerImport {
+         }
+         let page = host_page().ok_or_else(|| Unsupported::not_implemented(Feature::HostMemory))?;
+         let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+-        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
+-        // SAFETY: the caller's contract; the structure belongs to an enabled extension.
++        let mut driver = vk::PhysicalDeviceDriverProperties::default();
++        let mut properties = vk::PhysicalDeviceProperties2::default()
++            .push_next(&mut host)
++            .push_next(&mut driver);
++        // SAFETY: the caller's contract; each structure belongs to an enabled extension or to
++        // Vulkan 1.2.
+         unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+         let alignment = host.min_imported_host_pointer_alignment;
+         let info = vk::PhysicalDeviceExternalBufferInfo::default()
+@@ -1576,9 +1582,18 @@ impl PointerImport {
+             functions: ash::ext::external_memory_host::DeviceFn::load(load),
+             page,
+             alignment,
++            syncs: driver.driver_id == vk::DriverId::MESA_PANVK || syncs_forced(),
+         })
+     }
+ 
++    /// Whether imported pages need the CPU's caches maintained around the GPU's use
++    /// (`host_sync.rs`): PanVK, whose imports are T30Mali's on a GPU that does not snoop. Only the
++    /// caller's pages are imported there, whose buffers are maintained; the runtime's own buffers
++    /// lie in memory the device allocates (`fresh_pages.rs`).
++    pub(super) fn syncs(&self) -> bool {
++        self.syncs
++    }
++
+     /// The unit an import of a pointer's pages rounds out to: the larger of the host page and
+     /// `minImportedHostPointerAlignment`.
+     pub(super) fn unit(&self) -> u64 {
+@@ -1610,6 +1625,11 @@ impl PointerImport {
+     }
+ }
+ 
++/// The tests' switch for the cache maintenance on a device that needs none.
++fn syncs_forced() -> bool {
++    cfg!(test) && std::env::var_os("M2V_TEST_SYNC_IMPORTS").is_some()
++}
++
+ /// The refusal of the pointers of a device that enables no `VK_EXT_external_memory_host`.
+ fn no_pointer_refusal() -> Unsupported {
+     Unsupported::needs(
+diff --git a/crates/metal2vulkan-runtime/src/host_sync.rs b/crates/metal2vulkan-runtime/src/host_sync.rs
+new file mode 100644
+index 0000000..252707e
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/host_sync.rs
+@@ -0,0 +1,330 @@
++//! Pointer imports of the caller's pages on a device whose GPU does not snoop the CPU's caches
++//! (PanVK on the T30's Mali: `VK_EXT_external_memory_host` over T30Mali), kept coherent by cache
++//! maintenance at the points a copied host buffer is copied (`copied.rs`).
++//!
++//! The pages stay mapped cacheable by whoever owns them, so what the CPU wrote may still lie in
++//! its caches when the GPU reads, and what it read before may still lie there after the GPU wrote.
++//! Vulkan has the pair of calls for it, over the import's memory:
++//!
++//! - **Before the GPU** ([`SyncedImports::before`]): at a commit, and again as a batch that waited
++//!   for an event is submitted (`command_buffer/copies_again.rs`), the imports the commands use are
++//!   cleaned (`vkFlushMappedMemoryRanges`), and those they may write cleaned and invalidated
++//!   (`vkInvalidateMappedMemoryRanges`): no dirty line is left to be written back over the GPU's
++//!   bytes.
++//! - **After it** ([`SyncedImports::after`]): at the completion turn, before anything sees the
++//!   batches complete, the imports they may have written are cleaned and invalidated: the CPU reads
++//!   memory, and a line it wrote meanwhile beside the GPU's bytes is kept.
++//!
++//! Which imports: by the keys of the commands' uses, as the copies are told ([`CopiesReached`]). A
++//! line the CPU writes while the GPU writes other bytes of it is the CPU's afterwards, as in the
++//! in-place check's lines (`in_place.rs`'s `RowEnds`), whose verdicts keep such textures shadows.
++//!
++//! The driver takes the calls with the memory unmapped (the pages have their owner's mapping).
++
++use crate::copied::CopiesReached;
++use crate::device::lock;
++use crate::exit_guard::{self, Call};
++use crate::resource::ResourceKey;
++use crate::Device;
++use ash::vk;
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++
++/// An import's bytes in its memory.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct SyncedRange {
++    pub(crate) memory: vk::DeviceMemory,
++    pub(crate) offset: u64,
++    pub(crate) size: u64,
++}
++
++/// The maintenance a range takes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Maintenance {
++    /// The GPU reads what the CPU wrote.
++    Clean,
++    /// The GPU writes next, or the CPU reads what it wrote.
++    CleanInvalidate,
++}
++
++/// A device's live imports that take cache maintenance.
++#[derive(Default)]
++pub(crate) struct SyncedImports {
++    entries: Mutex<Vec<Entry>>,
++    /// How many are live: a commit or completion looks no further where none is.
++    live: AtomicUsize,
++    next: AtomicU64,
++    /// A batch finished with no maintenance after it (a failed wait): the next takes every import.
++    owed: AtomicBool,
++}
++
++struct Entry {
++    id: u64,
++    range: SyncedRange,
++    /// The keys whose uses reach the import, each with how many pages lying in it named it.
++    keys: Vec<(ResourceKey, usize)>,
++}
++
++/// A live import's place among its device's: dropped before its memory is freed, so no
++/// maintenance names freed memory (it runs under the entries' lock).
++pub(crate) struct Synced {
++    imports: Arc<SyncedImports>,
++    id: u64,
++}
++
++impl Synced {
++    /// The uses of `key` reach the import, until as many [`unname`](Self::unname)s.
++    pub(crate) fn name(&self, key: ResourceKey) {
++        let mut entries = lock(&self.imports.entries);
++        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == self.id) {
++            match entry.keys.iter_mut().find(|(named, _)| *named == key) {
++                Some((_, count)) => *count += 1,
++                None => entry.keys.push((key, 1)),
++            }
++        }
++    }
++
++    /// Pages that named `key` went.
++    pub(crate) fn unname(&self, key: ResourceKey) {
++        let mut entries = lock(&self.imports.entries);
++        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == self.id) {
++            if let Some(at) = entry.keys.iter().position(|(named, _)| *named == key) {
++                entry.keys[at].1 -= 1;
++                if entry.keys[at].1 == 0 {
++                    entry.keys.swap_remove(at);
++                }
++            }
++        }
++    }
++
++    /// Its bytes, for maintenance of its own (the in-place check's).
++    pub(crate) fn range(&self) -> Option<SyncedRange> {
++        let entries = lock(&self.imports.entries);
++        (entries.iter().find(|entry| entry.id == self.id)).map(|entry| entry.range)
++    }
++}
++
++impl Drop for Synced {
++    fn drop(&mut self) {
++        let mut entries = lock(&self.imports.entries);
++        if let Some(at) = entries.iter().position(|entry| entry.id == self.id) {
++            entries.swap_remove(at);
++            self.imports.live.fetch_sub(1, Ordering::Relaxed);
++        }
++    }
++}
++
++impl SyncedImports {
++    /// Whether an import is live.
++    pub(crate) fn any(&self) -> bool {
++        self.live.load(Ordering::Relaxed) > 0
++    }
++
++    /// Register the import whose bytes are `range`.
++    pub(crate) fn add(self: &Arc<Self>, range: SyncedRange) -> Synced {
++        let id = self.next.fetch_add(1, Ordering::Relaxed);
++        lock(&self.entries).push(Entry {
++            id,
++            range,
++            keys: Vec::new(),
++        });
++        self.live.fetch_add(1, Ordering::Relaxed);
++        Synced {
++            imports: Arc::clone(self),
++            id,
++        }
++    }
++
++    /// Before the GPU runs commands that use `used` and may write `written`.
++    pub(crate) fn before(
++        &self,
++        (used, written): (&CopiesReached, &CopiesReached),
++        mut sync: impl FnMut(&[SyncedRange], Maintenance),
++    ) {
++        if !self.any() {
++            return;
++        }
++        let entries = lock(&self.entries);
++        let (mut cleaned, mut invalidated) = (Vec::new(), Vec::new());
++        for entry in entries.iter().filter(|entry| !entry.keys.is_empty()) {
++            if written.meets(&entry.keys) {
++                invalidated.push(entry.range);
++            } else if used.meets(&entry.keys) {
++                cleaned.push(entry.range);
++            }
++        }
++        if !cleaned.is_empty() {
++            sync(&cleaned, Maintenance::Clean);
++        }
++        if !invalidated.is_empty() {
++            sync(&invalidated, Maintenance::CleanInvalidate);
++        }
++    }
++
++    /// After batches whose commands may have written `written` completed.
++    pub(crate) fn after(
++        &self,
++        written: &CopiesReached,
++        mut sync: impl FnMut(&[SyncedRange], Maintenance),
++    ) {
++        if !self.any() {
++            return;
++        }
++        let owed = self.owed.swap(false, Ordering::AcqRel);
++        let entries = lock(&self.entries);
++        let ranges: Vec<SyncedRange> = (entries.iter())
++            .filter(|entry| !entry.keys.is_empty() && (owed || written.meets(&entry.keys)))
++            .map(|entry| entry.range)
++            .collect();
++        if !ranges.is_empty() {
++            sync(&ranges, Maintenance::CleanInvalidate);
++        }
++    }
++
++    /// Whether [`after`](Self::after) would maintain an import for `written`.
++    pub(crate) fn reads_back(&self, written: &CopiesReached) -> bool {
++        self.any()
++            && (lock(&self.entries).iter())
++                .any(|entry| !entry.keys.is_empty() && written.meets(&entry.keys))
++    }
++
++    /// A batch finished with no maintenance after it.
++    pub(crate) fn owe(&self) {
++        self.owed.store(true, Ordering::Release);
++    }
++}
++
++impl Device {
++    /// `maintenance` of `ranges` by the driver, inside a section of the exit guard: none once the
++    /// process is exiting, when no command's bytes are read any more.
++    pub(crate) fn maintain_imports(&self, ranges: &[SyncedRange], maintenance: Maintenance) {
++        let Some(_busy) = exit_guard::enter() else {
++            return;
++        };
++        let ranges: Vec<vk::MappedMemoryRange<'_>> = (ranges.iter())
++            .map(|range| {
++                vk::MappedMemoryRange::default()
++                    .memory(range.memory)
++                    .offset(range.offset)
++                    .size(range.size)
++            })
++            .collect();
++        let raw = self.shared().vk();
++        // SAFETY: each range lies in a live import of the device's (its entry, whose lock the
++        // caller holds, goes before its memory is freed; the in-place check holds its own), and
++        // the driver takes imports unmapped (the module docs).
++        let done = unsafe {
++            match maintenance {
++                Maintenance::Clean => raw.flush_mapped_memory_ranges(&ranges),
++                Maintenance::CleanInvalidate => raw.invalidate_mapped_memory_ranges(&ranges),
++            }
++        };
++        exit_guard::called(match maintenance {
++            Maintenance::Clean => Call::FlushMappedMemoryRanges,
++            Maintenance::CleanInvalidate => Call::InvalidateMappedMemoryRanges,
++        });
++        if let Err(error) = done {
++            static SAID: AtomicBool = AtomicBool::new(false);
++            if !SAID.swap(true, Ordering::Relaxed) {
++                eprintln!("metal2vulkan: cache maintenance of an import failed: {error}");
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    fn range(of: u64) -> SyncedRange {
++        SyncedRange {
++            memory: vk::DeviceMemory::from_raw(of),
++            offset: 0,
++            size: 16384 * of,
++        }
++    }
++
++    fn reached(keys: &[ResourceKey]) -> CopiesReached {
++        let mut reached = CopiesReached::default();
++        keys.iter().for_each(|&key| reached.reached(key));
++        reached
++    }
++
++    type Calls = Vec<(Vec<SyncedRange>, Maintenance)>;
++
++    fn before(imports: &SyncedImports, used: &CopiesReached, written: &CopiesReached) -> Calls {
++        let mut calls = Vec::new();
++        imports.before((used, written), |ranges, what| calls.push((ranges.to_vec(), what)));
++        calls
++    }
++
++    fn after(imports: &SyncedImports, written: &CopiesReached) -> Calls {
++        let mut calls = Vec::new();
++        imports.after(written, |ranges, what| calls.push((ranges.to_vec(), what)));
++        calls
++    }
++
++    #[test]
++    fn host_sync_maintains_what_commands_reach() {
++        let imports = Arc::new(SyncedImports::default());
++        let [a, b, c] = [ResourceKey::new(), ResourceKey::new(), ResourceKey::new()];
++        let none = CopiesReached::default();
++        assert!(!imports.any());
++        assert!(before(&imports, &CopiesReached::all(), &CopiesReached::all()).is_empty());
++        let (first, second, unnamed) = (
++            imports.add(range(1)),
++            imports.add(range(2)),
++            imports.add(range(3)),
++        );
++        first.name(a);
++        second.name(b);
++        assert!(imports.any());
++        // Read by the GPU: cleaned; written: cleaned and invalidated, before and after.
++        let calls = before(&imports, &reached(&[a, b]), &reached(&[b]));
++        assert_eq!(
++            calls,
++            [
++                (vec![range(1)], Maintenance::Clean),
++                (vec![range(2)], Maintenance::CleanInvalidate)
++            ]
++        );
++        assert_eq!(
++            after(&imports, &reached(&[b])),
++            [(vec![range(2)], Maintenance::CleanInvalidate)]
++        );
++        // Nothing of theirs reached: nothing maintained.
++        assert!(before(&imports, &reached(&[c]), &none).is_empty());
++        assert!(after(&imports, &none).is_empty());
++        // Memory no use names may be any import a buffer lies in.
++        let calls = before(&imports, &CopiesReached::all(), &none);
++        assert_eq!(calls, [(vec![range(1), range(2)], Maintenance::Clean)]);
++        assert!(imports.reads_back(&CopiesReached::all()));
++        assert!(!imports.reads_back(&reached(&[a, c])) || imports.reads_back(&reached(&[a])));
++        drop(unnamed);
++        // A failed wait's maintenance is made up for once.
++        imports.owe();
++        assert_eq!(
++            after(&imports, &none),
++            [(vec![range(1), range(2)], Maintenance::CleanInvalidate)]
++        );
++        assert!(after(&imports, &none).is_empty());
++    }
++
++    #[test]
++    fn host_sync_names_go_with_the_last_pages() {
++        let imports = Arc::new(SyncedImports::default());
++        let key = ResourceKey::new();
++        let import = imports.add(range(1));
++        import.name(key);
++        import.name(key);
++        import.unname(key);
++        assert_eq!(after(&imports, &reached(&[key])).len(), 1);
++        import.unname(key);
++        assert!(after(&imports, &reached(&[key])).is_empty());
++        assert_eq!(import.range(), Some(range(1)));
++        drop(import);
++        assert!(!imports.any());
++        assert!(after(&imports, &CopiesReached::all()).is_empty());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/in_place.rs b/crates/metal2vulkan-runtime/src/in_place.rs
+index 6451154..a725c4b 100644
+--- a/crates/metal2vulkan-runtime/src/in_place.rs
++++ b/crates/metal2vulkan-runtime/src/in_place.rs
+@@ -1368,13 +1368,23 @@ impl Device {
+                 .collect();
+             String::from_utf8_lossy(&bytes).into_owned()
+         };
++        // A driver's imports that take cache maintenance (`host_sync.rs`) are its kernel driver's to
++        // offer or not (T30Mali's, and `T30_HOST_IMPORT`), which nothing above tells: a verdict
++        // reached without them holds nothing with them.
++        let mut driver_info = text(&driver.driver_info);
++        if (shared.host_import.as_ref().ok())
++            .and_then(|importer| importer.pointers())
++            .is_some_and(|pointers| pointers.syncs())
++        {
++            driver_info.push_str("; imports host pages, caches maintained");
++        }
+         DriverIdentity {
+             vendor_id: base.vendor_id,
+             device_id: base.device_id,
+             driver_version: base.driver_version,
+             driver_id: driver.driver_id.as_raw(),
+             driver_name: text(&driver.driver_name),
+-            driver_info: text(&driver.driver_info),
++            driver_info,
+             device_uuid: ids.device_uuid,
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/in_place_check.rs b/crates/metal2vulkan-runtime/src/in_place_check.rs
+index 27be15c..9a72af4 100644
+--- a/crates/metal2vulkan-runtime/src/in_place_check.rs
++++ b/crates/metal2vulkan-runtime/src/in_place_check.rs
+@@ -1444,6 +1444,7 @@ fn store_round(
+             unsafe { std::ptr::copy_nonoverlapping(word.as_ptr(), words.as_ptr().add(at), 4) };
+         }
+     }
++    pages.sync(device);
+     let stop = AtomicBool::new(false);
+     let started = Barrier::new(2);
+     let extent = (shape.width as u32, shape.height as u32);
+@@ -1470,6 +1471,7 @@ fn store_round(
+         None => return Round::NotMade(Unmade::passing("the round's writer did not run")),
+     };
+     drop(texture);
++    pages.sync(device);
+     bytes.compare(&pattern, (Some((shape, Due::Stored)), free), written)
+ }
+ 
+@@ -1620,6 +1622,15 @@ pub(crate) struct ClassPages {
+ }
+ 
+ impl ClassPages {
++    /// Cache maintenance of the pages around a kernel's stores, on a device whose GPU does not
++    /// snoop (`host_sync.rs`): the check submits those itself, where a command buffer's commit and
++    /// completion do it for the other rounds.
++    fn sync(&self, device: &Device) {
++        if let Some(range) = self.buffer.synced_range() {
++            device.maintain_imports(&[range], crate::host_sync::Maintenance::CleanInvalidate);
++        }
++    }
++
+     /// A buffer of `length` bytes in pages of `class` on `device`, where the device makes one
+     /// there; inside a section of its own. Why not, where it does not (the check's note).
+     fn make(device: &Device, class: PagesClass, length: u64) -> Result<ClassPages, Unmade> {
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 40835d2..bb23dc1 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -146,6 +146,7 @@ mod host_memory;
+ mod host_ram;
+ mod host_residency;
+ mod host_shared_pointers;
++mod host_sync;
+ mod idle_sweep;
+ mod image_barrier;
+ mod image_plan;
+diff --git a/crates/metal2vulkan-runtime/src/rebind.rs b/crates/metal2vulkan-runtime/src/rebind.rs
+index a261f31..aadd437 100644
+--- a/crates/metal2vulkan-runtime/src/rebind.rs
++++ b/crates/metal2vulkan-runtime/src/rebind.rs
+@@ -358,6 +358,11 @@ impl Default for HostedKeys {
+ }
+ 
+ impl Rebinds {
++    /// Whether the device refuses every rebind ([`Device::refuse_rebinds`]).
++    pub(super) fn refuses_all(&self) -> bool {
++        self.refused.load(Ordering::Relaxed)
++    }
++
+     /// The host addresses of the bytes of the buffer of `key` over host pages
+     /// (`HostCell::host_range`); `None` for any other key, and for a buffer gone or detached.
+     pub(super) fn host_range(&self, key: ResourceKey) -> Option<std::ops::Range<usize>> {
+diff --git a/crates/metal2vulkan-runtime/src/render/untouched.rs b/crates/metal2vulkan-runtime/src/render/untouched.rs
+index 908bcc2..eb3963c 100644
+--- a/crates/metal2vulkan-runtime/src/render/untouched.rs
++++ b/crates/metal2vulkan-runtime/src/render/untouched.rs
+@@ -31,7 +31,7 @@
+ //!   before too, as its layout holds its own colors alone; each later group is weighed as it ends.
+ 
+ use super::Instance;
+-use crate::render_pass::PassLayout;
++use crate::render_pass::{ColorTarget, PassLayout};
+ use crate::render_values::{LoadAction, StoreAction};
+ 
+ /// Whether a pass of `layout` changes no texel, nor anything else a later command sees (the
+@@ -51,8 +51,12 @@ pub(super) fn changes_nothing(layout: &PassLayout, called: bool, instances: &[In
+         }
+         _ => false,
+     };
++    // A memoryless color's clear, stored nowhere, is no texel a later command sees.
++    let unseen = |color: &ColorTarget| color.memoryless && color.store == StoreAction::DontCare;
+     let colors = layout.colors.iter().flatten().all(|color| {
+-        keeps(color.load, color.store) && color.resolve.is_none() && color.copied_resolve.is_none()
++        (keeps(color.load, color.store) || unseen(color))
++            && color.resolve.is_none()
++            && color.copied_resolve.is_none()
+     });
+     let depth_stencil = layout
+         .depth_stencil
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 7cbe94a..4fbc591 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -1412,6 +1412,51 @@ fn taken_actions(descriptor: &RenderPassDescriptor) -> RenderPassDescriptor {
+     taken
+ }
+ 
++/// Whether a pass on `device` clears each memoryless color it does not load, to the zero a
++/// fragment reads there before any draw wrote it (`clear_reach::dont_care_loads`), from its
++/// opening on. Such a color is in every instance of its pass, which records in a secondary
++/// (`render/inline_first.rs` opens no instance inline over a memoryless color that clears), so a
++/// later draw that writes it splits nothing; and no pass reads what its image's memory held, so a
++/// new one takes no zeros (`Device::new_texture_image`).
++///
++/// Of Mesa's PanVK: Mali clears an attachment in tile memory as each tile starts, and one not
++/// stored never reaches memory, while a split loads and stores every attachment, and the zeros of
++/// a new image are a full-size pass of their own. Measured on a Mali-G57 with WindowServer at
++/// 2560x1600, one traced frame: a pass of 4 draws split so took 60 ms, 11 of them its backing's
++/// clear, and new images' zeros about 29 ms. Elsewhere such a color is left out until used
++/// (`render_target::unheld`), which spares Turnip its clear. `T30_M2V_CLEAR_SCRATCH=0` in the
++/// environment turns it off, to compare.
++pub(super) fn clears_in_tiles(device: &Device) -> bool {
++    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    device.properties().description.driver_id == Some(metal2vulkan::vk::DriverId::MESA_PANVK)
++        && *ASKED.get_or_init(|| {
++            std::env::var_os("T30_M2V_CLEAR_SCRATCH").is_none_or(|value| value != "0")
++        })
++}
++
++/// Whether `color` is a memoryless color its pass, whose actions are taken ([`taken_actions`]),
++/// does not load.
++fn unloaded_memoryless(color: &RenderPassColorAttachmentDescriptor) -> bool {
++    color.load_action == LoadAction::DontCare && color.texture.as_ref().is_some_and(memoryless)
++}
++
++/// Whether [`with_tile_clears`] changes `descriptor`.
++fn takes_tile_clears(descriptor: &RenderPassDescriptor) -> bool {
++    descriptor.color_attachments.iter().any(unloaded_memoryless)
++}
++
++/// `descriptor` with each memoryless color it does not load cleared to zero.
++fn with_tile_clears(descriptor: &RenderPassDescriptor) -> RenderPassDescriptor {
++    let mut cleared = descriptor.clone();
++    for color in &mut cleared.color_attachments {
++        if unloaded_memoryless(color) {
++            color.load_action = LoadAction::Clear;
++            color.clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
++        }
++    }
++    cleared
++}
++
+ /// Whether `texture` is memoryless.
+ fn memoryless(texture: &Texture) -> bool {
+     texture.is_memoryless()
+@@ -1567,6 +1612,15 @@ pub(super) fn layout(
+         }
+         false => descriptor,
+     };
++    // A memoryless color a tiler clears in its tile memory for nothing ([`clears_in_tiles`]).
++    let in_tiles;
++    let descriptor = match clears_in_tiles(device) && takes_tile_clears(descriptor) {
++        true => {
++            in_tiles = with_tile_clears(descriptor);
++            &in_tiles
++        }
++        false => descriptor,
++    };
+     // One entry each color attachment: room for them all at once, so no color target moves.
+     let mut colors: Vec<Option<ColorTarget>> =
+         Vec::with_capacity(descriptor.color_attachments.len());
+diff --git a/crates/metal2vulkan-runtime/src/tests/unheld_colors.rs b/crates/metal2vulkan-runtime/src/tests/unheld_colors.rs
+index 652d5a1..01f571e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/unheld_colors.rs
++++ b/crates/metal2vulkan-runtime/src/tests/unheld_colors.rs
+@@ -532,3 +532,69 @@ fn held_colors_stay_in_every_render_pass() {
+         );
+     }
+ }
++
++/// Where the driver clears such a color in tile memory (`render_pass::clears_in_tiles`, PanVK), a
++/// pass whose later draws write it runs in one instance that holds and clears it, takes no
++/// backing, and its texture takes no zeros of its own; elsewhere it splits as above. Of the pass's
++/// structure alone, so it runs on a driver that executes nothing too.
++#[test]
++fn a_color_cleared_in_tiles_splits_nothing() {
++    for load in LOADS {
++        let scratch = Scratch::new(&format!("tiles-{load:?}"));
++        let device = device(&scratch.0);
++        let queue = device.new_command_queue().unwrap();
++        let vertices = library(&device, "rt6_resolves");
++        let steps = library(&device, "mli_memoryless_step");
++        let pf = PixelFormat::RGBA32Uint;
++        let at = (&vertices, "rt6_resolve_full");
++        let seed = state(
++            &device,
++            at,
++            (&steps, "mli_count_seed"),
++            &[color(pf, true), color(pf, false)],
++        );
++        let step = state(
++            &device,
++            at,
++            (&steps, "mli_tag_step"),
++            &[color(pf, false), color(pf, true)],
++        );
++        let made = device.work_counts();
++        let count = target(&device, pf);
++        let tag = memoryless(&device, pf);
++        let zeroed = device.work_counts().memoryless_textures_zeroed - made.memoryless_textures_zeroed;
++        let clear = ClearColor::new(9.0, 9.0, 9.0, 9.0);
++        let descriptor = pass(&count, (load, clear), (&tag, 1));
++        let (_, before, after) = run(
++            &device,
++            &queue,
++            &descriptor,
++            |encoder, _| {
++                full(encoder, &seed);
++                full(encoder, &step);
++            },
++            (&count, 16),
++        );
++        let splits = after.instance_splits_memoryless_write - before.instance_splits_memoryless_write;
++        let (left_out, held, clears) = instances(&device, 1);
++        let tiles = crate::render_pass::clears_in_tiles(&device);
++        println!(
++            "UNHELD-TILES {load:?} on {}: in tiles {tiles}, splits {splits}, zeroed {zeroed}, \
++             left out {left_out}, held {held}, clears {clears}",
++            device.name()
++        );
++        if tiles {
++            assert_eq!((splits, zeroed), (0, 0), "{load:?}: no split, no zeros");
++            assert!(!left_out && held && clears, "{load:?}: held and cleared");
++        } else {
++            assert_eq!(splits, 1, "{load:?}: the write's split");
++            assert!(left_out && held, "{load:?}: left out, then held");
++        }
++        // A pass that draws nothing changes no texel a later command sees: skipped as before.
++        let mut nothing = pass(&count, (LoadAction::Load, clear), (&tag, 1));
++        nothing.color_attachments[0].load_action = LoadAction::Load;
++        let (_, before, after) = run(&device, &queue, &nothing, |_, _| {}, (&count, 16));
++        let skipped = after.untouched_passes_skipped - before.untouched_passes_skipped;
++        assert_eq!(skipped, 1, "{load:?}: the pass without a draw");
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 8f13526..9c52d64 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4486,7 +4486,10 @@ impl Device {
+                 first.mark_overwritable();
+             }
+         }
+-        if memoryless && !image.lazily_allocated() {
++        // Nor where every pass clears it before a fragment or a resolve reads it.
++        let cleared = image_aspects(image.plan.format).contains(ImageAspectFlags::COLOR)
++            && crate::render_pass::clears_in_tiles(self);
++        if memoryless && !cleared && !image.lazily_allocated() {
+             self.zero_memoryless(&image)?;
+         }
+         Ok(image)
+diff --git a/crates/metal2vulkan-runtime/src/texture/ycbcr_planes.rs b/crates/metal2vulkan-runtime/src/texture/ycbcr_planes.rs
+index 55effb7..58d5c3d 100644
+--- a/crates/metal2vulkan-runtime/src/texture/ycbcr_planes.rs
++++ b/crates/metal2vulkan-runtime/src/texture/ycbcr_planes.rs
+@@ -18,10 +18,20 @@
+ //!   caller's `VkBuffer`, none: an image bound to imported memory starts `UNDEFINED`
+ //!   (`VUID-VkImageCreateInfo-pNext-01443`), whose move the device's check covers for
+ //!   single-plane images alone (`in_place_check.rs`), so the texel buffer reads the planes there.
++//!   A no-copy buffer the GPU uses through a copy of its pages in memory the device allocated
++//!   (`copied.rs`) is memory of the runtime's own, which only a rebind to other pages would move:
++//!   it takes an image where the device refuses every rebind (`Device::refuse_rebinds`). So does
++//!   an import of its pages by their pointer on a driver whose first move keeps a linear image's
++//!   bytes ([`undefined_keeps_linear_bytes`]): the image, made for host allocations, starts
++//!   `UNDEFINED` and loses nothing.
+ //! - **Its layout** is the driver's: the image is taken where its planes lie at the surface's
+ //!   offsets and row pitches from the luma plane's first byte, at an offset of the memory that
+-//!   meets its alignment, within the buffer, in a memory type it takes; elsewhere the texel buffer
+-//!   reads the planes.
++//!   meets its alignment, within the buffer, in a memory type it takes. Where the driver's own
++//!   layout is another (an IOSurface pads its luma plane as its maker chose) and the driver is one
++//!   whose first move keeps a linear image's bytes ([`undefined_keeps_linear_bytes`]), a
++//!   `DRM_FORMAT_MOD_LINEAR` image whose two planes are laid out at the surface's offsets and
++//!   pitches is taken instead, which Vulkan makes `UNDEFINED`
++//!   (`VUID-VkImageCreateInfo-initialLayout-12478`). Elsewhere the texel buffer reads the planes.
+ //! - **What a sample answers** is the device's: its conversion of the codes (the surface's matrix
+ //!   and range, Metal's reconstruction) and its filter, announced `ycbcr-filter-not-exact` where
+ //!   the image is made.
+@@ -148,7 +158,24 @@ impl Device {
+         ) {
+             return Ok(Err(KeptTexels::ExportableBlock));
+         }
+-        if texels.buffer.caller_memory().is_some() || bound != crate::memory::BoundMemory::Own {
++        // A copied no-copy buffer's bytes for the GPU (`copied.rs`) are memory the device
++        // allocated, which only a rebind moves.
++        let copied = texels.buffer.caller_memory() == Some(crate::buffer::CallerMemory::HostPages)
++            && texels.buffer.copied()
++            && self.shared().rebinds.refuses_all();
++        let host_pages = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
++        #[cfg(unix)]
++        let imported = texels.buffer.caller_memory()
++            == Some(crate::buffer::CallerMemory::HostPages)
++            && bound == crate::memory::BoundMemory::External(host_pages)
++            && undefined_keeps_linear_bytes(self.properties().description.driver_id)
++            && self.shared().rebinds.refuses_all();
++        #[cfg(not(unix))]
++        let imported = false;
++        if !imported
++            && (texels.buffer.caller_memory().is_some() && !copied
++                || bound != crate::memory::BoundMemory::Own)
++        {
+             return Ok(Err(KeptTexels::Memory));
+         }
+         let [luma_at, luma_row] = planes.luma.map(u64::from);
+@@ -159,7 +186,13 @@ impl Device {
+         let shared = self.shared();
+         let raw_device = shared.vk();
+         let format: vk::Format = sampler.format().into();
+-        let info = shared.sharing().image(
++        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(host_pages);
++        // An image of imported memory starts `UNDEFINED` (`VUID-VkImageCreateInfo-pNext-01443`).
++        let mut initial = match imported {
++            true => vk::ImageLayout::UNDEFINED,
++            false => vk::ImageLayout::PREINITIALIZED,
++        };
++        let mut info = shared.sharing().image(
+             vk::ImageCreateInfo::default()
+                 .image_type(vk::ImageType::TYPE_2D)
+                 .format(format)
+@@ -173,19 +206,22 @@ impl Device {
+                 .samples(vk::SampleCountFlags::TYPE_1)
+                 .tiling(vk::ImageTiling::LINEAR)
+                 .usage(vk::ImageUsageFlags::SAMPLED)
+-                .initial_layout(vk::ImageLayout::PREINITIALIZED),
++                .initial_layout(initial),
+         );
+         let limits = self.image_limits(&info, &[])?;
++        if imported {
++            info = info.push_next(&mut external);
++        }
+         if width > limits.max_extent.width || height > limits.max_extent.height {
+             return Ok(Err(KeptTexels::Conversion));
+         }
+         // SAFETY: the device is live and `info` valid and within its limits.
+-        let image = unsafe { creation::image(raw_device, &info) }?;
++        let mut image = unsafe { creation::image(raw_device, &info) }?;
+         let unwind = |image| {
+             // SAFETY: the image is live, and no command uses it.
+             unsafe { release::object(raw_device, image) };
+         };
+-        let (requirements, dedicated) = super::in_place_image::requirements_of(raw_device, image);
++        let (mut requirements, mut dedicated) = super::in_place_image::requirements_of(raw_device, image);
+         let plane = |aspect| vk::ImageSubresource {
+             aspect_mask: aspect,
+             mip_level: 0,
+@@ -199,10 +235,36 @@ impl Device {
+         let (memory, buffer_offset, type_index) = texels.buffer.memory();
+         let at = buffer_offset + start + luma_at;
+         let room = texels.buffer.memory_room().saturating_sub(start + luma_at);
+-        let lies = luma.offset == 0
+-            && luma.row_pitch == luma_row
+-            && chroma.offset == chroma_at - luma_at
+-            && chroma.row_pitch == chroma_row;
++        let lies_at = |luma: &vk::SubresourceLayout, chroma: &vk::SubresourceLayout| {
++            luma.offset == 0
++                && luma.row_pitch == luma_row
++                && chroma.offset == chroma_at - luma_at
++                && chroma.row_pitch == chroma_row
++        };
++        let mut lies = lies_at(&luma, &chroma);
++        #[cfg(unix)]
++        if !lies {
++            let rows = [(0, luma_row), (chroma_at - luma_at, chroma_row)];
++            let explicit = self.explicit_planes_image((format, imported), [width, height], rows)?;
++            if let Some(explicit) = explicit {
++                unwind(image);
++                image = explicit;
++                initial = vk::ImageLayout::UNDEFINED;
++                (requirements, dedicated) =
++                    super::in_place_image::requirements_of(raw_device, image);
++                // SAFETY: `image` is a live image of a DRM format modifier's tiling, whose two
++                // memory planes are its planes (`explicit_planes_image`).
++                let [luma, chroma] = [
++                    vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
++                    vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
++                ]
++                .map(|aspect| unsafe {
++                    raw_device.get_image_subresource_layout(image, plane(aspect))
++                });
++                exit_guard::called(Call::GetImageSubresourceLayout);
++                lies = lies_at(&luma, &chroma);
++            }
++        }
+         if dedicated
+             || !lies
+             || !at.is_multiple_of(requirements.alignment.max(1))
+@@ -247,14 +309,10 @@ impl Device {
+                 return Err(vulkan(error));
+             }
+         };
+-        // Leaving `PREINITIALIZED` keeps the bytes the image holds: the planes'. Its colour
++        // Leaving `PREINITIALIZED` keeps the bytes the image holds: the planes'. Leaving
++        // `UNDEFINED` keeps them on the drivers `explicit_planes_image` makes one for. Its colour
+         // aspect is every plane of the image, which is not disjoint.
+-        let first = FirstMove::new(
+-            image,
+-            sampler.format(),
+-            vk::ImageLayout::PREINITIALIZED,
+-            None,
+-        );
++        let first = FirstMove::new(image, sampler.format(), initial, None);
+         let made = Arc::new(PlanesImage {
+             device: self.clone(),
+             image,
+@@ -268,6 +326,143 @@ impl Device {
+         announce(self, sampler);
+         Ok(Ok(made))
+     }
++
++    /// The unbound `DRM_FORMAT_MOD_LINEAR` image of the two-plane `format` whose planes lie at
++    /// `rows` (each plane's offset and row pitch), for memory of the runtime's own, or where
++    /// `imported`, of the caller's pages imported by their pointer; `None` where
++    /// the driver's first move may not keep its bytes ([`undefined_keeps_linear_bytes`]), or the
++    /// device enables no such image, lists none of two planes that is sampled with Metal's
++    /// reconstruction, or refuses this one.
++    #[cfg(unix)]
++    fn explicit_planes_image(
++        &self,
++        (format, imported): (vk::Format, bool),
++        [width, height]: [u32; 2],
++        rows: [(u64, u64); 2],
++    ) -> Result<Option<vk::Image>, Error> {
++        use crate::dma_buf::DRM_FORMAT_MOD_LINEAR;
++        if !undefined_keeps_linear_bytes(self.properties().description.driver_id)
++            || !self.makes_modifier_images()
++            || rows
++                .iter()
++                .any(|&(_, row)| self.explicit_plane_pitch(row).is_some())
++        {
++            return Ok(None);
++        }
++        let shared = self.shared();
++        // The modifiers the device lists for the format: the count, then the entries.
++        let mut listed: Vec<vk::DrmFormatModifierPropertiesEXT> = Vec::new();
++        for _ in 0..2 {
++            let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
++            if !listed.is_empty() {
++                list = list.drm_format_modifier_properties(&mut listed);
++            }
++            let mut properties = vk::FormatProperties2::default().push_next(&mut list);
++            // SAFETY: the physical device is the instance's, whose device enables the extension;
++            // the list holds as many entries as its count, or none.
++            unsafe {
++                shared.instance.raw.get_physical_device_format_properties2(
++                    shared.physical,
++                    format,
++                    &mut properties,
++                );
++            }
++            let count = list.drm_format_modifier_count as usize;
++            if listed.is_empty() {
++                listed.resize(count, Default::default());
++            } else {
++                listed.truncate(count);
++            }
++        }
++        let needs = vk::FormatFeatureFlags::SAMPLED_IMAGE
++            | vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES
++            | vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER;
++        if !listed.iter().any(|entry| {
++            entry.drm_format_modifier == DRM_FORMAT_MOD_LINEAR
++                && entry.drm_format_modifier_plane_count == 2
++                && entry.drm_format_modifier_tiling_features.contains(needs)
++        }) {
++            return Ok(None);
++        }
++        let families = &shared.queue_families;
++        let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
++            .drm_format_modifier(DRM_FORMAT_MOD_LINEAR);
++        modifier = match families.len() > 1 {
++            true => modifier
++                .sharing_mode(vk::SharingMode::CONCURRENT)
++                .queue_family_indices(families),
++            false => modifier.sharing_mode(vk::SharingMode::EXCLUSIVE),
++        };
++        let host_pages = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
++        let mut handle =
++            vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(host_pages);
++        let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
++            .format(format)
++            .ty(vk::ImageType::TYPE_2D)
++            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
++            .usage(vk::ImageUsageFlags::SAMPLED)
++            .push_next(&mut modifier);
++        if imported {
++            query = query.push_next(&mut handle);
++        }
++        let mut answer = vk::ImageFormatProperties2::default();
++        // SAFETY: as above; the query's chain lives for the call.
++        let asked = unsafe {
++            shared
++                .instance
++                .raw
++                .get_physical_device_image_format_properties2(shared.physical, &query, &mut answer)
++        };
++        let extent = answer.image_format_properties.max_extent;
++        if asked.is_err() || width > extent.width || height > extent.height {
++            return Ok(None);
++        }
++        let planes = rows.map(|(offset, row_pitch)| vk::SubresourceLayout {
++            offset,
++            size: 0,
++            row_pitch,
++            array_pitch: 0,
++            depth_pitch: 0,
++        });
++        let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
++            .drm_format_modifier(DRM_FORMAT_MOD_LINEAR)
++            .plane_layouts(&planes);
++        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(host_pages);
++        let mut info = shared
++            .sharing()
++            .image(
++                vk::ImageCreateInfo::default()
++                    .image_type(vk::ImageType::TYPE_2D)
++                    .format(format)
++                    .extent(vk::Extent3D {
++                        width,
++                        height,
++                        depth: 1,
++                    })
++                    .mip_levels(1)
++                    .array_layers(1)
++                    .samples(vk::SampleCountFlags::TYPE_1)
++                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
++                    .usage(vk::ImageUsageFlags::SAMPLED)
++                    .initial_layout(vk::ImageLayout::UNDEFINED),
++            )
++            .push_next(&mut explicit);
++        if imported {
++            info = info.push_next(&mut external);
++        }
++        // SAFETY: the device is live and enables the extension; `info` and its chain are valid,
++        // within the limits asked above, its planes as many as the modifier's.
++        Ok(unsafe { creation::image_or_refusal(shared.vk(), &info) }?.ok())
++    }
++}
++
++/// Whether the driver's move of a linear image out of `UNDEFINED` keeps its bytes. Vulkan lets
++/// one discard them, and an image of a DRM format modifier's tiling starts there. Mesa's PanVK
++/// does nothing to an image at a layout change of its job manager backend (it reads no old layout
++/// there), and the other backend reads it for `PREINITIALIZED` alone. Asked of no other driver.
++#[cfg(unix)]
++fn undefined_keeps_linear_bytes(driver: Option<metal2vulkan::vk::DriverId>) -> bool {
++    driver == Some(metal2vulkan::vk::DriverId::MESA_PANVK)
+ }
+ 
+ /// The notice of a planes image of `sampler` (the module docs).

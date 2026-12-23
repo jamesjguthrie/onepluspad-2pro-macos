@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.t30.videodecoder</string>
+  <key>CFBundleName</key><string>T30VideoDecoder</string>
+  <key>CFBundleExecutable</key><string>T30VideoDecoder</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+  <key>CMClassImplementations</key><array><dict>
+    <key>CMClassID</key><string>com.apple.videotoolbox.videodecoder</string>
+    <key>CMClassImplementationID</key><string>org.t30.videodecoder.hevc</string>
+    <key>CMClassImplementationName</key><string>MT6789 HEVC decoder</string>
+    <key>CMClassImplementationVersion</key><integer>1</integer>
+    <key>CMFactoryFunction</key><string>T30VideoDecoder_CreateInstance</string>
+    <key>CMManufacturer</key><string>T30 port</string>
+    <key>CMCopyright</key><string>BSD-2-Clause-Patent</string>
+    <key>CMExecutableArchitectures</key><array><string>arm64</string><string>arm64e</string></array>
+    <key>CMMatchingInfo</key><dict>
+      <key>VTCodecType</key><string>hvc1</string>
+      <key>VTIsHardwareAccelerated</key><true/>
+      <key>VTRating</key><integer>400</integer>
+      <key>VTSupportedProfileArray</key><array><integer>1</integer><integer>2</integer></array>
+      <key>VTPerProfileDetails</key><dict>
+        <key>1</key><dict><key>VTMaxPlaybackLevel</key><integer>153</integer></dict>
+        <key>2</key><dict><key>VTMaxPlaybackLevel</key><integer>153</integer></dict>
+      </dict>
+    </dict>
+  </dict></array>
+</dict></plist>

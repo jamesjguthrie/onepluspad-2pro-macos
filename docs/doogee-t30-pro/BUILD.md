@@ -30,3 +30,14 @@ All scripts are in `tools/doogee-t30-pro/`. They need Docker on an x86_64 Linux 
    ```
 
 The bootloader must be unlocked, which erases the tablet. The survey describes how a single attempt is set up in `misc` so that the watchdog returns the tablet to Android. A wrong write can leave the tablet unable to start, so keep a verified backup of every partition before writing anything. Only tested on one tablet.
+
+## The full system
+
+The steps above are the smallest test. The desktop needs more parts, and there is no single script for all of them yet:
+
+- **Drivers:** `drivers/build.sh NAME` compiles one against the kernel build; `collection/link.sh` links them with Apple's extensions into a kernel collection.
+- **Vulkan:** Mesa main at `6e089a555ae` with `userland/panvk/mesa-main-patches/*.patch` in name order (`git apply`). See [`userland/panvk/README.md`](../../tools/doogee-t30-pro/userland/panvk/README.md).
+- **Metal:** metal2vulkan at `46e7cc96a284` with this repository's `userland/metal/patches`, then `userland/t30metal/m2v-patches` (`git apply`); `userland/t30metal/build.sh` builds the plugin.
+- **Video:** `userland/t30vt/build.sh` builds the VideoToolbox plug-in. See [its README](../../tools/doogee-t30-pro/userland/t30vt/README.md).
+
+The scripts expect the directory layout of the build machine they were written on, so read them before running them. macOS itself comes from Apple's own restore image and is not part of this repository.

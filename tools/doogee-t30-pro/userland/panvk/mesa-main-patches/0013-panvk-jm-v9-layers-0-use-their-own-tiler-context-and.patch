@@ -1,0 +1,57 @@
+SPDX-License-Identifier: MIT
+
+panvk/jm: v9 layers > 0 use their own tiler context and frame-shader DCDs
+
+The job manager draws one layer at a time, each into a tiler context of
+its own with a single layer. The v9 FBD selects the polygon list with
+internal_layer_index = layer - layer_offset, and layer_offset stayed 0:
+layer N read list N of a one-layer context, so every layer but the first
+rendered from tiler state nobody wrote (MMU faults, wrong results). Set
+layer_offset to the layer of the context in use, as CSF does per tiler
+descriptor, so the index is 0 while the frame argument stays the layer.
+
+The FBD loop also stepped the frame-shader DCD pointer by three DRAW
+descriptors per layer, but on v9 alloc_pre_post_dcds() makes one set for
+all layers (the frame shaders read the layer from the frame argument),
+so layers > 0 pointed past it. Keep the step for Bifrost only.
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index 18d048bd24f..44220d4d561 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -181,7 +181,13 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+ 
+          fbd_info.layer = layer_id;
+          fbd_info.frame_shaders = fs;
++#if PAN_ARCH < 9
++         /* Bifrost has a set of frame-shader DCDs per layer, each with the
++          * layer in its push uniforms. The v9 frame shaders read the layer
++          * from the FBD frame argument: alloc_pre_post_dcds() makes one set
++          * for all layers. */
+          fbd_info.frame_shaders.dcd_pointer += layer_id * 3 * pan_size(DRAW);
++#endif
+ 
+          const struct pan_fb_descs fb_descs = {
+             .fbd = fbd.cpu,
+@@ -312,10 +318,19 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+ out_set_layer_ctx:
+-   if (PAN_ARCH >= 9)
++   if (PAN_ARCH >= 9) {
+       batch->tiler.ctx.valhall.desc = tiler_desc;
+-   else
++      /* The job manager gives each layer a tiler context of its own, with one
++       * layer: draws run once per layer and the vertex shader does not write
++       * the layer. The FBD picks the polygon list as layer - layer_offset
++       * (internal_layer_index), which must be 0 here; the frame argument stays
++       * the layer. MAX_FRAMEBUFFER_LAYERS is 256: it fits the 8 bits.
++       */
++      assert(layer_idx < 256);
++      batch->tiler.ctx.valhall.layer_offset = layer_idx;
++   } else {
+       batch->tiler.ctx.bifrost.desc = tiler_desc;
++   }
+ 
+    return VK_SUCCESS;
+ }

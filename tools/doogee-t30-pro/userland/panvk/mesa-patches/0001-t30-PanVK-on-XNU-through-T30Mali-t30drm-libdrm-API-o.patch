@@ -1,0 +1,2256 @@
+SPDX-License-Identifier: MIT
+
+t30: PanVK on XNU through T30Mali (t30drm: libdrm API over IOKit)
+
+Darwin build of PanVK for the Doogee T30 Pro Mali-G57 (Valhall v9, job manager, on top of MR !40244):
+src/t30drm stands in for libdrm (panfrost ioctls -> T30Mali user client, DRM syncobjs emulated on its fences),
+pan_kmod_os.h routes open/close/mmap/munmap of kmod fds there, Apple guards for vk_image drm_format_mod,
+sysinfo and sysmacros.
+
+diff --git a/meson.build b/meson.build
+index f2b32e7fbe5..fb9d054c1a5 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1797,6 +1797,7 @@ if _drm_blame != ''
+   message('libdrm @0@ needed because @1@ has the highest requirement'.format(_drm_ver, _drm_blame))
+ endif
+ 
++with_t30drm = false
+ allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
+ 
+ with_gallium_drisw_kms = false
+@@ -1806,6 +1807,14 @@ if system_has_kms_drm
+     required : with_dri2 or with_dri or with_gbm,
+     allow_fallback: allow_fallback_for_libdrm,
+   )
++elif host_machine.system() == 'darwin' and with_panfrost_vk
++  # PanVK on XNU: libdrm's API answered by the T30Mali IOKit driver (src/t30drm)
++  dep_libdrm = declare_dependency(
++    include_directories : include_directories('src/t30drm', 'include/drm-uapi'),
++    link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation', '-framework', 'CoreGraphics',
++                 '-framework', 'Foundation', '-framework', 'QuartzCore', '-Wl,-undefined,dynamic_lookup'],
++  )
++  with_t30drm = true
+ else
+   # We should prevent libdrm from being available when the target doesn't have it to avoid transitive
+   # dependencies (such as vk-runtime) linking to it
+diff --git a/src/meson.build b/src/meson.build
+index a4f80844f17..e0a80ce1ed9 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -5,6 +5,9 @@ subdir('gtest')
+ subdir('c11/impl')
+ subdir('android_stub')
+ subdir('util')
++if with_t30drm
++  subdir('t30drm')
++endif
+ 
+ inc_mesa = include_directories('mesa')
+ inc_src = include_directories('.')
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 53ba57820bd..c8b956bdeac 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -22,6 +22,8 @@
+ #include <unistd.h>
+ #include <xf86drm.h>
+ 
++#include "pan_kmod_os.h"
++
+ #include "drm-uapi/drm.h"
+ 
+ #include "util/cache_ops.h"
+@@ -696,7 +698,7 @@ pan_kmod_bo_mmap(struct pan_kmod_bo *bo, off_t bo_offset, size_t size, int prot,
+    if (mmap_offset < 0)
+       return MAP_FAILED;
+ 
+-   host_addr = os_mmap(host_addr, size, prot, flags, bo->dev->fd,
++   host_addr = pan_kmod_os_mmap(host_addr, size, prot, flags, bo->dev->fd,
+                        mmap_offset + bo_offset);
+    if (host_addr == MAP_FAILED)
+       mesa_loge("mmap(..., size=%zu, prot=%d, flags=0x%x) failed: %s",
+diff --git a/src/panfrost/lib/kmod/pan_kmod_backend.h b/src/panfrost/lib/kmod/pan_kmod_backend.h
+index 6832f93af61..86b42820696 100644
+--- a/src/panfrost/lib/kmod/pan_kmod_backend.h
++++ b/src/panfrost/lib/kmod/pan_kmod_backend.h
+@@ -31,7 +31,7 @@ static inline void
+ pan_kmod_dev_cleanup(struct pan_kmod_dev *dev)
+ {
+    if (dev->flags & PAN_KMOD_DEV_FLAG_OWNS_FD)
+-      close(dev->fd);
++      pan_kmod_os_close(dev->fd);
+ 
+    util_dynarray_fini(&dev->pending_bo_syncs.array);
+    util_sparse_array_finish(&dev->handle_to_bo.array);
+diff --git a/src/panfrost/lib/kmod/pan_kmod_os.h b/src/panfrost/lib/kmod/pan_kmod_os.h
+new file mode 100644
+index 00000000000..a3c4f0a87dc
+--- /dev/null
++++ b/src/panfrost/lib/kmod/pan_kmod_os.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: MIT */
++/* OS calls on a kmod device fd and its BO mappings. On Darwin the fd and the mappings belong to t30drm (T30Mali over IOKit). */
++#pragma once
++
++#ifdef __APPLE__
++#include "t30drm.h"
++#define pan_kmod_os_open   t30drm_open
++#define pan_kmod_os_close  t30drm_close
++#define pan_kmod_os_mmap   t30drm_mmap
++#define pan_kmod_os_munmap t30drm_munmap
++#else
++#include <fcntl.h>
++#include <unistd.h>
++#include "util/os_mman.h"
++#define pan_kmod_os_open   open
++#define pan_kmod_os_close  close
++#define pan_kmod_os_mmap   os_mmap
++#define pan_kmod_os_munmap os_munmap
++#endif
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index dc5e3cc1d14..dee8701166c 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -200,6 +200,7 @@ libvulkan_panfrost = shared_library(
+     libpanfrost_decode,
+     libpanfrost_lib,
+     libpanfrost_compiler,
++    with_t30drm ? [libt30drm] : [],
+   ],
+   dependencies : [
+     dep_dl,
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index 0a62339d925..870294069f0 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -71,7 +71,7 @@ panvk_memory_munmap(struct panvk_device_memory *mem)
+ {
+    if (mem->addr.host) {
+       ASSERTED int ret =
+-         os_munmap((void *)mem->addr.host, pan_kmod_bo_size(mem->bo));
++         pan_kmod_os_munmap((void *)mem->addr.host, pan_kmod_bo_size(mem->bo));
+ 
+       assert(!ret);
+       mem->addr.host = NULL;
+@@ -269,7 +269,7 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
+                             pan_kmod_bo_size(mem->bo));
+ 
+       if (mem->debug.host_mapping)
+-         os_munmap(mem->debug.host_mapping, pan_kmod_bo_size(mem->bo));
++         pan_kmod_os_munmap(mem->debug.host_mapping, pan_kmod_bo_size(mem->bo));
+    }
+ 
+    panvk_memory_munmap(mem);
+diff --git a/src/panfrost/vulkan/panvk_host_copy.c b/src/panfrost/vulkan/panvk_host_copy.c
+index fc4f743179e..489dd6c7f75 100644
+--- a/src/panfrost/vulkan/panvk_host_copy.c
++++ b/src/panfrost/vulkan/panvk_host_copy.c
+@@ -262,7 +262,7 @@ munmap_planes(struct panvk_image *img,
+       /* No need to call pan_kmod_flush_bo_map_syncs() even if we've written to
+        * the image. This will be done just before the next submit. */
+       ASSERTED int ret =
+-         os_munmap(plane_ptrs[i], pan_kmod_bo_size(img->planes[i].mem->bo));
++         pan_kmod_os_munmap(plane_ptrs[i], pan_kmod_bo_size(img->planes[i].mem->bo));
+       assert(!ret);
+ 
+       /* Make sure we reset all mapping entries pointing to the same virtual
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index dfb7934c304..1b4f878d155 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -10,7 +10,9 @@
+  */
+ 
+ #include <sys/stat.h>
++#ifndef __APPLE__
+ #include <sys/sysinfo.h>
++#endif
+ 
+ #include "util/disk_cache.h"
+ #include "util/os_misc.h"
+@@ -73,7 +75,7 @@ create_kmod_dev(struct panvk_physical_device *device,
+    drmVersionPtr version;
+    int fd;
+ 
+-   fd = open(path, O_RDWR | O_CLOEXEC);
++   fd = pan_kmod_os_open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                           "failed to open device %s", path);
+@@ -81,7 +83,7 @@ create_kmod_dev(struct panvk_physical_device *device,
+ 
+    version = drmGetVersion(fd);
+    if (!version) {
+-      close(fd);
++      pan_kmod_os_close(fd);
+       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                           "failed to query kernel driver version for device %s",
+                           path);
+@@ -89,7 +91,7 @@ create_kmod_dev(struct panvk_physical_device *device,
+ 
+    if (strcmp(version->name, "panfrost") && strcmp(version->name, "panthor")) {
+       drmFreeVersion(version);
+-      close(fd);
++      pan_kmod_os_close(fd);
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
+ 
+@@ -106,14 +108,14 @@ create_kmod_dev(struct panvk_physical_device *device,
+    device->kmod.dev = pan_kmod_dev_create(fd, flags, &instance->kmod.allocator);
+ 
+    if (!device->kmod.dev) {
+-      close(fd);
++      pan_kmod_os_close(fd);
+       return panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                           "cannot create device");
+    }
+ 
+    device->kmod.path = strdup(path);
+    if (!device->kmod.path) {
+-      close(fd);
++      pan_kmod_os_close(fd);
+       return panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                           "cannot create device");
+    }
+@@ -229,10 +231,15 @@ get_core_masks(struct panvk_physical_device *device,
+ static uint64_t
+ get_system_heap_size()
+ {
++#ifdef __APPLE__
++   uint64_t total_ram = 0;
++   os_get_total_physical_memory(&total_ram);
++#else
+    struct sysinfo info;
+    sysinfo(&info);
+ 
+    uint64_t total_ram = (uint64_t)info.totalram * info.mem_unit;
++#endif
+ 
+    /* We don't want to burn too much ram with the GPU.  If the user has 4GiB
+     * or less, we use at most half.  If they have more than 4GiB, we use 3/4.
+diff --git a/src/panfrost/vulkan/panvk_priv_bo.c b/src/panfrost/vulkan/panvk_priv_bo.c
+index c9daf80c934..340c6b419e3 100644
+--- a/src/panfrost/vulkan/panvk_priv_bo.c
++++ b/src/panfrost/vulkan/panvk_priv_bo.c
+@@ -95,7 +95,7 @@ err_return_va:
+ 
+ err_munmap_bo:
+    if (priv_bo->addr.host) {
+-      ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(bo));
++      ret = pan_kmod_os_munmap(priv_bo->addr.host, pan_kmod_bo_size(bo));
+       assert(!ret);
+    }
+ 
+@@ -151,7 +151,7 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
+    }
+ 
+    if (priv_bo->addr.host) {
+-      ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(priv_bo->bo));
++      ret = pan_kmod_os_munmap(priv_bo->addr.host, pan_kmod_bo_size(priv_bo->bo));
+       assert(!ret);
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 1f4089a0101..4cf80117e99 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -397,7 +397,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    };
+ 
+    int fd = PAN_ARCH <= 9 ?
+-      open(physical_device->kmod.path, O_RDWR | O_CLOEXEC) :
++      pan_kmod_os_open(physical_device->kmod.path, O_RDWR | O_CLOEXEC) :
+       os_dupfd_cloexec(physical_device->kmod.dev->fd);
+ 
+    device->kmod.dev = pan_kmod_dev_create(fd,
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 08b0f20aacf..b5a067fc248 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -9,7 +9,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifndef __APPLE__
+ #include <sys/sysmacros.h>
++#endif
+ 
+ #include "git_sha1.h"
+ 
+diff --git a/src/t30drm/T30MaliABI.h b/src/t30drm/T30MaliABI.h
+new file mode 100644
+index 00000000000..895f5352c5c
+--- /dev/null
++++ b/src/t30drm/T30MaliABI.h
+@@ -0,0 +1,97 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef T30_MALI_ABI_H
++#define T30_MALI_ABI_H
++#include <stdint.h>
++
++/* Wire ABI of T30Mali, the kernel driver of the Doogee T30 Pro's Mali-G57 MC2 (Valhall, job manager), for the external methods of
++ * its user client (IOServiceOpen on "T30Mali", type 0). Fixed little-endian records, both sides arm64; unknown versions, flags and
++ * methods are refused. The meaning follows Linux panfrost's uAPI (include/uapi/drm/panfrost_drm.h) so that a Mesa pan_kmod backend
++ * and PanVK's job-manager submit path can map call for call:
++ *   GetParams    the PANFROST_PARAM_* values, read once from the GPU
++ *   BoCreate     DRM_IOCTL_PANFROST_CREATE_BO: the kernel chooses the GPU address (as panfrost, in [va_start, va_end))
++ *   BoCpuMap     DRM_IOCTL_PANFROST_MMAP_BO: a token for IOConnectMapMemory64 (memory type = token); CPU mappings are write-combined
++ *   Submit       DRM_IOCTL_PANFROST_SUBMIT: one job chain; slot 0 when requirements has T30MaliSubmitFragment, else slot 1; the
++ *                listed BOs are kept alive until the chain is done; waits replace in_syncs, the returned fence replaces out_sync
++ *   WaitFence    drmSyncobjWait on that out_sync;   WaitBo  DRM_IOCTL_PANFROST_WAIT_BO
++ * Each connection has its own GPU address space. A chain that faults, or runs longer than 2 s, fails (wait result -1) and the GPU is
++ * reset; other connections' queued chains go on after the reset. */
++enum {
++    T30MaliAbiVersion = 1,
++    T30MaliMethodGetParams = 0,
++    T30MaliMethodBoCreate = 1,
++    T30MaliMethodBoFree = 2,
++    T30MaliMethodBoCpuMap = 3,
++    T30MaliMethodSubmit = 4,
++    T30MaliMethodWaitFence = 5,
++    T30MaliMethodWaitBo = 6,
++    T30MaliMethodGetStatus = 7,
++    T30MaliMethodGetTimestamp = 8,
++    T30MaliMethodCount = 9,
++    T30MaliMaxSubmitBos = 4096,
++    T30MaliMaxWaitFences = 8,
++    T30MaliBoNoExec = 1,                /* PANFROST_BO_NOEXEC */
++    T30MaliBoHeap = 2,                  /* PANFROST_BO_HEAP; for now backed in full at creation, not grown on fault */
++    T30MaliSubmitFragment = 1           /* PANFROST_JD_REQ_FS */
++};
++struct T30MaliAbiParams {
++    uint32_t abi_version;
++    uint32_t gpu_id;                    /* GPU_ID: product id << 16 | version */
++    uint64_t shader_present, tiler_present, l2_present, stack_present;
++    uint32_t as_present, js_present, l2_features, core_features;
++    uint32_t tiler_features, mem_features, mmu_features, thread_features;
++    uint32_t max_threads, thread_max_workgroup_size, thread_max_barrier_size, coherency_features;
++    uint32_t thread_tls_alloc, afbc_features, nr_core_groups, reserved;
++    uint32_t texture_features[4];
++    uint32_t js_features[16];
++    uint64_t va_start, va_end;          /* where BoCreate places BOs */
++    uint64_t max_bo_bytes;
++    uint64_t timestamp_frequency;       /* Hz of GetTimestamp's gpu (the system counter) */
++};
++struct T30MaliAbiBoCreate {
++    uint64_t bytes;                     /* rounded up to 16 KiB */
++    uint32_t flags;                     /* T30MaliBo* */
++    uint32_t reserved;                  /* zero */
++};
++struct T30MaliAbiBoCreateReply {
++    uint64_t handle;                    /* nonzero, fits in 32 bits */
++    uint64_t gpu_va;
++    uint64_t bytes;                     /* as rounded */
++};
++struct T30MaliAbiBo {
++    uint64_t handle;
++};
++struct T30MaliAbiBoCpuMapReply {
++    uint32_t token;                     /* memory type for IOConnectMapMemory64 */
++    uint32_t reserved;
++    uint64_t bytes;
++};
++/* Submit input: this header, then bo_count uint64_t BO handles (total size exact). */
++struct T30MaliAbiSubmit {
++    uint64_t jc;                        /* GPU address of the first job of the chain */
++    uint32_t requirements;              /* T30MaliSubmit* */
++    uint32_t bo_count;                  /* 0..T30MaliMaxSubmitBos */
++    uint32_t wait_count;                /* 0..T30MaliMaxWaitFences */
++    uint32_t reserved;                  /* zero */
++    uint64_t wait_fences[T30MaliMaxWaitFences];
++};
++struct T30MaliAbiSubmitReply {
++    uint64_t fence;                     /* nonzero, increasing */
++};
++struct T30MaliAbiWait {
++    uint64_t what;                      /* WaitFence: a fence; WaitBo: a BO handle (waits for every chain that listed it) */
++    uint64_t timeout_ns;                /* 0 polls */
++};
++struct T30MaliAbiWaitReply {
++    int32_t result;                     /* 0 done, 1 not yet (timeout), -1 failed: fault, timeout, reset or a failed wait fence */
++    uint32_t reserved;
++};
++struct T30MaliAbiStatus {
++    uint64_t faults;                    /* MMU faults of this connection's address space */
++    uint64_t resets;                    /* GPU resets since start (any connection) */
++    uint64_t jobs_done, jobs_failed;    /* this connection's chains */
++};
++struct T30MaliAbiTimestamp {
++    uint64_t gpu;                       /* GPU_TIMESTAMP */
++    uint64_t cpu;                       /* mach_absolute_time at the same moment */
++};
++#endif
+diff --git a/src/t30drm/meson.build b/src/t30drm/meson.build
+new file mode 100644
+index 00000000000..9a730aefdd8
+--- /dev/null
++++ b/src/t30drm/meson.build
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: MIT
++# t30drm: libdrm's API for panfrost on Darwin, answered by the T30Mali IOKit driver. dep_libdrm (top level) carries its headers.
++libt30drm = static_library(
++  't30drm', files('t30drm.c'),
++  include_directories : [inc_include],
++  dependencies : dep_libdrm,
++  c_args : ['-Wno-unused-parameter'],
++  gnu_symbol_visibility : 'hidden',
++)
+diff --git a/src/t30drm/t30drm.c b/src/t30drm/t30drm.c
+new file mode 100644
+index 00000000000..6a544db3e2b
+--- /dev/null
++++ b/src/t30drm/t30drm.c
+@@ -0,0 +1,785 @@
++/* SPDX-License-Identifier: MIT */
++/* t30drm: the part of libdrm that Mesa's panfrost kmod, PanVK's job-manager queue and the Vulkan runtime's syncobj code use,
++ * answered on Darwin by T30Mali's IOKit user client (drivers/T30MaliABI.h). The panfrost ioctls map call for call onto T30Mali's
++ * methods (its ABI follows panfrost's uAPI). DRM syncobjs, which XNU does not have, are kept here per device fd: a syncobj is
++ * unsubmitted, signaled, or waiting on one T30Mali fence. Sync files are descriptors of /dev/null that carry a fence. */
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <IOKit/IOKitLib.h>
++#include <mach/mach.h>
++
++#include "xf86drm.h"
++#include "drm-uapi/drm.h"
++#include "drm-uapi/panfrost_drm.h"
++#include "T30MaliABI.h"
++#include "t30drm.h"
++
++#define T30DRM_MAX_FDS 4096
++#define T30DRM_MMAP_SHIFT 12          /* MMAP_BO offset = handle << 12 */
++#define T30DRM_DRIVER_MINOR 4         /* panfrost 1.4: timestamps, labels; no WB mmap (1.6), no JM contexts (1.5) */
++
++enum { SYNC_UNSUBMITTED, SYNC_SIGNALED, SYNC_FENCE };
++
++struct t30_sync {
++   bool used;
++   uint8_t state;
++   uint64_t fence;
++};
++
++struct t30_bo {
++   uint32_t handle;                   /* 0 = free slot */
++   uint64_t va, bytes;
++};
++
++struct t30_dev {
++   io_connect_t conn;
++   struct T30MaliAbiParams params;
++   struct t30_bo *bos;                /* indexed by the slot part of the handle (low 20 bits) */
++   uint32_t bo_cap;
++   struct t30_sync *syncs;            /* handle = index + 1 */
++   uint32_t sync_cap;
++};
++
++struct t30_fdent {
++   enum { FD_NONE, FD_DEVICE, FD_SYNCFILE } kind;
++   struct t30_dev *dev;
++   uint8_t state;                     /* sync file: SYNC_SIGNALED or SYNC_FENCE */
++   uint64_t fence;
++};
++
++struct t30_map {
++   struct t30_map *next;
++   mach_vm_address_t addr;
++   mach_vm_size_t size;
++   io_connect_t conn;
++   uint32_t token;
++};
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t submitted = PTHREAD_COND_INITIALIZER;   /* a syncobj got a fence or was signaled */
++static struct t30_fdent fds[T30DRM_MAX_FDS];
++static struct t30_map *maps;
++
++static int fail(int e) { errno = e; return -1; }
++
++static int ioerr(kern_return_t kr)
++{
++   switch (kr) {
++   case KERN_SUCCESS: return 0;
++   case kIOReturnBadArgument: return fail(EINVAL);
++   case kIOReturnNoMemory: case kIOReturnNoResources: return fail(ENOMEM);
++   case kIOReturnBusy: return fail(EBUSY);
++   case kIOReturnTimeout: return fail(ETIMEDOUT);
++   case kIOReturnNotPermitted: case kIOReturnNotPrivileged: return fail(EACCES);
++   case kIOReturnUnsupported: return fail(ENOTSUP);
++   default: return fail(EIO);
++   }
++}
++
++static int64_t now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
++}
++
++static struct t30_dev *dev_of(int fd)
++{
++   if (fd < 0 || fd >= T30DRM_MAX_FDS || fds[fd].kind != FD_DEVICE) return NULL;
++   return fds[fd].dev;
++}
++
++static kern_return_t call(struct t30_dev *d, uint32_t sel, const void *in, size_t in_size, void *out, size_t out_size)
++{
++   size_t got = out_size;
++   kern_return_t kr = IOConnectCallStructMethod(d->conn, sel, in, in_size, out, out ? &got : NULL);
++   if (kr == KERN_SUCCESS && got != out_size) kr = kIOReturnUnderrun;
++   return kr;
++}
++
++/* 0 done, 1 not yet, -1 failed (the chain faulted, timed out or was lost in a reset: it still counts as signaled). */
++static int fence_wait(struct t30_dev *d, uint64_t fence, uint64_t timeout_ns)
++{
++   struct T30MaliAbiWait w = { .what = fence, .timeout_ns = timeout_ns };
++   struct T30MaliAbiWaitReply r;
++   kern_return_t kr = call(d, T30MaliMethodWaitFence, &w, sizeof(w), &r, sizeof(r));
++   if (kr != KERN_SUCCESS) return -1;
++   return r.result;
++}
++
++/* ------------------------------------------------------------------------------------------------------------ devices */
++
++static io_service_t find_service(void)
++{
++   return IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("T30Mali"));
++}
++
++int t30drm_open(const char *path, int flags)
++{
++   (void)flags;
++   if (!path || strcmp(path, T30DRM_RENDER_NODE)) return fail(ENOENT);
++   io_service_t svc = find_service();
++   if (!svc) return fail(ENODEV);
++   struct t30_dev *d = calloc(1, sizeof(*d));
++   if (!d) { IOObjectRelease(svc); return fail(ENOMEM); }
++   kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &d->conn);
++   IOObjectRelease(svc);
++   if (kr != KERN_SUCCESS) { free(d); return ioerr(kr); }
++   kr = call(d, T30MaliMethodGetParams, NULL, 0, &d->params, sizeof(d->params));
++   if (kr != KERN_SUCCESS || d->params.abi_version != T30MaliAbiVersion) {
++      IOServiceClose(d->conn); free(d);
++      return kr != KERN_SUCCESS ? ioerr(kr) : fail(EPROTO);
++   }
++   int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
++   if (fd < 0 || fd >= T30DRM_MAX_FDS) {
++      if (fd >= 0) close(fd);
++      IOServiceClose(d->conn); free(d);
++      return fail(EMFILE);
++   }
++   pthread_mutex_lock(&lock);
++   fds[fd] = (struct t30_fdent){ .kind = FD_DEVICE, .dev = d };
++   pthread_mutex_unlock(&lock);
++   return fd;
++}
++
++int t30drm_close(int fd)
++{
++   struct t30_dev *d = NULL;
++   pthread_mutex_lock(&lock);
++   if (fd >= 0 && fd < T30DRM_MAX_FDS) {
++      if (fds[fd].kind == FD_DEVICE) {
++         d = fds[fd].dev;
++         for (struct t30_map **m = &maps; *m;) {
++            if ((*m)->conn == d->conn) { struct t30_map *gone = *m; *m = gone->next; free(gone); }
++            else m = &(*m)->next;
++         }
++      }
++      fds[fd] = (struct t30_fdent){ 0 };
++   }
++   pthread_mutex_unlock(&lock);
++   if (d) {
++      IOServiceClose(d->conn);      /* frees the BOs and unmaps their CPU mappings */
++      free(d->bos); free(d->syncs); free(d);
++   }
++   return close(fd);
++}
++
++drmVersionPtr drmGetVersion(int fd)
++{
++   if (!dev_of(fd)) { errno = ENODEV; return NULL; }
++   drmVersionPtr v = calloc(1, sizeof(*v));
++   if (!v) return NULL;
++   v->version_major = 1;
++   v->version_minor = T30DRM_DRIVER_MINOR;
++   v->name = strdup("panfrost"); v->name_len = 8;
++   v->date = strdup("20261220"); v->date_len = 8;
++   v->desc = strdup("T30Mali (Mali-G57, job manager) on XNU"); v->desc_len = (int)strlen(v->desc);
++   return v;
++}
++
++void drmFreeVersion(drmVersionPtr v)
++{
++   if (!v) return;
++   free(v->name); free(v->date); free(v->desc); free(v);
++}
++
++int drmGetCap(int fd, uint64_t capability, uint64_t *value)
++{
++   if (!dev_of(fd)) return fail(ENODEV);
++   switch (capability) {
++   case DRM_CAP_SYNCOBJ: *value = 1; return 0;
++   case DRM_CAP_SYNCOBJ_TIMELINE: *value = 0; return 0;
++   case DRM_CAP_PRIME: *value = 0; return 0;
++   default: return fail(EINVAL);
++   }
++}
++
++static drmDevicePtr make_device(void)
++{
++   static const char *const compatible[] = { "mediatek,mali", "arm,mali-valhall", NULL };
++   drmDevicePtr dev = calloc(1, sizeof(*dev));
++   char **nodes = calloc(DRM_NODE_MAX, sizeof(char *));
++   drmPlatformBusInfoPtr bus = calloc(1, sizeof(*bus));
++   drmPlatformDeviceInfoPtr info = calloc(1, sizeof(*info));
++   if (!dev || !nodes || !bus || !info) { free(dev); free(nodes); free(bus); free(info); return NULL; }
++   nodes[DRM_NODE_RENDER] = strdup(T30DRM_RENDER_NODE);
++   dev->nodes = nodes;
++   dev->available_nodes = 1 << DRM_NODE_RENDER;
++   dev->bustype = DRM_BUS_PLATFORM;
++   snprintf(bus->fullname, sizeof(bus->fullname), "/soc/mali@13000000");
++   dev->businfo.platform = bus;
++   info->compatible = (char **)compatible;
++   dev->deviceinfo.platform = info;
++   return dev;
++}
++
++void drmFreeDevice(drmDevicePtr *device)
++{
++   if (!device || !*device) return;
++   drmDevicePtr dev = *device;
++   if (dev->nodes) free(dev->nodes[DRM_NODE_RENDER]);
++   free(dev->nodes); free(dev->businfo.platform); free(dev->deviceinfo.platform); free(dev);
++   *device = NULL;
++}
++
++void drmFreeDevices(drmDevicePtr devices[], int count)
++{
++   for (int i = 0; devices && i < count; i++) drmFreeDevice(&devices[i]);
++}
++
++int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)
++{
++   (void)flags;
++   io_service_t svc = find_service();
++   if (!svc) return 0;
++   IOObjectRelease(svc);
++   if (devices && max_devices > 0) {
++      devices[0] = make_device();
++      if (!devices[0]) return -ENOMEM;
++   }
++   return 1;
++}
++
++int drmGetDevices(drmDevicePtr devices[], int max_devices) { return drmGetDevices2(0, devices, max_devices); }
++
++int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
++{
++   (void)flags;
++   if (!dev_of(fd)) return -ENODEV;
++   *device = make_device();
++   return *device ? 0 : -ENOMEM;
++}
++
++int drmGetDevice(int fd, drmDevicePtr *device) { return drmGetDevice2(fd, 0, device); }
++
++int drmGetNodeTypeFromFd(int fd) { return dev_of(fd) ? DRM_NODE_RENDER : -1; }
++
++char *drmGetRenderDeviceNameFromFd(int fd) { return dev_of(fd) ? strdup(T30DRM_RENDER_NODE) : NULL; }
++
++int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
++{
++   (void)fd; (void)handle; (void)flags; (void)prime_fd;
++   return fail(ENOSYS);                /* no dma-buf on XNU; cross-process sharing goes through IOSurface later */
++}
++
++int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
++{
++   (void)fd; (void)prime_fd; (void)handle;
++   return fail(ENOSYS);
++}
++
++/* ------------------------------------------------------------------------------------------------------------ BOs */
++
++static struct t30_bo *bo_slot(struct t30_dev *d, uint32_t handle, bool grow)
++{
++   uint32_t index = (handle & 0xfffff) - 1;
++   if (!handle || index >= 0xfffff) return NULL;
++   if (index >= d->bo_cap) {
++      if (!grow) return NULL;
++      uint32_t cap = d->bo_cap ? d->bo_cap : 256;
++      while (cap <= index) cap *= 2;
++      struct t30_bo *n = realloc(d->bos, cap * sizeof(*n));
++      if (!n) return NULL;
++      memset(n + d->bo_cap, 0, (cap - d->bo_cap) * sizeof(*n));
++      d->bos = n; d->bo_cap = cap;
++   }
++   struct t30_bo *b = &d->bos[index];
++   if (!grow && b->handle != handle) return NULL;
++   return b;
++}
++
++static int bo_create(struct t30_dev *d, struct drm_panfrost_create_bo *a)
++{
++   if (a->flags & ~(uint32_t)(PANFROST_BO_NOEXEC | PANFROST_BO_HEAP)) return fail(EINVAL);
++   struct T30MaliAbiBoCreate in = {
++      .bytes = a->size,
++      .flags = ((a->flags & PANFROST_BO_NOEXEC) ? T30MaliBoNoExec : 0) | ((a->flags & PANFROST_BO_HEAP) ? T30MaliBoHeap : 0),
++   };
++   struct T30MaliAbiBoCreateReply r;
++   kern_return_t kr = call(d, T30MaliMethodBoCreate, &in, sizeof(in), &r, sizeof(r));
++   if (kr != KERN_SUCCESS) return ioerr(kr);
++   pthread_mutex_lock(&lock);
++   struct t30_bo *b = bo_slot(d, (uint32_t)r.handle, true);
++   if (b) *b = (struct t30_bo){ .handle = (uint32_t)r.handle, .va = r.gpu_va, .bytes = r.bytes };
++   pthread_mutex_unlock(&lock);
++   if (!b) {
++      struct T30MaliAbiBo f = { .handle = r.handle };
++      call(d, T30MaliMethodBoFree, &f, sizeof(f), NULL, 0);
++      return fail(ENOMEM);
++   }
++   a->handle = (uint32_t)r.handle;
++   a->offset = r.gpu_va;
++   return 0;
++}
++
++static int bo_close(struct t30_dev *d, uint32_t handle)
++{
++   pthread_mutex_lock(&lock);
++   struct t30_bo *b = bo_slot(d, handle, false);
++   if (b) b->handle = 0;
++   pthread_mutex_unlock(&lock);
++   if (!b) return fail(EINVAL);
++   struct T30MaliAbiBo f = { .handle = handle };
++   return ioerr(call(d, T30MaliMethodBoFree, &f, sizeof(f), NULL, 0));
++}
++
++static int bo_lookup(struct t30_dev *d, uint32_t handle, struct t30_bo *out)
++{
++   pthread_mutex_lock(&lock);
++   struct t30_bo *b = bo_slot(d, handle, false);
++   if (b) *out = *b;
++   pthread_mutex_unlock(&lock);
++   return b ? 0 : fail(EINVAL);
++}
++
++static int bo_wait(struct t30_dev *d, struct drm_panfrost_wait_bo *a)
++{
++   int64_t left = a->timeout_ns > 0 ? a->timeout_ns - now_ns() : 0;      /* panfrost: absolute */
++   struct T30MaliAbiWait w = { .what = a->handle, .timeout_ns = left > 0 ? (uint64_t)left : 0 };
++   struct T30MaliAbiWaitReply r;
++   kern_return_t kr = call(d, T30MaliMethodWaitBo, &w, sizeof(w), &r, sizeof(r));
++   if (kr != KERN_SUCCESS) return ioerr(kr);
++   if (r.result == 1) return fail(a->timeout_ns > 0 ? ETIMEDOUT : EBUSY);
++   return 0;
++}
++
++void *t30drm_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset)
++{
++   (void)prot;
++   struct t30_dev *d = dev_of(fd);
++   if (!d) return mmap(addr, size, prot, flags, fd, offset);
++   if ((flags & MAP_FIXED) || (offset & ((1 << T30DRM_MMAP_SHIFT) - 1))) { errno = EINVAL; return MAP_FAILED; }
++   uint32_t handle = (uint32_t)(offset >> T30DRM_MMAP_SHIFT);
++   struct t30_bo b;
++   if (bo_lookup(d, handle, &b)) return MAP_FAILED;
++   if (size > b.bytes) { errno = EINVAL; return MAP_FAILED; }
++   struct T30MaliAbiBo in = { .handle = handle };
++   struct T30MaliAbiBoCpuMapReply r;
++   kern_return_t kr = call(d, T30MaliMethodBoCpuMap, &in, sizeof(in), &r, sizeof(r));
++   if (kr != KERN_SUCCESS) { ioerr(kr); return MAP_FAILED; }
++   struct t30_map *m = calloc(1, sizeof(*m));
++   if (!m) { errno = ENOMEM; return MAP_FAILED; }
++   kr = IOConnectMapMemory64(d->conn, r.token, mach_task_self(), &m->addr, &m->size, kIOMapAnywhere);
++   if (kr != KERN_SUCCESS) { free(m); ioerr(kr); return MAP_FAILED; }
++   m->conn = d->conn; m->token = r.token;
++   pthread_mutex_lock(&lock);
++   m->next = maps; maps = m;
++   pthread_mutex_unlock(&lock);
++   return (void *)(uintptr_t)m->addr;
++}
++
++int t30drm_munmap(void *addr, size_t size)
++{
++   pthread_mutex_lock(&lock);
++   struct t30_map *m = NULL;
++   for (struct t30_map **p = &maps; *p; p = &(*p)->next) {
++      if ((*p)->addr == (mach_vm_address_t)(uintptr_t)addr) { m = *p; *p = m->next; break; }
++   }
++   pthread_mutex_unlock(&lock);
++   if (!m) return munmap(addr, size);
++   kern_return_t kr = IOConnectUnmapMemory64(m->conn, m->token, mach_task_self(), m->addr);
++   free(m);
++   return ioerr(kr);
++}
++
++static int get_param(struct t30_dev *d, struct drm_panfrost_get_param *a)
++{
++   const struct T30MaliAbiParams *p = &d->params;
++   uint32_t prm = a->param;
++   if (prm >= DRM_PANFROST_PARAM_TEXTURE_FEATURES0 && prm <= DRM_PANFROST_PARAM_TEXTURE_FEATURES3) {
++      a->value = p->texture_features[prm - DRM_PANFROST_PARAM_TEXTURE_FEATURES0]; return 0;
++   }
++   if (prm >= DRM_PANFROST_PARAM_JS_FEATURES0 && prm <= DRM_PANFROST_PARAM_JS_FEATURES15) {
++      a->value = p->js_features[prm - DRM_PANFROST_PARAM_JS_FEATURES0]; return 0;
++   }
++   switch (prm) {
++   case DRM_PANFROST_PARAM_GPU_PROD_ID: a->value = p->gpu_id >> 16; return 0;
++   case DRM_PANFROST_PARAM_GPU_REVISION: a->value = p->gpu_id & 0xffff; return 0;
++   case DRM_PANFROST_PARAM_SHADER_PRESENT: a->value = p->shader_present; return 0;
++   case DRM_PANFROST_PARAM_TILER_PRESENT: a->value = p->tiler_present; return 0;
++   case DRM_PANFROST_PARAM_L2_PRESENT: a->value = p->l2_present; return 0;
++   case DRM_PANFROST_PARAM_STACK_PRESENT: a->value = p->stack_present; return 0;
++   case DRM_PANFROST_PARAM_AS_PRESENT: a->value = p->as_present; return 0;
++   case DRM_PANFROST_PARAM_JS_PRESENT: a->value = p->js_present; return 0;
++   case DRM_PANFROST_PARAM_L2_FEATURES: a->value = p->l2_features; return 0;
++   case DRM_PANFROST_PARAM_CORE_FEATURES: a->value = p->core_features; return 0;
++   case DRM_PANFROST_PARAM_TILER_FEATURES: a->value = p->tiler_features; return 0;
++   case DRM_PANFROST_PARAM_MEM_FEATURES: a->value = p->mem_features; return 0;
++   case DRM_PANFROST_PARAM_MMU_FEATURES: a->value = p->mmu_features; return 0;
++   case DRM_PANFROST_PARAM_THREAD_FEATURES: a->value = p->thread_features; return 0;
++   case DRM_PANFROST_PARAM_MAX_THREADS: a->value = p->max_threads; return 0;
++   case DRM_PANFROST_PARAM_THREAD_MAX_WORKGROUP_SZ: a->value = p->thread_max_workgroup_size; return 0;
++   case DRM_PANFROST_PARAM_THREAD_MAX_BARRIER_SZ: a->value = p->thread_max_barrier_size; return 0;
++   case DRM_PANFROST_PARAM_COHERENCY_FEATURES: a->value = p->coherency_features; return 0;
++   case DRM_PANFROST_PARAM_NR_CORE_GROUPS: a->value = p->nr_core_groups; return 0;
++   case DRM_PANFROST_PARAM_THREAD_TLS_ALLOC: a->value = p->thread_tls_alloc; return 0;
++   case DRM_PANFROST_PARAM_AFBC_FEATURES: a->value = p->afbc_features; return 0;
++   case DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY: a->value = p->timestamp_frequency; return 0;
++   case DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP: {
++      struct T30MaliAbiTimestamp t;
++      kern_return_t kr = call(d, T30MaliMethodGetTimestamp, NULL, 0, &t, sizeof(t));
++      if (kr != KERN_SUCCESS) return ioerr(kr);
++      a->value = t.gpu;
++      return 0;
++   }
++   default: return fail(EINVAL);
++   }
++}
++
++/* ------------------------------------------------------------------------------------------------------------ syncobjs */
++
++static struct t30_sync *sync_get(struct t30_dev *d, uint32_t handle)
++{
++   if (!handle || handle > d->sync_cap || !d->syncs[handle - 1].used) return NULL;
++   return &d->syncs[handle - 1];
++}
++
++/* With the lock held: settle a fenced syncobj if its fence is done. */
++static void sync_poll(struct t30_dev *d, struct t30_sync *s)
++{
++   if (s->state == SYNC_FENCE && fence_wait(d, s->fence, 0) != 1) { s->state = SYNC_SIGNALED; s->fence = 0; }
++}
++
++static int sync_create(struct t30_dev *d, struct drm_syncobj_create *a)
++{
++   if (a->flags & ~(uint32_t)DRM_SYNCOBJ_CREATE_SIGNALED) return fail(EINVAL);
++   pthread_mutex_lock(&lock);
++   uint32_t i = 0;
++   while (i < d->sync_cap && d->syncs[i].used) i++;
++   if (i == d->sync_cap) {
++      uint32_t cap = d->sync_cap ? d->sync_cap * 2 : 64;
++      struct t30_sync *n = realloc(d->syncs, cap * sizeof(*n));
++      if (!n) { pthread_mutex_unlock(&lock); return fail(ENOMEM); }
++      memset(n + d->sync_cap, 0, (cap - d->sync_cap) * sizeof(*n));
++      d->syncs = n; d->sync_cap = cap;
++   }
++   d->syncs[i] = (struct t30_sync){ .used = true,
++                                    .state = (a->flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? SYNC_SIGNALED : SYNC_UNSUBMITTED };
++   pthread_mutex_unlock(&lock);
++   a->handle = i + 1;
++   return 0;
++}
++
++static int sync_destroy(struct t30_dev *d, uint32_t handle)
++{
++   pthread_mutex_lock(&lock);
++   struct t30_sync *s = sync_get(d, handle);
++   if (s) s->used = false;
++   pthread_mutex_unlock(&lock);
++   return s ? 0 : fail(EINVAL);
++}
++
++static int sync_set_many(struct t30_dev *d, const struct drm_syncobj_array *a, uint8_t state)
++{
++   const uint32_t *h = (const uint32_t *)(uintptr_t)a->handles;
++   pthread_mutex_lock(&lock);
++   for (uint32_t i = 0; i < a->count_handles; i++) if (!sync_get(d, h[i])) { pthread_mutex_unlock(&lock); return fail(ENOENT); }
++   for (uint32_t i = 0; i < a->count_handles; i++) { struct t30_sync *s = sync_get(d, h[i]); s->state = state; s->fence = 0; }
++   pthread_cond_broadcast(&submitted);
++   pthread_mutex_unlock(&lock);
++   return 0;
++}
++
++/* drm_syncobj_wait: absolute CLOCK_MONOTONIC timeout; WAIT_ALL or any; WAIT_FOR_SUBMIT waits for unsubmitted syncobjs to get a
++ * fence, WAIT_AVAILABLE is satisfied by the fence existing. */
++static int sync_wait(struct t30_dev *d, struct drm_syncobj_wait *a)
++{
++   const uint32_t *h = (const uint32_t *)(uintptr_t)a->handles;
++   const bool all = a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
++   const bool for_submit = a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
++   const bool available = a->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
++   if (!a->count_handles) return fail(EINVAL);
++   pthread_mutex_lock(&lock);
++   for (;;) {
++      uint32_t done = 0, first = UINT32_MAX;
++      uint64_t pending_fence = 0;
++      bool unsubmitted = false;
++      for (uint32_t i = 0; i < a->count_handles; i++) {
++         struct t30_sync *s = sync_get(d, h[i]);
++         if (!s) { pthread_mutex_unlock(&lock); return fail(ENOENT); }
++         sync_poll(d, s);
++         bool ok = s->state == SYNC_SIGNALED || (available && s->state == SYNC_FENCE);
++         if (s->state == SYNC_UNSUBMITTED) {
++            if (!for_submit) { pthread_mutex_unlock(&lock); return fail(EINVAL); }
++            unsubmitted = true;
++         } else if (!ok && !pending_fence) pending_fence = s->fence;
++         if (ok) { done++; if (first == UINT32_MAX) first = i; }
++      }
++      if (all ? done == a->count_handles : done > 0) {
++         a->first_signaled = first;
++         pthread_mutex_unlock(&lock);
++         return 0;
++      }
++      int64_t left = a->timeout_nsec - now_ns();
++      if (left <= 0) { pthread_mutex_unlock(&lock); return fail(ETIME); }
++      if (pending_fence && (all ? !unsubmitted : a->count_handles == 1)) {
++         /* only fences to wait for: sleep in the kernel (in slices, to see other syncobjs settle when waiting for any) */
++         uint64_t slice = all ? (uint64_t)left : (left < 1000000 ? (uint64_t)left : 1000000);
++         if (slice > 1000000000ull) slice = 1000000000ull;
++         pthread_mutex_unlock(&lock);
++         fence_wait(d, pending_fence, slice);
++         pthread_mutex_lock(&lock);
++      } else {
++         int64_t slice = left < 1000000 ? left : 1000000;
++         struct timespec ts = { .tv_sec = 0, .tv_nsec = slice };
++         pthread_cond_timedwait_relative_np(&submitted, &lock, &ts);
++      }
++   }
++}
++
++static int sync_transfer(struct t30_dev *d, const struct drm_syncobj_transfer *a)
++{
++   if (a->src_point || a->dst_point) return fail(EINVAL);       /* binary syncobjs only (no timeline cap) */
++   pthread_mutex_lock(&lock);
++   struct t30_sync *src = sync_get(d, a->src_handle), *dst = sync_get(d, a->dst_handle);
++   if (!src || !dst) { pthread_mutex_unlock(&lock); return fail(ENOENT); }
++   dst->state = src->state; dst->fence = src->fence;
++   pthread_cond_broadcast(&submitted);
++   pthread_mutex_unlock(&lock);
++   return 0;
++}
++
++static int sync_to_fd(struct t30_dev *d, struct drm_syncobj_handle *a)
++{
++   if (!(a->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE)) return fail(ENOSYS);   /* opaque fds: not yet */
++   int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
++   if (fd < 0) return -1;
++   if (fd >= T30DRM_MAX_FDS) { close(fd); return fail(EMFILE); }
++   pthread_mutex_lock(&lock);
++   struct t30_sync *s = sync_get(d, a->handle);
++   if (s) sync_poll(d, s);
++   if (!s || s->state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); close(fd); return fail(s ? EINVAL : ENOENT); }
++   fds[fd] = (struct t30_fdent){ .kind = FD_SYNCFILE, .state = s->state, .fence = s->fence };
++   pthread_mutex_unlock(&lock);
++   a->fd = fd;
++   return 0;
++}
++
++static int sync_from_fd(struct t30_dev *d, struct drm_syncobj_handle *a)
++{
++   if (!(a->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE)) return fail(ENOSYS);
++   pthread_mutex_lock(&lock);
++   struct t30_sync *s = sync_get(d, a->handle);
++   bool ok = a->fd >= 0 && a->fd < T30DRM_MAX_FDS && fds[a->fd].kind == FD_SYNCFILE;
++   if (!s || !ok) { pthread_mutex_unlock(&lock); return fail(s ? EINVAL : ENOENT); }
++   s->state = fds[a->fd].state; s->fence = fds[a->fd].fence;
++   pthread_cond_broadcast(&submitted);
++   pthread_mutex_unlock(&lock);
++   return 0;
++}
++
++/* ------------------------------------------------------------------------------------------------------------ submit */
++
++static int submit(struct t30_dev *d, const struct drm_panfrost_submit *a)
++{
++   if (a->requirements & ~(uint32_t)(PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT)) return fail(EINVAL);
++   if (a->jm_ctx_handle || a->bo_handle_count > T30MaliMaxSubmitBos) return fail(EINVAL);
++   const uint32_t *in_syncs = (const uint32_t *)(uintptr_t)a->in_syncs;
++   const uint32_t *bos = (const uint32_t *)(uintptr_t)a->bo_handles;
++
++   size_t size = sizeof(struct T30MaliAbiSubmit) + 8ull * a->bo_handle_count;
++   struct T30MaliAbiSubmit *s = calloc(1, size);
++   if (!s) return fail(ENOMEM);
++   s->jc = a->jc;
++   s->requirements = (a->requirements & PANFROST_JD_REQ_FS) ? T30MaliSubmitFragment : 0;
++   s->bo_count = a->bo_handle_count;
++   uint64_t *handles = (uint64_t *)(s + 1);
++   for (uint32_t i = 0; i < a->bo_handle_count; i++) handles[i] = bos[i];
++
++   /* the waits: fences still pending; more than the kernel takes are waited for here */
++   pthread_mutex_lock(&lock);
++   for (uint32_t i = 0; i < a->in_sync_count; i++) {
++      struct t30_sync *y = sync_get(d, in_syncs[i]);
++      if (!y || y->state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); free(s); return fail(EINVAL); }
++      sync_poll(d, y);
++      if (y->state != SYNC_FENCE) continue;
++      if (s->wait_count < T30MaliMaxWaitFences) { s->wait_fences[s->wait_count++] = y->fence; continue; }
++      uint64_t f = y->fence;
++      pthread_mutex_unlock(&lock);
++      while (fence_wait(d, f, 1000000000ull) == 1) {}
++      pthread_mutex_lock(&lock);
++   }
++   pthread_mutex_unlock(&lock);
++
++   struct T30MaliAbiSubmitReply r;
++   kern_return_t kr;
++   for (unsigned tries = 0;; tries++) {
++      kr = call(d, T30MaliMethodSubmit, s, size, &r, sizeof(r));
++      if (kr == kIOReturnBadArgument && s->wait_count) {
++         /* a wait fence that failed since we looked is refused by the kernel; a failed chain still counts as signaled */
++         unsigned n = 0;
++         for (unsigned w = 0; w < s->wait_count; w++)
++            if (fence_wait(d, s->wait_fences[w], 0) == 1) s->wait_fences[n++] = s->wait_fences[w];
++         if (n != s->wait_count) { memset(&s->wait_fences[n], 0, (s->wait_count - n) * 8); s->wait_count = n; continue; }
++      }
++      if (kr != kIOReturnBusy || tries > 5000) break;
++      usleep(1000);                     /* the kernel's ring of chains in flight is full */
++   }
++   free(s);
++   if (kr != KERN_SUCCESS) return ioerr(kr);
++
++   if (a->out_sync) {
++      pthread_mutex_lock(&lock);
++      struct t30_sync *y = sync_get(d, a->out_sync);
++      if (y) { y->state = SYNC_FENCE; y->fence = r.fence; }
++      pthread_cond_broadcast(&submitted);
++      pthread_mutex_unlock(&lock);
++   }
++   return 0;
++}
++
++/* ------------------------------------------------------------------------------------------------------------ ioctl */
++
++int drmIoctl(int fd, unsigned long request, void *arg)
++{
++   struct t30_dev *d = dev_of(fd);
++   if (!d) return fail(ENODEV);
++   switch (request) {
++   case DRM_IOCTL_PANFROST_SUBMIT: return submit(d, arg);
++   case DRM_IOCTL_PANFROST_WAIT_BO: return bo_wait(d, arg);
++   case DRM_IOCTL_PANFROST_CREATE_BO: return bo_create(d, arg);
++   case DRM_IOCTL_PANFROST_MMAP_BO: {
++      struct drm_panfrost_mmap_bo *m = arg;
++      struct t30_bo b;
++      if (m->flags || bo_lookup(d, m->handle, &b)) return fail(EINVAL);
++      m->offset = (uint64_t)m->handle << T30DRM_MMAP_SHIFT;
++      return 0;
++   }
++   case DRM_IOCTL_PANFROST_GET_PARAM: return get_param(d, arg);
++   case DRM_IOCTL_PANFROST_GET_BO_OFFSET: {
++      struct drm_panfrost_get_bo_offset *o = arg;
++      struct t30_bo b;
++      if (bo_lookup(d, o->handle, &b)) return -1;
++      o->offset = b.va;
++      return 0;
++   }
++   case DRM_IOCTL_PANFROST_MADVISE: {
++      struct drm_panfrost_madvise *m = arg;
++      struct t30_bo b;
++      if (bo_lookup(d, m->handle, &b)) return -1;
++      m->retained = 1;                  /* T30Mali BOs are never purged */
++      return 0;
++   }
++   case DRM_IOCTL_PANFROST_SET_LABEL_BO: return 0;
++   case DRM_IOCTL_PANFROST_SYNC_BO: return 0;     /* only for WB mappings, which are not offered */
++   case DRM_IOCTL_GEM_CLOSE: return bo_close(d, ((struct drm_gem_close *)arg)->handle);
++   case DRM_IOCTL_SYNCOBJ_CREATE: return sync_create(d, arg);
++   case DRM_IOCTL_SYNCOBJ_DESTROY: return sync_destroy(d, ((struct drm_syncobj_destroy *)arg)->handle);
++   case DRM_IOCTL_SYNCOBJ_RESET: return sync_set_many(d, arg, SYNC_UNSUBMITTED);
++   case DRM_IOCTL_SYNCOBJ_SIGNAL: return sync_set_many(d, arg, SYNC_SIGNALED);
++   case DRM_IOCTL_SYNCOBJ_WAIT: return sync_wait(d, arg);
++   case DRM_IOCTL_SYNCOBJ_TRANSFER: return sync_transfer(d, arg);
++   case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: return sync_to_fd(d, arg);
++   case DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: return sync_from_fd(d, arg);
++   default: return fail(ENOTTY);
++   }
++}
++
++int drmCloseBufferHandle(int fd, uint32_t handle)
++{
++   struct drm_gem_close c = { .handle = handle };
++   return drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &c);
++}
++
++/* ------------------------------------------------------------------------------------------------------------ libdrm syncobj API */
++
++int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
++{
++   struct drm_syncobj_create a = { .flags = flags };
++   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &a);
++   if (!ret) *handle = a.handle;
++   return ret;
++}
++
++int drmSyncobjDestroy(int fd, uint32_t handle)
++{
++   struct drm_syncobj_destroy a = { .handle = handle };
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &a);
++}
++
++int drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd)
++{
++   struct drm_syncobj_handle a = { .handle = handle, .fd = -1 };
++   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &a);
++   if (!ret) *obj_fd = a.fd;
++   return ret;
++}
++
++int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
++{
++   (void)fd; (void)obj_fd; (void)handle;
++   return fail(ENOSYS);
++}
++
++int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
++{
++   struct drm_syncobj_handle a = { .handle = handle, .fd = sync_file_fd,
++                                   .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE };
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &a);
++}
++
++int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
++{
++   struct drm_syncobj_handle a = { .handle = handle, .fd = -1,
++                                   .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE };
++   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &a);
++   if (!ret) *sync_file_fd = a.fd;
++   return ret;
++}
++
++int drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_nsec, unsigned flags,
++                   uint32_t *first_signaled)
++{
++   struct drm_syncobj_wait a = { .handles = (uintptr_t)handles, .timeout_nsec = timeout_nsec,
++                                 .count_handles = num_handles, .flags = flags };
++   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &a);
++   if (ret < 0) return -errno;          /* as libdrm */
++   if (first_signaled) *first_signaled = a.first_signaled;
++   return ret;
++}
++
++int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count)
++{
++   struct drm_syncobj_array a = { .handles = (uintptr_t)handles, .count_handles = handle_count };
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &a);
++}
++
++int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count)
++{
++   struct drm_syncobj_array a = { .handles = (uintptr_t)handles, .count_handles = handle_count };
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &a);
++}
++
++int drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point, uint32_t src_handle, uint64_t src_point,
++                       uint32_t flags)
++{
++   struct drm_syncobj_transfer a = { .src_handle = src_handle, .dst_handle = dst_handle, .src_point = src_point,
++                                     .dst_point = dst_point, .flags = flags };
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &a);
++}
++
++/* No timeline syncobjs (DRM_CAP_SYNCOBJ_TIMELINE is 0): Mesa then emulates timelines on binary ones. */
++int drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, uint32_t handle_count)
++{ (void)fd; (void)handles; (void)points; (void)handle_count; return fail(ENOSYS); }
++int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned num_handles, int64_t timeout_nsec,
++                           unsigned flags, uint32_t *first_signaled)
++{ (void)fd; (void)handles; (void)points; (void)num_handles; (void)timeout_nsec; (void)flags; (void)first_signaled; return -ENOSYS; }
++int drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count)
++{ (void)fd; (void)handles; (void)points; (void)handle_count; return fail(ENOSYS); }
++int drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count, uint32_t flags)
++{ (void)fd; (void)handles; (void)points; (void)handle_count; (void)flags; return fail(ENOSYS); }
++
++int drmDevicesEqual(drmDevicePtr a, drmDevicePtr b)
++{
++   return a && b && a->bustype == b->bustype && !strcmp(a->businfo.platform->fullname, b->businfo.platform->fullname);
++}
+diff --git a/src/t30drm/t30drm.h b/src/t30drm/t30drm.h
+new file mode 100644
+index 00000000000..ebc1ff6c76d
+--- /dev/null
++++ b/src/t30drm/t30drm.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: MIT */
++/* Darwin entry points of t30drm, the libdrm subset that Mesa's panfrost code uses, answered by T30Mali (the Doogee T30 Pro's
++ * Mali-G57 kernel driver) through its IOKit user client. A "device fd" is a real descriptor (of /dev/null) that names one
++ * IOServiceOpen connection, so close() on it still works; t30drm_close() also drops the connection. */
++#ifndef T30DRM_H
++#define T30DRM_H
++#include <stddef.h>
++#include <sys/types.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The one render node t30drm reports. */
++#define T30DRM_RENDER_NODE "/dev/dri/renderD128"
++
++/* open(2) for T30DRM_RENDER_NODE: a new connection to T30Mali (its own GPU address space). -1 and errno otherwise. */
++int t30drm_open(const char *path, int flags);
++/* close(2) for any descriptor; drops the connection, BOs and syncobjs of a device fd. */
++int t30drm_close(int fd);
++/* mmap(2)/munmap(2) for BO mappings: offset as DRM_IOCTL_PANFROST_MMAP_BO returned it. */
++void *t30drm_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset);
++int t30drm_munmap(void *addr, size_t size);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/src/t30drm/xf86drm.h b/src/t30drm/xf86drm.h
+new file mode 100644
+index 00000000000..e0c6610cfad
+--- /dev/null
++++ b/src/t30drm/xf86drm.h
+@@ -0,0 +1,983 @@
++/**
++ * \file xf86drm.h 
++ * OS-independent header for DRM user-level library interface.
++ *
++ * \author Rickard E. (Rik) Faith <faith@valinux.com>
++ */
++ 
++/*
++ * Copyright 1999, 2000 Precision Insight, Inc., Cedar Park, Texas.
++ * Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
++ * All Rights Reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * PRECISION INSIGHT AND/OR ITS SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
++ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
++ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ */
++
++#ifndef _XF86DRM_H_
++#define _XF86DRM_H_
++
++#include <stdarg.h>
++#include <sys/types.h>
++#include <stdint.h>
++#include <drm.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++#ifndef DRM_MAX_MINOR
++#define DRM_MAX_MINOR   64 /* deprecated */
++#endif
++
++#if defined(__linux__)
++
++#define DRM_IOCTL_NR(n)		_IOC_NR(n)
++#define DRM_IOC_VOID		_IOC_NONE
++#define DRM_IOC_READ		_IOC_READ
++#define DRM_IOC_WRITE		_IOC_WRITE
++#define DRM_IOC_READWRITE	_IOC_READ|_IOC_WRITE
++#define DRM_IOC(dir, group, nr, size) _IOC(dir, group, nr, size)
++
++#else /* One of the *BSDs */
++
++#include <sys/ioccom.h>
++#define DRM_IOCTL_NR(n)         ((n) & 0xff)
++#define DRM_IOC_VOID            IOC_VOID
++#define DRM_IOC_READ            IOC_OUT
++#define DRM_IOC_WRITE           IOC_IN
++#define DRM_IOC_READWRITE       IOC_INOUT
++#define DRM_IOC(dir, group, nr, size) _IOC(dir, group, nr, size)
++
++#endif
++
++				/* Defaults, if nothing set in xf86config */
++#define DRM_DEV_UID	 0
++#define DRM_DEV_GID	 0
++/* Default /dev/dri directory permissions 0755 */
++#define DRM_DEV_DIRMODE	 	\
++	(S_IRUSR|S_IWUSR|S_IXUSR|S_IRGRP|S_IXGRP|S_IROTH|S_IXOTH)
++#define DRM_DEV_MODE	 (S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP|S_IROTH|S_IWOTH)
++
++#ifdef __OpenBSD__
++#define DRM_DIR_NAME  "/dev"
++#define DRM_PRIMARY_MINOR_NAME  "drm"
++#define DRM_CONTROL_MINOR_NAME  "drmC" /* deprecated */
++#define DRM_RENDER_MINOR_NAME   "drmR"
++#else
++#define DRM_DIR_NAME  "/dev/dri"
++#define DRM_PRIMARY_MINOR_NAME  "card"
++#define DRM_CONTROL_MINOR_NAME  "controlD" /* deprecated */
++#define DRM_RENDER_MINOR_NAME   "renderD"
++#define DRM_PROC_NAME "/proc/dri/" /* For backward Linux compatibility */
++#endif
++
++#define DRM_DEV_NAME          "%s/" DRM_PRIMARY_MINOR_NAME "%d"
++#define DRM_CONTROL_DEV_NAME  "%s/" DRM_CONTROL_MINOR_NAME "%d" /* deprecated */
++#define DRM_RENDER_DEV_NAME   "%s/" DRM_RENDER_MINOR_NAME  "%d"
++
++#define DRM_NODE_NAME_MAX \
++    (sizeof(DRM_DIR_NAME) + 1 /* slash */ \
++     + MAX3(sizeof(DRM_PRIMARY_MINOR_NAME), \
++            sizeof(DRM_CONTROL_MINOR_NAME), \
++            sizeof(DRM_RENDER_MINOR_NAME)) \
++     + sizeof("1048575") /* highest possible node number 2^MINORBITS - 1 */ \
++     + 1) /* NULL-terminator */
++
++#define DRM_ERR_NO_DEVICE  (-1001)
++#define DRM_ERR_NO_ACCESS  (-1002)
++#define DRM_ERR_NOT_ROOT   (-1003)
++#define DRM_ERR_INVALID    (-1004)
++#define DRM_ERR_NO_FD      (-1005)
++
++#define DRM_AGP_NO_HANDLE 0
++
++typedef unsigned int  drmSize,     *drmSizePtr;	    /**< For mapped regions */
++typedef void          *drmAddress, **drmAddressPtr; /**< For mapped regions */
++
++#if (__GNUC__ >= 3)
++#define DRM_PRINTFLIKE(f, a) __attribute__ ((format(__printf__, f, a)))
++#else
++#define DRM_PRINTFLIKE(f, a)
++#endif
++
++typedef struct _drmServerInfo {
++  int (*debug_print)(const char *format, va_list ap) DRM_PRINTFLIKE(1,0);
++  int (*load_module)(const char *name);
++  void (*get_perms)(gid_t *, mode_t *);
++} drmServerInfo, *drmServerInfoPtr;
++
++typedef struct drmHashEntry {
++    int      fd;
++    void     (*f)(int, void *, void *);
++    void     *tagTable;
++} drmHashEntry;
++
++extern int drmIoctl(int fd, unsigned long request, void *arg);
++extern void *drmGetHashTable(void);
++extern drmHashEntry *drmGetEntry(int fd);
++
++/**
++ * Driver version information.
++ *
++ * \sa drmGetVersion() and drmSetVersion().
++ */
++typedef struct _drmVersion {
++    int     version_major;        /**< Major version */
++    int     version_minor;        /**< Minor version */
++    int     version_patchlevel;   /**< Patch level */
++    int     name_len; 	          /**< Length of name buffer */
++    char    *name;	          /**< Name of driver */
++    int     date_len;             /**< Length of date buffer */
++    char    *date;                /**< User-space buffer to hold date */
++    int     desc_len;	          /**< Length of desc buffer */
++    char    *desc;                /**< User-space buffer to hold desc */
++} drmVersion, *drmVersionPtr;
++
++typedef struct _drmStats {
++    unsigned long count;	     /**< Number of data */
++    struct {
++	unsigned long value;	     /**< Value from kernel */
++	const char    *long_format;  /**< Suggested format for long_name */
++	const char    *long_name;    /**< Long name for value */
++	const char    *rate_format;  /**< Suggested format for rate_name */
++	const char    *rate_name;    /**< Short name for value per second */
++	int           isvalue;       /**< True if value (vs. counter) */
++	const char    *mult_names;   /**< Multiplier names (e.g., "KGM") */
++	int           mult;          /**< Multiplier value (e.g., 1024) */
++	int           verbose;       /**< Suggest only in verbose output */
++    } data[15];
++} drmStatsT;
++
++
++				/* All of these enums *MUST* match with the
++                                   kernel implementation -- so do *NOT*
++                                   change them!  (The drmlib implementation
++                                   will just copy the flags instead of
++                                   translating them.) */
++typedef enum {
++    DRM_FRAME_BUFFER    = 0,      /**< WC, no caching, no core dump */
++    DRM_REGISTERS       = 1,      /**< no caching, no core dump */
++    DRM_SHM             = 2,      /**< shared, cached */
++    DRM_AGP             = 3,	  /**< AGP/GART */
++    DRM_SCATTER_GATHER  = 4,	  /**< PCI scatter/gather */
++    DRM_CONSISTENT      = 5	  /**< PCI consistent */
++} drmMapType;
++
++typedef enum {
++    DRM_RESTRICTED      = 0x0001, /**< Cannot be mapped to client-virtual */
++    DRM_READ_ONLY       = 0x0002, /**< Read-only in client-virtual */
++    DRM_LOCKED          = 0x0004, /**< Physical pages locked */
++    DRM_KERNEL          = 0x0008, /**< Kernel requires access */
++    DRM_WRITE_COMBINING = 0x0010, /**< Use write-combining, if available */
++    DRM_CONTAINS_LOCK   = 0x0020, /**< SHM page that contains lock */
++    DRM_REMOVABLE	= 0x0040  /**< Removable mapping */
++} drmMapFlags;
++
++/**
++ * \warning These values *MUST* match drm.h
++ */
++typedef enum {
++    /** \name Flags for DMA buffer dispatch */
++    /*@{*/
++    DRM_DMA_BLOCK        = 0x01, /**< 
++				  * Block until buffer dispatched.
++				  * 
++				  * \note the buffer may not yet have been
++				  * processed by the hardware -- getting a
++				  * hardware lock with the hardware quiescent
++				  * will ensure that the buffer has been
++				  * processed.
++				  */
++    DRM_DMA_WHILE_LOCKED = 0x02, /**< Dispatch while lock held */
++    DRM_DMA_PRIORITY     = 0x04, /**< High priority dispatch */
++    /*@}*/
++
++    /** \name Flags for DMA buffer request */
++    /*@{*/
++    DRM_DMA_WAIT         = 0x10, /**< Wait for free buffers */
++    DRM_DMA_SMALLER_OK   = 0x20, /**< Smaller-than-requested buffers OK */
++    DRM_DMA_LARGER_OK    = 0x40  /**< Larger-than-requested buffers OK */
++    /*@}*/
++} drmDMAFlags;
++
++typedef enum {
++    DRM_PAGE_ALIGN       = 0x01,
++    DRM_AGP_BUFFER       = 0x02,
++    DRM_SG_BUFFER        = 0x04,
++    DRM_FB_BUFFER        = 0x08,
++    DRM_PCI_BUFFER_RO    = 0x10
++} drmBufDescFlags;
++
++typedef enum {
++    DRM_LOCK_READY      = 0x01, /**< Wait until hardware is ready for DMA */
++    DRM_LOCK_QUIESCENT  = 0x02, /**< Wait until hardware quiescent */
++    DRM_LOCK_FLUSH      = 0x04, /**< Flush this context's DMA queue first */
++    DRM_LOCK_FLUSH_ALL  = 0x08, /**< Flush all DMA queues first */
++				/* These *HALT* flags aren't supported yet
++                                   -- they will be used to support the
++                                   full-screen DGA-like mode. */
++    DRM_HALT_ALL_QUEUES = 0x10, /**< Halt all current and future queues */
++    DRM_HALT_CUR_QUEUES = 0x20  /**< Halt all current queues */
++} drmLockFlags;
++
++typedef enum {
++    DRM_CONTEXT_PRESERVED = 0x01, /**< This context is preserved and
++				     never swapped. */
++    DRM_CONTEXT_2DONLY    = 0x02  /**< This context is for 2D rendering only. */
++} drm_context_tFlags, *drm_context_tFlagsPtr;
++
++typedef struct _drmBufDesc {
++    int              count;	  /**< Number of buffers of this size */
++    int              size;	  /**< Size in bytes */
++    int              low_mark;	  /**< Low water mark */
++    int              high_mark;	  /**< High water mark */
++} drmBufDesc, *drmBufDescPtr;
++
++typedef struct _drmBufInfo {
++    int              count;	  /**< Number of buffers described in list */
++    drmBufDescPtr    list;	  /**< List of buffer descriptions */
++} drmBufInfo, *drmBufInfoPtr;
++
++typedef struct _drmBuf {
++    int              idx;	  /**< Index into the master buffer list */
++    int              total;	  /**< Buffer size */
++    int              used;	  /**< Amount of buffer in use (for DMA) */
++    drmAddress       address;	  /**< Address */
++} drmBuf, *drmBufPtr;
++
++/**
++ * Buffer mapping information.
++ *
++ * Used by drmMapBufs() and drmUnmapBufs() to store information about the
++ * mapped buffers.
++ */
++typedef struct _drmBufMap {
++    int              count;	  /**< Number of buffers mapped */
++    drmBufPtr        list;	  /**< Buffers */
++} drmBufMap, *drmBufMapPtr;
++
++typedef struct _drmLock {
++    volatile unsigned int lock;
++    char                      padding[60];
++    /* This is big enough for most current (and future?) architectures:
++       DEC Alpha:              32 bytes
++       Intel Merced:           ?
++       Intel P5/PPro/PII/PIII: 32 bytes
++       Intel StrongARM:        32 bytes
++       Intel i386/i486:        16 bytes
++       MIPS:                   32 bytes (?)
++       Motorola 68k:           16 bytes
++       Motorola PowerPC:       32 bytes
++       Sun SPARC:              32 bytes
++    */
++} drmLock, *drmLockPtr;
++
++/**
++ * Indices here refer to the offset into
++ * list in drmBufInfo
++ */
++typedef struct _drmDMAReq {
++    drm_context_t    context;  	  /**< Context handle */
++    int           send_count;     /**< Number of buffers to send */
++    int           *send_list;     /**< List of handles to buffers */
++    int           *send_sizes;    /**< Lengths of data to send, in bytes */
++    drmDMAFlags   flags;          /**< Flags */
++    int           request_count;  /**< Number of buffers requested */
++    int           request_size;	  /**< Desired size of buffers requested */
++    int           *request_list;  /**< Buffer information */
++    int           *request_sizes; /**< Minimum acceptable sizes */
++    int           granted_count;  /**< Number of buffers granted at this size */
++} drmDMAReq, *drmDMAReqPtr;
++
++typedef struct _drmRegion {
++    drm_handle_t     handle;
++    unsigned int  offset;
++    drmSize       size;
++    drmAddress    map;
++} drmRegion, *drmRegionPtr;
++
++typedef struct _drmTextureRegion {
++    unsigned char next;
++    unsigned char prev;
++    unsigned char in_use;
++    unsigned char padding;	/**< Explicitly pad this out */
++    unsigned int  age;
++} drmTextureRegion, *drmTextureRegionPtr;
++
++
++typedef enum {
++    DRM_VBLANK_ABSOLUTE = 0x0,	/**< Wait for specific vblank sequence number */
++    DRM_VBLANK_RELATIVE = 0x1,	/**< Wait for given number of vblanks */
++    /* bits 1-6 are reserved for high crtcs */
++    DRM_VBLANK_HIGH_CRTC_MASK = 0x0000003e,
++    DRM_VBLANK_EVENT = 0x4000000,	/**< Send event instead of blocking */
++    DRM_VBLANK_FLIP = 0x8000000,	/**< Scheduled buffer swap should flip */
++    DRM_VBLANK_NEXTONMISS = 0x10000000,	/**< If missed, wait for next vblank */
++    DRM_VBLANK_SECONDARY = 0x20000000,	/**< Secondary display controller */
++    DRM_VBLANK_SIGNAL   = 0x40000000	/* Send signal instead of blocking */
++} drmVBlankSeqType;
++#define DRM_VBLANK_HIGH_CRTC_SHIFT 1
++
++typedef struct _drmVBlankReq {
++	drmVBlankSeqType type;
++	unsigned int sequence;
++	unsigned long signal;
++} drmVBlankReq, *drmVBlankReqPtr;
++
++typedef struct _drmVBlankReply {
++	drmVBlankSeqType type;
++	unsigned int sequence;
++	long tval_sec;
++	long tval_usec;
++} drmVBlankReply, *drmVBlankReplyPtr;
++
++typedef union _drmVBlank {
++	drmVBlankReq request;
++	drmVBlankReply reply;
++} drmVBlank, *drmVBlankPtr;
++
++typedef struct _drmSetVersion {
++	int drm_di_major;
++	int drm_di_minor;
++	int drm_dd_major;
++	int drm_dd_minor;
++} drmSetVersion, *drmSetVersionPtr;
++
++#define __drm_dummy_lock(lock) (*(__volatile__ unsigned int *)lock)
++
++#define DRM_LOCK_HELD  0x80000000U /**< Hardware lock is held */
++#define DRM_LOCK_CONT  0x40000000U /**< Hardware lock is contended */
++
++#if defined(__GNUC__) && (__GNUC__ >= 2)
++# if defined(__i386) || defined(__AMD64__) || defined(__x86_64__) || defined(__amd64__)
++				/* Reflect changes here to drmP.h */
++#define DRM_CAS(lock,old,new,__ret)                                    \
++	do {                                                           \
++                int __dummy;	/* Can't mark eax as clobbered */      \
++		__asm__ __volatile__(                                  \
++			"lock ; cmpxchg %4,%1\n\t"                     \
++                        "setnz %0"                                     \
++			: "=d" (__ret),                                \
++   			  "=m" (__drm_dummy_lock(lock)),               \
++                          "=a" (__dummy)                               \
++			: "2" (old),                                   \
++			  "r" (new));                                  \
++	} while (0)
++
++#elif defined(__alpha__)
++
++#define	DRM_CAS(lock, old, new, ret)		\
++	do {					\
++		int tmp, old32;			\
++		__asm__ __volatile__(		\
++		"	addl	$31, %5, %3\n"	\
++		"1:	ldl_l	%0, %2\n"	\
++		"	cmpeq	%0, %3, %1\n"	\
++		"	beq	%1, 2f\n"	\
++		"	mov	%4, %0\n"	\
++		"	stl_c	%0, %2\n"	\
++		"	beq	%0, 3f\n"	\
++		"	mb\n"			\
++		"2:	cmpeq	%1, 0, %1\n"	\
++		".subsection 2\n"		\
++		"3:	br	1b\n"		\
++		".previous"			\
++		: "=&r"(tmp), "=&r"(ret),	\
++		  "=m"(__drm_dummy_lock(lock)),	\
++		  "=&r"(old32)			\
++		: "r"(new), "r"(old)		\
++		: "memory");			\
++	} while (0)
++
++#elif defined(__sparc__)
++
++#define DRM_CAS(lock,old,new,__ret)				\
++do {	register unsigned int __old __asm("o0");		\
++	register unsigned int __new __asm("o1");		\
++	register volatile unsigned int *__lock __asm("o2");	\
++	__old = old;						\
++	__new = new;						\
++	__lock = (volatile unsigned int *)lock;			\
++	__asm__ __volatile__(					\
++		/*"cas [%2], %3, %0"*/				\
++		".word 0xd3e29008\n\t"				\
++		/*"membar #StoreStore | #StoreLoad"*/		\
++		".word 0x8143e00a"				\
++		: "=&r" (__new)					\
++		: "0" (__new),					\
++		  "r" (__lock),					\
++		  "r" (__old)					\
++		: "memory");					\
++	__ret = (__new != __old);				\
++} while(0)
++
++#elif defined(__ia64__)
++
++#ifdef __INTEL_COMPILER
++/* this currently generates bad code (missing stop bits)... */
++#include <ia64intrin.h>
++
++#define DRM_CAS(lock,old,new,__ret)					      \
++	do {								      \
++		unsigned long __result, __old = (old) & 0xffffffff;		\
++		__mf();							      	\
++		__result = _InterlockedCompareExchange_acq(&__drm_dummy_lock(lock), (new), __old);\
++		__ret = (__result) != (__old);					\
++/*		__ret = (__sync_val_compare_and_swap(&__drm_dummy_lock(lock), \
++						     (old), (new))	      \
++			 != (old));					      */\
++	} while (0)
++
++#else
++#define DRM_CAS(lock,old,new,__ret)					  \
++	do {								  \
++		unsigned int __result, __old = (old);			  \
++		__asm__ __volatile__(					  \
++			"mf\n"						  \
++			"mov ar.ccv=%2\n"				  \
++			";;\n"						  \
++			"cmpxchg4.acq %0=%1,%3,ar.ccv"			  \
++			: "=r" (__result), "=m" (__drm_dummy_lock(lock))  \
++			: "r" ((unsigned long)__old), "r" (new)			  \
++			: "memory");					  \
++		__ret = (__result) != (__old);				  \
++	} while (0)
++
++#endif
++
++#elif defined(__powerpc__)
++
++#define DRM_CAS(lock,old,new,__ret)			\
++	do {						\
++		__asm__ __volatile__(			\
++			"sync;"				\
++			"0:    lwarx %0,0,%1;"		\
++			"      xor. %0,%3,%0;"		\
++			"      bne 1f;"			\
++			"      stwcx. %2,0,%1;"		\
++			"      bne- 0b;"		\
++			"1:    "			\
++			"sync;"				\
++		: "=&r"(__ret)				\
++		: "r"(lock), "r"(new), "r"(old)		\
++		: "cr0", "memory");			\
++	} while (0)
++
++# elif defined (__ARM_ARCH_6__) || defined(__ARM_ARCH_6J__) \
++	|| defined (__ARM_ARCH_6Z__) || defined(__ARM_ARCH_6ZK__) \
++	|| defined (__ARM_ARCH_6K__) || defined(__ARM_ARCH_6T2__) \
++	|| defined (__ARM_ARCH_7__) || defined(__ARM_ARCH_7A__) \
++	|| defined(__ARM_ARCH_7R__) || defined(__ARM_ARCH_7M__) \
++	|| defined(__ARM_ARCH_7EM__)
++       /* excluding ARMv4/ARMv5 and lower (lacking ldrex/strex support) */
++       #undef DRM_DEV_MODE
++       #define DRM_DEV_MODE     (S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP|S_IROTH|S_IWOTH)
++
++       #define DRM_CAS(lock,old,new,__ret)             \
++       do {                                            \
++               __asm__ __volatile__ (                  \
++                       "1: ldrex %0, [%1]\n"           \
++                       "   teq %0, %2\n"               \
++                       "   ite eq\n"                   \
++                       "   strexeq %0, %3, [%1]\n"     \
++                       "   movne   %0, #1\n"           \
++               : "=&r" (__ret)                         \
++               : "r" (lock), "r" (old), "r" (new)      \
++               : "cc","memory");                       \
++       } while (0)
++
++#endif /* architecture */
++#endif /* __GNUC__ >= 2 */
++
++#ifndef DRM_CAS
++#define DRM_CAS(lock,old,new,ret) do { ret=1; } while (0) /* FAST LOCK FAILS */
++#endif
++
++#if defined(__alpha__)
++#define DRM_CAS_RESULT(_result)		long _result
++#elif defined(__powerpc__)
++#define DRM_CAS_RESULT(_result)		int _result
++#else
++#define DRM_CAS_RESULT(_result)		char _result
++#endif
++
++#define DRM_LIGHT_LOCK(fd,lock,context)                                \
++	do {                                                           \
++                DRM_CAS_RESULT(__ret);                                 \
++		DRM_CAS(lock,context,DRM_LOCK_HELD|context,__ret);     \
++                if (__ret) drmGetLock(fd,context,0);                   \
++        } while(0)
++
++				/* This one counts fast locks -- for
++                                   benchmarking only. */
++#define DRM_LIGHT_LOCK_COUNT(fd,lock,context,count)                    \
++	do {                                                           \
++                DRM_CAS_RESULT(__ret);                                 \
++		DRM_CAS(lock,context,DRM_LOCK_HELD|context,__ret);     \
++                if (__ret) drmGetLock(fd,context,0);                   \
++                else       ++count;                                    \
++        } while(0)
++
++#define DRM_LOCK(fd,lock,context,flags)                                \
++	do {                                                           \
++		if (flags) drmGetLock(fd,context,flags);               \
++		else       DRM_LIGHT_LOCK(fd,lock,context);            \
++	} while(0)
++
++#define DRM_UNLOCK(fd,lock,context)                                    \
++	do {                                                           \
++                DRM_CAS_RESULT(__ret);                                 \
++		DRM_CAS(lock,DRM_LOCK_HELD|context,context,__ret);     \
++                if (__ret) drmUnlock(fd,context);                      \
++        } while(0)
++
++				/* Simple spin locks */
++#define DRM_SPINLOCK(spin,val)                                         \
++	do {                                                           \
++            DRM_CAS_RESULT(__ret);                                     \
++	    do {                                                       \
++		DRM_CAS(spin,0,val,__ret);                             \
++		if (__ret) while ((spin)->lock);                       \
++	    } while (__ret);                                           \
++	} while(0)
++
++#define DRM_SPINLOCK_TAKE(spin,val)                                    \
++	do {                                                           \
++            DRM_CAS_RESULT(__ret);                                     \
++            int  cur;                                                  \
++	    do {                                                       \
++                cur = (*spin).lock;                                    \
++		DRM_CAS(spin,cur,val,__ret);                           \
++	    } while (__ret);                                           \
++	} while(0)
++
++#define DRM_SPINLOCK_COUNT(spin,val,count,__ret)                       \
++	do {                                                           \
++            int  __i;                                                  \
++            __ret = 1;                                                 \
++            for (__i = 0; __ret && __i < count; __i++) {               \
++		DRM_CAS(spin,0,val,__ret);                             \
++		if (__ret) for (;__i < count && (spin)->lock; __i++);  \
++	    }                                                          \
++	} while(0)
++
++#define DRM_SPINUNLOCK(spin,val)                                       \
++	do {                                                           \
++            DRM_CAS_RESULT(__ret);                                     \
++            if ((*spin).lock == val) { /* else server stole lock */    \
++	        do {                                                   \
++		    DRM_CAS(spin,val,0,__ret);                         \
++	        } while (__ret);                                       \
++            }                                                          \
++	} while(0)
++
++
++
++/* General user-level programmer's API: unprivileged */
++extern int           drmAvailable(void);
++extern int           drmOpen(const char *name, const char *busid);
++
++#define DRM_NODE_PRIMARY 0
++#define DRM_NODE_CONTROL 1 /* deprecated: never returned */
++#define DRM_NODE_RENDER  2
++#define DRM_NODE_MAX     3
++
++extern int           drmOpenWithType(const char *name, const char *busid,
++                                     int type);
++
++extern int           drmOpenControl(int minor); /* deprecated: always fails */
++extern int           drmOpenRender(int minor);
++extern int           drmClose(int fd);
++extern drmVersionPtr drmGetVersion(int fd);
++extern drmVersionPtr drmGetLibVersion(int fd);
++extern int           drmGetCap(int fd, uint64_t capability, uint64_t *value);
++extern void          drmFreeVersion(drmVersionPtr);
++extern int           drmGetMagic(int fd, drm_magic_t * magic);
++extern char          *drmGetBusid(int fd);
++extern int           drmGetInterruptFromBusID(int fd, int busnum, int devnum,
++					      int funcnum);
++extern int           drmGetMap(int fd, int idx, drm_handle_t *offset,
++			       drmSize *size, drmMapType *type,
++			       drmMapFlags *flags, drm_handle_t *handle,
++			       int *mtrr);
++extern int           drmGetClient(int fd, int idx, int *auth, int *pid,
++				  int *uid, unsigned long *magic,
++				  unsigned long *iocs);
++extern int           drmGetStats(int fd, drmStatsT *stats);
++extern int           drmSetInterfaceVersion(int fd, drmSetVersion *version);
++extern int           drmCommandNone(int fd, unsigned long drmCommandIndex);
++extern int           drmCommandRead(int fd, unsigned long drmCommandIndex,
++                                    void *data, unsigned long size);
++extern int           drmCommandWrite(int fd, unsigned long drmCommandIndex,
++                                     void *data, unsigned long size);
++extern int           drmCommandWriteRead(int fd, unsigned long drmCommandIndex,
++                                         void *data, unsigned long size);
++
++/* General user-level programmer's API: X server (root) only  */
++extern void          drmFreeBusid(const char *busid);
++extern int           drmSetBusid(int fd, const char *busid);
++extern int           drmAuthMagic(int fd, drm_magic_t magic);
++extern int           drmAddMap(int fd,
++			       drm_handle_t offset,
++			       drmSize size,
++			       drmMapType type,
++			       drmMapFlags flags,
++			       drm_handle_t * handle);
++extern int	     drmRmMap(int fd, drm_handle_t handle);
++extern int	     drmAddContextPrivateMapping(int fd, drm_context_t ctx_id,
++						 drm_handle_t handle);
++
++extern int           drmAddBufs(int fd, int count, int size,
++				drmBufDescFlags flags,
++				int agp_offset);
++extern int           drmMarkBufs(int fd, double low, double high);
++extern int           drmCreateContext(int fd, drm_context_t * handle);
++extern int           drmSetContextFlags(int fd, drm_context_t context,
++					drm_context_tFlags flags);
++extern int           drmGetContextFlags(int fd, drm_context_t context,
++					drm_context_tFlagsPtr flags);
++extern int           drmAddContextTag(int fd, drm_context_t context, void *tag);
++extern int           drmDelContextTag(int fd, drm_context_t context);
++extern void          *drmGetContextTag(int fd, drm_context_t context);
++extern drm_context_t * drmGetReservedContextList(int fd, int *count);
++extern void          drmFreeReservedContextList(drm_context_t *);
++extern int           drmSwitchToContext(int fd, drm_context_t context);
++extern int           drmDestroyContext(int fd, drm_context_t handle);
++extern int           drmCreateDrawable(int fd, drm_drawable_t * handle);
++extern int           drmDestroyDrawable(int fd, drm_drawable_t handle);
++extern int           drmUpdateDrawableInfo(int fd, drm_drawable_t handle,
++					   drm_drawable_info_type_t type,
++					   unsigned int num, void *data);
++extern int           drmCtlInstHandler(int fd, int irq);
++extern int           drmCtlUninstHandler(int fd);
++extern int           drmSetClientCap(int fd, uint64_t capability,
++				     uint64_t value);
++
++extern int           drmCrtcGetSequence(int fd, uint32_t crtcId,
++					uint64_t *sequence, uint64_t *ns);
++extern int           drmCrtcQueueSequence(int fd, uint32_t crtcId,
++					  uint32_t flags, uint64_t sequence,
++					  uint64_t *sequence_queued,
++					  uint64_t user_data);
++/* General user-level programmer's API: authenticated client and/or X */
++extern int           drmMap(int fd,
++			    drm_handle_t handle,
++			    drmSize size,
++			    drmAddressPtr address);
++extern int           drmUnmap(drmAddress address, drmSize size);
++extern drmBufInfoPtr drmGetBufInfo(int fd);
++extern drmBufMapPtr  drmMapBufs(int fd);
++extern int           drmUnmapBufs(drmBufMapPtr bufs);
++extern int           drmDMA(int fd, drmDMAReqPtr request);
++extern int           drmFreeBufs(int fd, int count, int *list);
++extern int           drmGetLock(int fd,
++			        drm_context_t context,
++			        drmLockFlags flags);
++extern int           drmUnlock(int fd, drm_context_t context);
++extern int           drmFinish(int fd, int context, drmLockFlags flags);
++extern int	     drmGetContextPrivateMapping(int fd, drm_context_t ctx_id, 
++						 drm_handle_t * handle);
++
++/* AGP/GART support: X server (root) only */
++extern int           drmAgpAcquire(int fd);
++extern int           drmAgpRelease(int fd);
++extern int           drmAgpEnable(int fd, unsigned long mode);
++extern int           drmAgpAlloc(int fd, unsigned long size,
++				 unsigned long type, unsigned long *address,
++				 drm_handle_t *handle);
++extern int           drmAgpFree(int fd, drm_handle_t handle);
++extern int 	     drmAgpBind(int fd, drm_handle_t handle,
++				unsigned long offset);
++extern int           drmAgpUnbind(int fd, drm_handle_t handle);
++
++/* AGP/GART info: authenticated client and/or X */
++extern int           drmAgpVersionMajor(int fd);
++extern int           drmAgpVersionMinor(int fd);
++extern unsigned long drmAgpGetMode(int fd);
++extern unsigned long drmAgpBase(int fd); /* Physical location */
++extern unsigned long drmAgpSize(int fd); /* Bytes */
++extern unsigned long drmAgpMemoryUsed(int fd);
++extern unsigned long drmAgpMemoryAvail(int fd);
++extern unsigned int  drmAgpVendorId(int fd);
++extern unsigned int  drmAgpDeviceId(int fd);
++
++/* PCI scatter/gather support: X server (root) only */
++extern int           drmScatterGatherAlloc(int fd, unsigned long size,
++					   drm_handle_t *handle);
++extern int           drmScatterGatherFree(int fd, drm_handle_t handle);
++
++extern int           drmWaitVBlank(int fd, drmVBlankPtr vbl);
++
++/* Support routines */
++extern void          drmSetServerInfo(drmServerInfoPtr info);
++extern int           drmError(int err, const char *label);
++extern void          *drmMalloc(int size);
++extern void          drmFree(void *pt);
++
++/* Hash table routines */
++extern void *drmHashCreate(void);
++extern int  drmHashDestroy(void *t);
++extern int  drmHashLookup(void *t, unsigned long key, void **value);
++extern int  drmHashInsert(void *t, unsigned long key, void *value);
++extern int  drmHashDelete(void *t, unsigned long key);
++extern int  drmHashFirst(void *t, unsigned long *key, void **value);
++extern int  drmHashNext(void *t, unsigned long *key, void **value);
++
++/* PRNG routines */
++extern void          *drmRandomCreate(unsigned long seed);
++extern int           drmRandomDestroy(void *state);
++extern unsigned long drmRandom(void *state);
++extern double        drmRandomDouble(void *state);
++
++/* Skip list routines */
++
++extern void *drmSLCreate(void);
++extern int  drmSLDestroy(void *l);
++extern int  drmSLLookup(void *l, unsigned long key, void **value);
++extern int  drmSLInsert(void *l, unsigned long key, void *value);
++extern int  drmSLDelete(void *l, unsigned long key);
++extern int  drmSLNext(void *l, unsigned long *key, void **value);
++extern int  drmSLFirst(void *l, unsigned long *key, void **value);
++extern void drmSLDump(void *l);
++extern int  drmSLLookupNeighbors(void *l, unsigned long key,
++				 unsigned long *prev_key, void **prev_value,
++				 unsigned long *next_key, void **next_value);
++
++extern int drmOpenOnce(void *unused, const char *BusID, int *newlyopened);
++extern int drmOpenOnceWithType(const char *BusID, int *newlyopened, int type);
++extern void drmCloseOnce(int fd);
++extern void drmMsg(const char *format, ...) DRM_PRINTFLIKE(1, 2);
++
++extern int drmSetMaster(int fd);
++extern int drmDropMaster(int fd);
++extern int drmIsMaster(int fd);
++
++#define DRM_EVENT_CONTEXT_VERSION 4
++
++typedef struct _drmEventContext {
++
++	/* This struct is versioned so we can add more pointers if we
++	 * add more events. */
++	int version;
++
++	void (*vblank_handler)(int fd,
++			       unsigned int sequence, 
++			       unsigned int tv_sec,
++			       unsigned int tv_usec,
++			       void *user_data);
++
++	void (*page_flip_handler)(int fd,
++				  unsigned int sequence,
++				  unsigned int tv_sec,
++				  unsigned int tv_usec,
++				  void *user_data);
++
++	void (*page_flip_handler2)(int fd,
++				   unsigned int sequence,
++				   unsigned int tv_sec,
++				   unsigned int tv_usec,
++				   unsigned int crtc_id,
++				   void *user_data);
++
++	void (*sequence_handler)(int fd,
++				 uint64_t sequence,
++				 uint64_t ns,
++				 uint64_t user_data);
++} drmEventContext, *drmEventContextPtr;
++
++extern int drmHandleEvent(int fd, drmEventContextPtr evctx);
++
++extern char *drmGetDeviceNameFromFd(int fd);
++
++/* Improved version of drmGetDeviceNameFromFd which attributes for any type of
++ * device/node - card or renderD.
++ */
++extern char *drmGetDeviceNameFromFd2(int fd);
++extern int drmGetNodeTypeFromFd(int fd);
++
++/* Convert between GEM handles and DMA-BUF file descriptors.
++ *
++ * Warning: since GEM handles are not reference-counted and are unique per
++ * DRM file description, the caller is expected to perform its own reference
++ * counting. drmPrimeFDToHandle is guaranteed to return the same handle for
++ * different FDs if they reference the same underlying buffer object. This
++ * could even be a buffer object originally created on the same DRM FD.
++ *
++ * When sharing a DRM FD with an API such as EGL or GBM, the caller must not
++ * use drmPrimeHandleToFD nor drmPrimeFDToHandle. A single user-space
++ * reference-counting implementation is necessary to avoid double-closing GEM
++ * handles.
++ *
++ * Two processes can't share the same DRM FD and both use it to create or
++ * import GEM handles, even when using a single user-space reference-counting
++ * implementation like GBM, because GBM doesn't share its state between
++ * processes.
++ */
++extern int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd);
++extern int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle);
++
++extern int drmCloseBufferHandle(int fd, uint32_t handle);
++
++extern char *drmGetPrimaryDeviceNameFromFd(int fd);
++extern char *drmGetRenderDeviceNameFromFd(int fd);
++
++#define DRM_BUS_PCI       0
++#define DRM_BUS_USB       1
++#define DRM_BUS_PLATFORM  2
++#define DRM_BUS_HOST1X    3
++
++typedef struct _drmPciBusInfo {
++    uint16_t domain;
++    uint8_t bus;
++    uint8_t dev;
++    uint8_t func;
++} drmPciBusInfo, *drmPciBusInfoPtr;
++
++typedef struct _drmPciDeviceInfo {
++    uint16_t vendor_id;
++    uint16_t device_id;
++    uint16_t subvendor_id;
++    uint16_t subdevice_id;
++    uint8_t revision_id;
++} drmPciDeviceInfo, *drmPciDeviceInfoPtr;
++
++typedef struct _drmUsbBusInfo {
++    uint8_t bus;
++    uint8_t dev;
++} drmUsbBusInfo, *drmUsbBusInfoPtr;
++
++typedef struct _drmUsbDeviceInfo {
++    uint16_t vendor;
++    uint16_t product;
++} drmUsbDeviceInfo, *drmUsbDeviceInfoPtr;
++
++#define DRM_PLATFORM_DEVICE_NAME_LEN 512
++
++typedef struct _drmPlatformBusInfo {
++    char fullname[DRM_PLATFORM_DEVICE_NAME_LEN];
++} drmPlatformBusInfo, *drmPlatformBusInfoPtr;
++
++typedef struct _drmPlatformDeviceInfo {
++    char **compatible; /* NULL terminated list of compatible strings */
++} drmPlatformDeviceInfo, *drmPlatformDeviceInfoPtr;
++
++#define DRM_HOST1X_DEVICE_NAME_LEN 512
++
++typedef struct _drmHost1xBusInfo {
++    char fullname[DRM_HOST1X_DEVICE_NAME_LEN];
++} drmHost1xBusInfo, *drmHost1xBusInfoPtr;
++
++typedef struct _drmHost1xDeviceInfo {
++    char **compatible; /* NULL terminated list of compatible strings */
++} drmHost1xDeviceInfo, *drmHost1xDeviceInfoPtr;
++
++typedef struct _drmDevice {
++    char **nodes; /* DRM_NODE_MAX sized array */
++    int available_nodes; /* DRM_NODE_* bitmask */
++    int bustype;
++    union {
++        drmPciBusInfoPtr pci;
++        drmUsbBusInfoPtr usb;
++        drmPlatformBusInfoPtr platform;
++        drmHost1xBusInfoPtr host1x;
++    } businfo;
++    union {
++        drmPciDeviceInfoPtr pci;
++        drmUsbDeviceInfoPtr usb;
++        drmPlatformDeviceInfoPtr platform;
++        drmHost1xDeviceInfoPtr host1x;
++    } deviceinfo;
++} drmDevice, *drmDevicePtr;
++
++extern int drmGetDevice(int fd, drmDevicePtr *device);
++extern void drmFreeDevice(drmDevicePtr *device);
++
++extern int drmGetDevices(drmDevicePtr devices[], int max_devices);
++extern void drmFreeDevices(drmDevicePtr devices[], int count);
++
++#define DRM_DEVICE_GET_PCI_REVISION (1 << 0)
++extern int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device);
++extern int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices);
++
++extern int drmGetDeviceFromDevId(dev_t dev_id, uint32_t flags, drmDevicePtr *device);
++
++/**
++ * Get the node type (DRM_NODE_PRIMARY or DRM_NODE_RENDER) from a device ID.
++ *
++ * Returns negative errno on error.
++ */
++extern int drmGetNodeTypeFromDevId(dev_t devid);
++
++/**
++ * Check if two drmDevice pointers represent the same DRM device.
++ *
++ * Returns 1 if the devices are equal, 0 otherwise.
++ */
++extern int drmDevicesEqual(drmDevicePtr a, drmDevicePtr b);
++
++extern int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
++extern int drmSyncobjDestroy(int fd, uint32_t handle);
++extern int drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd);
++extern int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle);
++
++extern int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd);
++extern int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd);
++extern int drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
++			  int64_t timeout_nsec, unsigned flags,
++			  uint32_t *first_signaled);
++extern int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count);
++extern int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count);
++extern int drmSyncobjTimelineSignal(int fd, const uint32_t *handles,
++				    uint64_t *points, uint32_t handle_count);
++extern int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
++				  unsigned num_handles,
++				  int64_t timeout_nsec, unsigned flags,
++				  uint32_t *first_signaled);
++extern int drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
++			   uint32_t handle_count);
++extern int drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points,
++			    uint32_t handle_count, uint32_t flags);
++extern int drmSyncobjTransfer(int fd,
++			      uint32_t dst_handle, uint64_t dst_point,
++			      uint32_t src_handle, uint64_t src_point,
++			      uint32_t flags);
++extern int drmSyncobjEventfd(int fd, uint32_t handle, uint64_t point, int ev_fd,
++                             uint32_t flags);
++
++extern char *
++drmGetFormatModifierVendor(uint64_t modifier);
++
++extern char *
++drmGetFormatModifierName(uint64_t modifier);
++
++extern char *
++drmGetFormatName(uint32_t format);
++
++#ifndef fourcc_mod_get_vendor
++#define fourcc_mod_get_vendor(modifier) \
++       (((modifier) >> 56) & 0xff)
++#endif
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif
+diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
+index e3a13845a1b..2c07eb7639b 100644
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -23,7 +23,7 @@
+ 
+ #include "vk_image.h"
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+ #include <drm-uapi/drm_fourcc.h>
+ #endif
+ 
+@@ -96,7 +96,7 @@ vk_image_init(struct vk_device *device,
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+ 
+@@ -168,7 +168,7 @@ vk_image_destroy(struct vk_device *device,
+    vk_object_free(device, alloc, image);
+ }
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+                                                  VkImage _image,
+diff --git a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime/vk_image.h
+index 92689e619e2..10230561efa 100644
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -75,7 +75,7 @@ struct vk_image {
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's

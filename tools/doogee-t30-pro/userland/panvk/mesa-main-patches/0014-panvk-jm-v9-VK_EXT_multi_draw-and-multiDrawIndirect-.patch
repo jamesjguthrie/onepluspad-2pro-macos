@@ -1,0 +1,278 @@
+SPDX-License-Identifier: MIT
+
+panvk/jm: v9 VK_EXT_multi_draw and multiDrawIndirect as loops of draws
+
+The job manager runs one draw at a time, so gl_DrawID was a constant 0 on
+v9. Make it a vertex sysval (vs.draw_id, PAN_ARCH < 10) set from a new
+panvk_draw_info::draw_id, and on v9:
+
+- vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT issue one draw per entry,
+  each with its index as gl_DrawID (maxMultiDrawCount 2048);
+- vkCmdDrawIndirect / vkCmdDrawIndexedIndirect with drawCount > 1 issue
+  one indirect draw per command (offset + i * stride), so
+  multiDrawIndirect is exposed, with maxDrawIndirectCount 65535 (the
+  minimum the spec asks for with that feature).
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 85852bc214c..c31bd466387 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -2758,6 +2758,81 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+ #endif
+ }
+ 
++#if PAN_ARCH == 9
++/* VK_EXT_multi_draw: a loop of draws, each with its index as gl_DrawID */
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawMultiEXT)(VkCommandBuffer commandBuffer,
++                                uint32_t drawCount,
++                                const VkMultiDrawInfoEXT *pVertexInfo,
++                                uint32_t instanceCount, uint32_t firstInstance,
++                                uint32_t stride)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++
++   if (instanceCount == 0)
++      return;
++
++   assert(firstInstance < INT32_MAX);
++
++   uint32_t i = 0;
++   vk_foreach_multi_draw(d, i, pVertexInfo, drawCount, stride) {
++      if (d->vertexCount == 0)
++         continue;
++
++      assert(d->firstVertex < INT32_MAX);
++
++      struct panvk_draw_data draw = {
++         .info = {
++            .vertex.base = d->firstVertex,
++            .vertex.count = d->vertexCount,
++            .instance.base = firstInstance,
++            .instance.count = instanceCount,
++            .prim = panvk_get_client_prim(cmdbuf),
++            .draw_id = i,
++         },
++      };
++
++      v9_cmd_draw(cmdbuf, &draw);
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawMultiIndexedEXT)(VkCommandBuffer commandBuffer,
++                                       uint32_t drawCount,
++                                       const VkMultiDrawIndexedInfoEXT *pIndexInfo,
++                                       uint32_t instanceCount,
++                                       uint32_t firstInstance, uint32_t stride,
++                                       const int32_t *pVertexOffset)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++
++   if (instanceCount == 0)
++      return;
++
++   assert(firstInstance < INT32_MAX);
++
++   uint32_t i = 0;
++   vk_foreach_multi_draw_indexed(d, i, pIndexInfo, drawCount, stride) {
++      if (d->indexCount == 0)
++         continue;
++
++      struct panvk_draw_data draw = {
++         .info = {
++            .index = panvk_draw_info_index(cmdbuf, d->firstIndex),
++            .vertex.base = pVertexOffset ? *pVertexOffset : d->vertexOffset,
++            .vertex.count = d->indexCount,
++            .instance.base = firstInstance,
++            .instance.count = instanceCount,
++            .prim = panvk_get_client_prim(cmdbuf),
++            .draw_id = i,
++         },
++      };
++
++      v9_cmd_draw(cmdbuf, &draw);
++   }
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                                 VkDeviceSize offset, uint32_t drawCount,
+@@ -2769,6 +2844,25 @@ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+    if (drawCount == 0)
+       return;
+ 
++#if PAN_ARCH == 9
++   /* One draw after the other, each with its draw index (gl_DrawID) */
++   for (uint32_t i = 0; i < drawCount; i++) {
++      struct panvk_draw_data draw = {
++         .info = {
++            .indirect.buffer_dev_addr =
++               panvk_buffer_gpu_ptr(buffer, offset + (VkDeviceSize)i * stride),
++            .indirect.draw_count = 1,
++            .indirect.stride = stride,
++            .prim = panvk_get_client_prim(cmdbuf),
++            .draw_id = i,
++         },
++      };
++
++      v9_cmd_draw(cmdbuf, &draw);
++   }
++   return;
++#endif
++
+    /* We cannot support arbitrary draw count on JM */
+    assert(drawCount == 1);
+ 
+@@ -2805,6 +2899,26 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
+    if (drawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
+       return;
+ 
++#if PAN_ARCH == 9
++   /* One draw after the other, each with its draw index (gl_DrawID) */
++   for (uint32_t i = 0; i < drawCount; i++) {
++      struct panvk_draw_data draw = {
++         .info = {
++            .index = panvk_draw_info_index(cmdbuf, 0),
++            .indirect.buffer_dev_addr =
++               panvk_buffer_gpu_ptr(buffer, offset + (VkDeviceSize)i * stride),
++            .indirect.draw_count = 1,
++            .indirect.stride = stride,
++            .prim = panvk_get_client_prim(cmdbuf),
++            .draw_id = i,
++         },
++      };
++
++      v9_cmd_draw(cmdbuf, &draw);
++   }
++   return;
++#endif
++
+    /* We cannot support arbitrary draw count on JM */
+    assert(drawCount == 1);
+ 
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 3f2a3a44bee..f6f955c5caa 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -519,6 +519,11 @@ struct panvk_draw_info {
+ 
+    /* Bifrost and v9 (job manager) draw layer by layer */
+    uint32_t layer_id;
++
++#if PAN_ARCH < 10
++   /* gl_DrawID: multi-draws and indirect draws are a loop on the CPU */
++   uint32_t draw_id;
++#endif
+ };
+ 
+ #define panvk_draw_info_index(__cmdbuf, __offset) {                            \
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 9e9ea44a313..4cf33e4faf6 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -184,6 +184,10 @@ struct panvk_graphics_sysvals {
+       int32_t first_vertex;
+       int32_t base_instance;
+       uint32_t noperspective_varyings;
++#if PAN_ARCH < 10
++      /* gl_DrawID: the job manager runs one draw at a time */
++      uint32_t draw_id;
++#endif
+    } vs;
+ 
+    struct {
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index ab4343c3af4..b7006d3884f 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -876,6 +876,7 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+ #endif
+ #if PAN_ARCH < 10
+    set_gfx_sysval(cmdbuf, dirty_sysvals, layer_id, info->layer_id);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, vs.draw_id, info->draw_id);
+ #endif
+ 
+    if (dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS)) {
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 32622ccac81..242208747d2 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -201,6 +201,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_memory_budget = true,
+       .EXT_non_seamless_cube_map = true,
+       .EXT_mutable_descriptor_type = PAN_ARCH >= 9,
++      .EXT_multi_draw = PAN_ARCH == 9,
+       .EXT_multisampled_render_to_single_sampled = true,
+       .EXT_physical_device_drm = true,
+       .EXT_pipeline_creation_cache_control = true,
+@@ -327,7 +328,8 @@ panvk_per_arch(get_physical_device_features)(
+       .sampleRateShading = true,
+       .dualSrcBlend = true,
+       .logicOp = true,
+-      .multiDrawIndirect = PAN_ARCH >= 10,
++      /* v9: a loop of indirect draws on the CPU */
++      .multiDrawIndirect = PAN_ARCH >= 9,
+       .drawIndirectFirstInstance = true,
+       .depthClamp = true,
+       .depthBiasClamp = true,
+@@ -758,6 +760,9 @@ panvk_per_arch(get_physical_device_features)(
+       /* VK_EXT_mutable_descriptor_type */
+       .mutableDescriptorType = PAN_ARCH >= 9,
+ 
++      /* VK_EXT_multi_draw: a loop of draws on the job manager */
++      .multiDraw = PAN_ARCH == 9,
++
+       /* VK_KHR_shader_fma */
+       .shaderFmaFloat16 = PAN_ARCH >= 10,
+       .shaderFmaFloat32 = true,
+@@ -1030,7 +1035,9 @@ panvk_per_arch(get_physical_device_properties)(
+       .mipmapPrecisionBits = 8,
+       /* Software limit. */
+       .maxDrawIndexedIndexValue = UINT32_MAX,
+-      .maxDrawIndirectCount = PAN_ARCH >= 10 ? UINT32_MAX : 1,
++      .maxDrawIndirectCount = PAN_ARCH >= 10  ? UINT32_MAX
++                              : PAN_ARCH == 9 ? UINT16_MAX
++                                              : 1,
+       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
+       .maxSamplerAnisotropy = 16,
+       .maxViewports = 1,
+@@ -1359,6 +1366,9 @@ panvk_per_arch(get_physical_device_properties)(
+       /* VK_EXT_map_memory_placed */
+       .minPlacedMemoryMapAlignment = os_page_size,
+ 
++      /* VK_EXT_multi_draw */
++      .maxMultiDrawCount = PAN_ARCH == 9 ? 2048 : 0,
++
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexModePerPipeline = false,
+       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index e9d43fa9233..7e9fc2e91e7 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -148,16 +148,16 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
+ #endif
+ 
+    case nir_intrinsic_load_draw_id:
++#if PAN_ARCH >= 10
+       /* Multidraw is supported on v10. */
+-      if (PAN_ARCH >= 10)
+-         return false;
+-
+-      /* TODO: We only implement single-draw direct and indirect draws, so this
+-       * is sufficient. We'll revisit this when we get around to implementing
+-       * multidraw. */
++      return false;
++#else
++      /* The job manager runs one draw at a time (multi-draws and indirect
++       * draws are a loop on the CPU): the draw index is a sysval. */
+       assert(b->shader->info.stage == MESA_SHADER_VERTEX);
+-      val = nir_imm_int(b, 0);
++      val = load_sysval(b, graphics, bit_size, vs.draw_id);
+       break;
++#endif
+ 
+    case nir_intrinsic_load_printf_buffer_address:
+       val = load_sysval(b, common, bit_size, printf_buffer_address);

@@ -50,6 +50,3 @@ index 9d9d208..7a009e4 100644
  
  	table = serviceMatching( str, table );
  	str->release();
--- 
-2.53.0
-

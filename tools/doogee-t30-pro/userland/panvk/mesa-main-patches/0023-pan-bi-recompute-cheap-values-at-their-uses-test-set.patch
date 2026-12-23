@@ -1,0 +1,601 @@
+SPDX-License-Identifier: MIT
+
+pan/bi: recompute cheap values at their uses, test sets with a mask
+
+The generic fragment shader of the macOS compositor (Core Animation) reads its
+parameters at the top and uses most of them in a few of its thousand blocks,
+and compares one selector with some ninety constants. Every invocation paid for
+the spills and the comparisons.
+
+- In shaders of 256 blocks and more, recompute at the using block what comes
+  only from constants, push constants and UBOs, and cheap unary operations.
+- Turn x == a || x == b ... into a test of bit x in a constant mask.
+- BIFROST_MESA_DEBUG=remat applies the first to every shader, noremat turns
+  both off; the cache key makes room for the two flags.
+
+For the largest such shader, spills:fills go from 476:1420 to 243:761, and on
+the path every invocation takes 1125 instructions, 106 stores and 55 loads of
+thread memory become 830, 28 and 5.
+
+diff --git a/src/panfrost/compiler/bifrost/bi_debug.c b/src/panfrost/compiler/bifrost/bi_debug.c
+index 6e99189adb9..4c7e4653d93 100644
+--- a/src/panfrost/compiler/bifrost/bi_debug.c
++++ b/src/panfrost/compiler/bifrost/bi_debug.c
+@@ -29,6 +29,8 @@ static const struct debug_named_value bifrost_debug_options[] = {
+    {"statsabs",   BIFROST_DBG_STATSABS,   "Don't normalize statistics"},
+    {"statsfull",  BIFROST_DBG_STATSFULL,  "Print verbose statistics"},
+    {"debuginfo",  BIFROST_DBG_DEBUGINFO,  "Print debug information"},
++   {"remat",      BIFROST_DBG_REMAT,      "Recompute cheap values at their uses in every shader"},
++   {"noremat",    BIFROST_DBG_NOREMAT,    "Never recompute cheap values at their uses"},
+    DEBUG_NAMED_VALUE_END
+ };
+ /* clang-format on */
+diff --git a/src/panfrost/compiler/bifrost/bi_debug.h b/src/panfrost/compiler/bifrost/bi_debug.h
+index 3360e235161..3ec2d40d72b 100644
+--- a/src/panfrost/compiler/bifrost/bi_debug.h
++++ b/src/panfrost/compiler/bifrost/bi_debug.h
+@@ -32,6 +32,8 @@ extern "C" {
+ #define BIFROST_DBG_STATSABS   0x8000
+ #define BIFROST_DBG_STATSFULL 0x10000
+ #define BIFROST_DBG_DEBUGINFO 0x20000
++#define BIFROST_DBG_REMAT     0x40000
++#define BIFROST_DBG_NOREMAT   0x80000
+ 
+ extern unsigned bifrost_debug;
+ 
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index db47d63a4eb..5abe71dec03 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -307,6 +307,349 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+ }
+ 
++#define BI_SET_MAX_LEAVES 256
++#define BI_SET_WORDS      4
++
++struct bi_set_test {
++   nir_scalar x[BI_SET_MAX_LEAVES];
++   uint32_t value[BI_SET_MAX_LEAVES];
++   unsigned num_eq;
++   nir_scalar other[BI_SET_MAX_LEAVES];
++   unsigned num_other;
++};
++
++static bool
++bi_collect_set_test(nir_scalar s, struct bi_set_test *t)
++{
++   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ior) {
++      return bi_collect_set_test(nir_scalar_chase_alu_src(s, 0), t) &&
++             bi_collect_set_test(nir_scalar_chase_alu_src(s, 1), t);
++   }
++
++   if (t->num_eq == BI_SET_MAX_LEAVES || t->num_other == BI_SET_MAX_LEAVES)
++      return false;
++
++   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ieq) {
++      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
++      if (nir_scalar_is_const(a))
++         SWAP(a, b);
++
++      if (nir_scalar_is_const(b) && !nir_scalar_is_const(a) &&
++          a.def->bit_size >= 8 && a.def->bit_size <= 32 &&
++          nir_scalar_as_uint(b) < BI_SET_WORDS * 32) {
++         t->x[t->num_eq] = a;
++         t->value[t->num_eq++] = nir_scalar_as_uint(b);
++         return true;
++      }
++   }
++
++   t->other[t->num_other++] = s;
++   return true;
++}
++
++/* Turn x == a || x == b || x == c ... with small constants into a test of bit
++ * x in a constant mask. Compilers write a switch whose cases share code like
++ * this, with a comparison for each of what can be a hundred cases.
++ */
++bool
++bi_nir_opt_set_test(nir_shader *nir)
++{
++   bool progress = false;
++   struct bi_set_test *t = malloc(sizeof(*t));
++
++   nir_foreach_function_impl(impl, nir) {
++      bool impl_progress = false;
++      nir_builder b = nir_builder_create(impl);
++
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->op != nir_op_ior || alu->def.bit_size != 1 ||
++                alu->def.num_components != 1)
++               continue;
++
++            /* Only the root of a tree */
++            bool root = false;
++            nir_foreach_use_including_if(use, &alu->def) {
++               if (nir_src_is_if(use) ||
++                   nir_src_use_instr(use)->type != nir_instr_type_alu ||
++                   nir_instr_as_alu(nir_src_use_instr(use))->op != nir_op_ior)
++                  root = true;
++            }
++            if (!root)
++               continue;
++
++            t->num_eq = t->num_other = 0;
++            if (!bi_collect_set_test(nir_get_scalar(&alu->def, 0), t) ||
++                !t->num_eq)
++               continue;
++
++            /* One value per tree: comparisons of any other stay as they are */
++            nir_scalar x = t->x[0];
++            uint32_t mask[BI_SET_WORDS] = {0};
++            bool same = true;
++            for (unsigned i = 0; i < t->num_eq; ++i) {
++               same &= nir_scalar_equal(t->x[i], x);
++               mask[t->value[i] / 32] |= 1u << (t->value[i] % 32);
++            }
++            if (!same)
++               continue;
++
++            unsigned num_values = 0, num_words = 0;
++            for (unsigned w = 0; w < BI_SET_WORDS; ++w) {
++               num_values += util_bitcount(mask[w]);
++               num_words += mask[w] != 0;
++            }
++
++            /* The mask costs about four instructions and two for each word */
++            if (num_values <= 4 + 2 * num_words)
++               continue;
++
++            b.cursor = nir_before_instr(instr);
++            nir_def *v = nir_u2u32(&b, nir_mov_scalar(&b, x));
++            nir_def *word = nir_ushr_imm(&b, v, 5);
++            nir_def *bits = nir_imm_int(&b, 0);
++            for (unsigned w = 0; w < BI_SET_WORDS; ++w) {
++               if (mask[w]) {
++                  bits = nir_bcsel(&b, nir_ieq_imm(&b, word, w),
++                                   nir_imm_int(&b, mask[w]), bits);
++               }
++            }
++
++            nir_def *bit = nir_iand_imm(&b, v, 31);
++            nir_def *res =
++               nir_ine_imm(&b, nir_iand_imm(&b, nir_ushr(&b, bits, bit), 1), 0);
++            for (unsigned i = 0; i < t->num_other; ++i)
++               res = nir_ior(&b, res, nir_mov_scalar(&b, t->other[i]));
++
++            nir_def_replace(&alu->def, res);
++            impl_progress = true;
++         }
++      }
++
++      progress |= nir_progress(impl_progress, impl,
++                               nir_metadata_control_flow);
++   }
++
++   free(t);
++   return progress;
++}
++
++/* Shaders with fewer blocks than this rarely run out of registers */
++#define BI_REMAT_MIN_BLOCKS 256
++
++/* The most instructions a uniform expression may take to be recomputed */
++#define BI_REMAT_MAX_UNIFORM_COST 8
++
++/* The most blocks an expression is recomputed in */
++#define BI_REMAT_MAX_USE_BLOCKS 8
++
++/* Cost of a value computed from nothing but constants, push constants and UBO
++ * loads, in instructions; UINT8_MAX for any other value. Constants and push
++ * constants are read from the FAU and are free.
++ */
++static uint8_t
++bi_uniform_cost(nir_instr *instr, const uint8_t *costs)
++{
++   unsigned cost = 1;
++
++   switch (instr->type) {
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return 0;
++
++   case nir_instr_type_alu: {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++         cost += costs[alu->src[i].src.ssa->index];
++      break;
++   }
++
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if (intr->intrinsic == nir_intrinsic_load_push_constant)
++         return nir_src_is_const(intr->src[0]) ? 0 : UINT8_MAX;
++      if (intr->intrinsic != nir_intrinsic_load_ubo)
++         return UINT8_MAX;
++      cost += costs[intr->src[0].ssa->index] + costs[intr->src[1].ssa->index];
++      break;
++   }
++
++   default:
++      return UINT8_MAX;
++   }
++
++   return cost <= BI_REMAT_MAX_UNIFORM_COST ? cost : UINT8_MAX;
++}
++
++/* Cheap scalar instructions with one non-constant source: recomputing them
++ * from a source that other values share frees a register each. These are the
++ * comparisons of a selector with every case of a switch, and the fields
++ * extracted from one packed word.
++ */
++static bool
++bi_is_cheap_unary(const nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++
++   const nir_alu_instr *alu = nir_instr_as_alu((nir_instr *)instr);
++
++   switch (alu->op) {
++   case nir_op_extract_u8:
++   case nir_op_extract_i8:
++   case nir_op_extract_u16:
++   case nir_op_extract_i16:
++   case nir_op_ushr:
++   case nir_op_ishr:
++   case nir_op_iand:
++   case nir_op_ubfe:
++   case nir_op_ibfe:
++   case nir_op_u2u32:
++   case nir_op_i2i32:
++      break;
++   default:
++      if (!nir_alu_instr_is_comparison(alu))
++         return false;
++      break;
++   }
++
++   if (alu->def.num_components != 1)
++      return false;
++
++   unsigned non_const = 0;
++   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
++      if (!nir_src_is_const(alu->src[i].src))
++         non_const++;
++   }
++
++   return non_const == 1;
++}
++
++/* The block before the outermost loop that contains use but not def, or use */
++static nir_block *
++bi_hoist_out_of_loops(nir_block *use, nir_block *def)
++{
++   nir_block *best = use;
++
++   for (nir_cf_node *n = use->cf_node.parent; n; n = n->parent) {
++      if (n->type != nir_cf_node_loop)
++         continue;
++
++      for (nir_cf_node *d = def->cf_node.parent; d; d = d->parent) {
++         if (d == n)
++            return best;
++      }
++
++      best = nir_cf_node_as_block(nir_cf_node_prev(n));
++   }
++
++   return best;
++}
++
++/* Large shaders full of branches, like the generic shaders of a compositor,
++ * read their parameters at the top and use most of them in branches that few
++ * invocations take. Held in registers across the shader they force spilling,
++ * which every invocation pays for. Recompute cheap values in the blocks that
++ * use them instead: for one that comes from memory this replaces a store and a
++ * load by a load, and skips both where the branch is not taken.
++ */
++static bool
++bi_nir_remat_at_use(nir_shader *nir)
++{
++   bool progress = false;
++   const bool force = bifrost_debug & BIFROST_DBG_REMAT;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_metadata_require(impl, nir_metadata_block_index);
++      if (impl->num_blocks < BI_REMAT_MIN_BLOCKS && !force) {
++         nir_no_progress(impl);
++         continue;
++      }
++
++      nir_index_ssa_defs(impl);
++      const unsigned num_defs = impl->ssa_alloc;
++      uint8_t *costs = malloc(num_defs);
++      memset(costs, UINT8_MAX, num_defs);
++
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            nir_def *def = nir_instr_def(instr);
++            if (def)
++               costs[def->index] = bi_uniform_cost(instr, costs);
++         }
++      }
++
++      nir_instr **clones = calloc(impl->num_blocks, sizeof(*clones));
++      bool impl_progress = false;
++
++      /* Backwards, so that an expression moves as a whole: the sources of a
++       * clone are new uses of the instructions above it.
++       */
++      nir_foreach_block_reverse(block, impl) {
++         nir_foreach_instr_reverse_safe(instr, block) {
++            nir_def *def = nir_instr_def(instr);
++            if (!def)
++               continue;
++
++            assert(def->index < num_defs);
++            const bool uniform = costs[def->index] != UINT8_MAX;
++            if (!uniform && !bi_is_cheap_unary(instr))
++               continue;
++
++            /* A value that many blocks use earns its register, or its fill */
++            if (uniform && costs[def->index] > 1) {
++               unsigned num_blocks = 0;
++               nir_foreach_use_including_if(use, def) {
++                  nir_block *to = nir_src_get_block(use);
++                  if (!clones[to->index]) {
++                     clones[to->index] = instr;
++                     num_blocks++;
++                  }
++               }
++               memset(clones, 0, impl->num_blocks * sizeof(*clones));
++
++               if (num_blocks > BI_REMAT_MAX_USE_BLOCKS)
++                  continue;
++            }
++
++            /* One clone for each block, at its top: nir_opt_move takes it down
++             * to its first use.
++             */
++            nir_foreach_use_including_if_safe(use, def) {
++               nir_block *to = nir_src_get_block(use);
++               if (uniform)
++                  to = bi_hoist_out_of_loops(to, block);
++               if (to == block)
++                  continue;
++
++               if (!clones[to->index]) {
++                  nir_instr *clone = nir_instr_clone(nir, instr);
++                  nir_instr_insert(nir_after_phis(to), clone);
++                  clones[to->index] = clone;
++                  impl_progress = true;
++               }
++
++               nir_src_rewrite(use, nir_instr_def(clones[to->index]));
++            }
++
++            memset(clones, 0, impl->num_blocks * sizeof(*clones));
++         }
++      }
++
++      free(clones);
++      free(costs);
++      progress |= nir_progress(impl_progress, impl,
++                               nir_metadata_control_flow);
++   }
++
++   return progress;
++}
++
+ static void
+ bi_optimize_late(nir_shader *nir, unsigned arch,
+                 const struct pan_shader_info *info)
+@@ -316,6 +659,12 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
+    NIR_PASS(_, nir, nir_opt_shrink_stores, false /* shrink_image_store */);
+    bi_optimize_loop(nir, arch, false /* allow_copies */);
+ 
++   bool set_test = false;
++   if (!(bifrost_debug & BIFROST_DBG_NOREMAT))
++      NIR_PASS(set_test, nir, bi_nir_opt_set_test);
++   if (set_test)
++      bi_optimize_loop(nir, arch, false /* allow_copies */);
++
+    NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
+ 
+    NIR_PASS(_, nir, pan_nir_fuse_io_cvt, &info->varyings.formats);
+@@ -397,6 +746,10 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
+ 
+    /* Backend scheduler is purely local, so do some global optimizations
+     * to reduce register pressure. */
++   if (!(bifrost_debug & BIFROST_DBG_NOREMAT)) {
++      NIR_PASS(_, nir, bi_nir_remat_at_use);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
+    NIR_PASS(_, nir, nir_opt_sink, nir_move_all);
+    NIR_PASS(_, nir, nir_opt_move, nir_move_all);
+ }
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.h b/src/panfrost/compiler/bifrost/bifrost_nir.h
+index e26aa8ca95c..5f230155004 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.h
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.h
+@@ -10,3 +10,13 @@
+ bool bifrost_nir_lower_algebraic_late(nir_shader *shader, unsigned gpu_arch,
+                                       bool is_kraid);
+ bool bifrost_nir_opt_boolean_bitwise(nir_shader *shader);
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++bool bi_nir_opt_set_test(nir_shader *shader);
++
++#ifdef __cplusplus
++} /* extern C */
++#endif
+diff --git a/src/panfrost/compiler/bifrost/test/meson.build b/src/panfrost/compiler/bifrost/test/meson.build
+index b29936a9c7d..8251223ef25 100644
+--- a/src/panfrost/compiler/bifrost/test/meson.build
++++ b/src/panfrost/compiler/bifrost/test/meson.build
+@@ -14,6 +14,7 @@ test(
+       'test-pack-formats.cpp',
+       'test-packing.cpp',
+       'test-scheduler-predicates.cpp',
++      'test-set-test.cpp',
+     ),
+     cpp_args : [cpp_msvc_compat_args],
+     gnu_symbol_visibility : 'hidden',
+diff --git a/src/panfrost/compiler/bifrost/test/test-set-test.cpp b/src/panfrost/compiler/bifrost/test/test-set-test.cpp
+new file mode 100644
+index 00000000000..671fa953b85
+--- /dev/null
++++ b/src/panfrost/compiler/bifrost/test/test-set-test.cpp
+@@ -0,0 +1,122 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "bifrost_nir.h"
++#include "nir_builder.h"
++
++#include <gtest/gtest.h>
++#include <vector>
++
++/* bi_nir_opt_set_test must not change the value of a tree of comparisons. The
++ * tested value is hidden from the pass behind an intrinsic, then replaced by
++ * each constant, so that constant folding evaluates what the pass made.
++ */
++class SetTest : public testing::Test {
++ protected:
++   SetTest()
++   {
++      glsl_type_singleton_init_or_ref();
++   }
++
++   ~SetTest()
++   {
++      glsl_type_singleton_decref();
++   }
++
++   /* The folded result for one value; progress is what the pass returned */
++   bool run(const std::vector<uint32_t> &values, unsigned bits, uint32_t x,
++            bool other, bool optimize, bool *progress)
++   {
++      static const nir_shader_compiler_options options = {};
++      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
++                                                     &options, "set test");
++      nir_def *hidden = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
++      nir_def *flag = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
++      nir_def *v = nir_u2uN(&b, hidden, bits);
++      nir_def *res = nir_ine_imm(&b, flag, 0);
++      for (uint32_t c : values)
++         res = nir_ior(&b, res, nir_ieq_imm(&b, v, c));
++      nir_store_global(&b, nir_b2i32(&b, res), nir_imm_int64(&b, 64));
++
++      if (optimize)
++         *progress = bi_nir_opt_set_test(b.shader);
++      nir_validate_shader(b.shader, "after bi_nir_opt_set_test");
++
++      b.cursor = nir_before_impl(b.impl);
++      nir_def_rewrite_uses(hidden, nir_imm_int(&b, x));
++      nir_def_rewrite_uses(flag, nir_imm_int(&b, other));
++      bool again;
++      do {
++         again = nir_opt_constant_folding(b.shader);
++         again |= nir_opt_copy_prop(b.shader);
++      } while (again);
++
++      bool found = false, result = false;
++      nir_foreach_block(block, b.impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_store_global) {
++               EXPECT_TRUE(nir_src_is_const(intr->src[0]));
++               found = nir_src_is_const(intr->src[0]);
++               result = found && nir_src_as_uint(intr->src[0]);
++            }
++         }
++      }
++      EXPECT_TRUE(found);
++      ralloc_free(b.shader);
++      return result;
++   }
++
++   void check(const std::vector<uint32_t> &values, unsigned bits, bool expect)
++   {
++      std::vector<uint32_t> xs;
++      for (uint32_t x = 0; x < 300; ++x)
++         xs.push_back(x);
++      for (uint32_t x : {0x7fffffffu, 0x80000000u, 0x80000022u, 0xffffffffu})
++         xs.push_back(x);
++
++      for (uint32_t x : xs) {
++         for (bool other : {false, true}) {
++            bool progress = false;
++            bool want = run(values, bits, x, other, false, nullptr);
++            EXPECT_EQ(run(values, bits, x, other, true, &progress), want)
++               << "x = " << x;
++            EXPECT_EQ(progress, expect);
++         }
++      }
++   }
++};
++
++TEST_F(SetTest, OneWord)
++{
++   check({0, 1, 5, 9, 17, 30, 31}, 32, true);
++}
++
++TEST_F(SetTest, AllWords)
++{
++   check({0, 31, 32, 34, 35, 36, 63, 64, 70, 90, 95, 96, 105, 127}, 32, true);
++}
++
++TEST_F(SetTest, SkippedWord)
++{
++   check({3, 4, 5, 6, 7, 8, 96, 97, 98, 127}, 32, true);
++}
++
++TEST_F(SetTest, NarrowSource)
++{
++   check({0, 31, 32, 34, 35, 36, 63, 64, 70, 90, 95, 96, 105, 127}, 8, true);
++   check({0, 31, 32, 34, 35, 36, 63, 64, 70, 90, 95, 96, 105, 127}, 16, true);
++}
++
++TEST_F(SetTest, LargeConstantStays)
++{
++   check({1, 2, 3, 4, 5, 6, 7, 8, 128, 255}, 32, true);
++}
++
++TEST_F(SetTest, FewValues)
++{
++   check({1, 2, 3}, 32, false);
++}
+diff --git a/src/panfrost/compiler/pan_compiler.c b/src/panfrost/compiler/pan_compiler.c
+index 27e00942c79..dc16469eb46 100644
+--- a/src/panfrost/compiler/pan_compiler.c
++++ b/src/panfrost/compiler/pan_compiler.c
+@@ -102,11 +102,11 @@ pan_get_compiler_flags(unsigned arch)
+ #endif
+       const uint32_t bi_flags = bifrost_get_compiler_flags();
+ 
+-      assert(bi_flags <= (1ull << 18));
+-      assert(use_kraid <= (1ull << 4));
+-      assert(kraid_flags <= (1ull << 10));
++      assert(bi_flags < (1ull << 20));
++      assert(use_kraid < (1ull << 4));
++      assert(kraid_flags < (1ull << 8));
+ 
+-      return bi_flags | (use_kraid << 18) | (kraid_flags << 22);
++      return bi_flags | (use_kraid << 20) | (kraid_flags << 24);
+    } else {
+       return midgard_get_compiler_flags();
+    }

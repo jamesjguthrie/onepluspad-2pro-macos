@@ -1,0 +1,79 @@
+SPDX-License-Identifier: MIT
+
+HACK: panvk: make sure we have separate vms
+
+Because of the large amount of reserved memory-space for the tiler-heap
+and indirect buffers, we need the virtual memory space to be separate
+per device. And on Panthor, we have just that.
+
+But on the Panfrost kernel driver we don't; the VM is tied to the file
+descriptor, and when we duplicate it we end up duplicating the reference
+to the VM as well. Whoops.
+
+HACK: This is a band-aid to fix this. We store away the path of DRM node,
+so we can re-open it instead, giving us a new VM. However, the
+implementation is quite leaky; these details should *really* be isolated
+in the pan_kmod module. But that seems to need a large-ish cleanup of
+the API... suggestions for cleaner implementation welcome ;)
+
+(cherry picked from commit 946104847869920c016af4e984c85158bf9c90d0)
+
+Author: Erik Faye-Lund, from Mesa merge request !40244
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 9350c50d3df..9c1687f9df6 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -103,6 +103,13 @@ create_kmod_dev(struct panvk_physical_device *device,
+    if (PANVK_DEBUG(STARTUP))
+       mesa_logi("Found compatible device '%s'.", path);
+ 
++   device->kmod.path = strdup(path);
++   if (!device->kmod.path) {
++      close(fd);
++      return panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
++                          "cannot create device");
++   }
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -363,6 +370,7 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
+ 
+    free_disk_cache(device);
+ 
++   free(device->kmod.path);
+    pan_kmod_dev_destroy(device->kmod.dev);
+ 
+    vk_memory_budget_release(device->memory.budget);
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+index f909432f0ec..2cf3befbd0b 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -32,6 +32,7 @@ struct panvk_physical_device {
+ 
+    struct {
+       struct pan_kmod_dev *dev;
++      char *path;
+    } kmod;
+ 
+    const struct pan_model *model;
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index b4283487ea6..fad6041b8ad 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -513,8 +513,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       .free = panvk_kmod_free,
+       .priv = &device->vk.alloc,
+    };
+-   device->kmod.dev = pan_kmod_dev_create(
+-      os_dupfd_cloexec(physical_device->kmod.dev->fd),
++
++   int fd = PAN_ARCH <= 9 ?
++      open(physical_device->kmod.path, O_RDWR | O_CLOEXEC) :
++      os_dupfd_cloexec(physical_device->kmod.dev->fd);
++
++   device->kmod.dev = pan_kmod_dev_create(fd,
+       physical_device->kmod.dev->flags, &device->kmod.allocator);
+ 
+    if (!device->kmod.dev) {

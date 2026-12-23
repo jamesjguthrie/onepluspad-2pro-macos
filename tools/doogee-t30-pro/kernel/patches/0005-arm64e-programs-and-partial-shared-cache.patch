@@ -263,6 +263,3 @@ index 8457c73..b46ff98 100644
  #endif /* __has_feature(ptrauth_calls) */
  		} else {
  			// the value already has the correct low bits, so just add in the high8 if it exists
--- 
-2.53.0
-

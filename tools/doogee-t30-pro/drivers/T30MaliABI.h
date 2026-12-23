@@ -13,6 +13,12 @@
  *   Submit       DRM_IOCTL_PANFROST_SUBMIT: one job chain; slot 0 when requirements has T30MaliSubmitFragment, else slot 1; the
  *                listed BOs are kept alive until the chain is done; waits replace in_syncs, the returned fence replaces out_sync
  *   WaitFence    drmSyncobjWait on that out_sync;   WaitBo  DRM_IOCTL_PANFROST_WAIT_BO
+ *   BoImport     no panfrost call: wires [address, address + bytes) of the CALLING task and maps it as a BO (what a dma-buf import is
+ *                there), for VK_EXT_external_memory_host. The pages keep the task's own cacheable mapping and this GPU does not snoop
+ *                the CPU caches: BoSync is the caller's duty. Pages the task cannot write are refused. No CpuMap of such a BO
+ *   BoSync       CPU cache maintenance over ranges of imported BOs: Clean before the GPU reads what the CPU wrote, CleanInvalidate
+ *                before the GPU writes and again before the CPU reads what the GPU wrote
+ * Both only where GetParams' features has T30MaliFeatureImport (older drivers: 0).
  * Each connection has its own GPU address space. A chain that faults, or runs longer than 2 s, fails (wait result -1) and the GPU is
  * reset; other connections' queued chains go on after the reset. */
 enum {
@@ -26,11 +32,17 @@ enum {
     T30MaliMethodWaitBo = 6,
     T30MaliMethodGetStatus = 7,
     T30MaliMethodGetTimestamp = 8,
-    T30MaliMethodCount = 9,
+    T30MaliMethodBoImport = 9,
+    T30MaliMethodBoSync = 10,
+    T30MaliMethodCount = 11,
+    T30MaliFeatureImport = 1,
+    T30MaliSyncClean = 1,
+    T30MaliSyncCleanInvalidate = 2,
+    T30MaliMaxSyncRanges = 128,         /* the whole call stays inline (4 KiB) */
     T30MaliMaxSubmitBos = 4096,
     T30MaliMaxWaitFences = 8,
     T30MaliBoNoExec = 1,                /* PANFROST_BO_NOEXEC */
-    T30MaliBoHeap = 2,                  /* PANFROST_BO_HEAP; for now backed in full at creation, not grown on fault */
+    T30MaliBoHeap = 2,                  /* PANFROST_BO_HEAP; memory comes in 2 MiB chunks when the GPU touches it; no CPU mapping */
     T30MaliSubmitFragment = 1           /* PANFROST_JD_REQ_FS */
 };
 struct T30MaliAbiParams {
@@ -40,7 +52,7 @@ struct T30MaliAbiParams {
     uint32_t as_present, js_present, l2_features, core_features;
     uint32_t tiler_features, mem_features, mmu_features, thread_features;
     uint32_t max_threads, thread_max_workgroup_size, thread_max_barrier_size, coherency_features;
-    uint32_t thread_tls_alloc, afbc_features, nr_core_groups, reserved;
+    uint32_t thread_tls_alloc, afbc_features, nr_core_groups, features;     /* features: T30MaliFeature* */
     uint32_t texture_features[4];
     uint32_t js_features[16];
     uint64_t va_start, va_end;          /* where BoCreate places BOs */
@@ -56,6 +68,18 @@ struct T30MaliAbiBoCreateReply {
     uint64_t handle;                    /* nonzero, fits in 32 bits */
     uint64_t gpu_va;
     uint64_t bytes;                     /* as rounded */
+};
+struct T30MaliAbiBoImport {
+    uint64_t address, bytes;            /* both multiples of 4 KiB; reply: T30MaliAbiBoCreateReply */
+};
+/* BoSync input: this header, then count T30MaliAbiSyncRange (total size exact). */
+struct T30MaliAbiSync {
+    uint32_t op;                        /* T30MaliSync* */
+    uint32_t count;                     /* 1..T30MaliMaxSyncRanges */
+};
+struct T30MaliAbiSyncRange {
+    uint64_t handle;                    /* an imported BO */
+    uint64_t offset, bytes;             /* inside it */
 };
 struct T30MaliAbiBo {
     uint64_t handle;

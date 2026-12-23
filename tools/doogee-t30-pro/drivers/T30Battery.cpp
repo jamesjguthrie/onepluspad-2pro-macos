@@ -73,6 +73,10 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include "T30BatteryOcv.h"
+#include "T30Rtc.h"
+#include <sys/sysctl.h>
+#include <kern/clock.h>
+extern "C" void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);      // osfmk/kern/clock.c; settimeofday uses it
 
 namespace {
 uint32_t number(const char *name, uint32_t other) { uint32_t v; return PE_parse_boot_argn(name, &v, sizeof(v)) ? v : other; }
@@ -321,6 +325,9 @@ public:
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
 // ---- the driver ----
+class T30Battery;
+void offerClock(T30Battery *);
+int clockSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
 class T30Battery : public IOService {
   OSDeclareDefaultStructors(T30Battery)
 public:
@@ -332,6 +339,7 @@ private:
   bool gaugeOk = false;
   GaugeSample gauge;
   unsigned pmicErrors = 0, pmicWrites = 0, gaugeFailures = 0;
+  int64_t lastHour = 0;
   uint32_t cvTarget = 0, cvBack = 0;      // t30-battery-cv, and the voltage put back outside the window (set at the first reading)
   uint8_t cvHeat = 0;                     // 0 inside Android's window, 1 hot (>= 50 C until < 47 C), 2 cold (< 0 C until >= 6 C)
   const char *cvWhy = nullptr;            // the last reason logged for the voltage, so that a reason is logged once
@@ -369,6 +377,17 @@ private:
   bool pmicIdle();
   bool auxadc(unsigned channel, uint16_t out, unsigned bits, unsigned averages, uint16_t *raw);
   void gaugeStart();
+  void clock(bool first);      // the power chip's real-time clock
+  int setClock(int64_t seconds);
+  bool clockWrite(uint16_t adr, uint16_t v);
+  bool pmicPut(uint16_t adr, uint16_t v);
+  friend int clockSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  IOLock *pmicLock = nullptr;      // the wrapper's one channel: this driver's loop and the clock command
+  uint32_t clockLevel = 0;         // t30-rtc: 0 only read and log, 1 macOS's clock starts from the chip, 2 also the command kern.t30_rtc
+  uint16_t fakeClock[8] = { 5, 30, 11, 23, 0, 12, 58, 0 };      // t30-battery-fake: 2026-12-23 11:30:05
+  int64_t chipSeconds = 0; uint64_t chipAt = 0;
+  int64_t startSeconds = 0; uint64_t startAt = 0;      // the first reading, for startClock
+  void startClock();
   bool gaugeRead(GaugeSample &g);
   void gaugeLine(const char *why, const GaugeSample &g);
 };
@@ -674,6 +693,20 @@ bool T30Battery::pmicWrite(uint16_t adr, uint16_t v)
   const bool allowed = gaugeLevel >= 2 && ((adr == FG_CON1 && (c == 0 || c == kLatchRead || c == kLatchClear)) ||
                                            (adr == AUX_RQST0 && (v == 1u << 0 || v == 1u << 3 || v == 1u << 11)));
   if (!allowed) { note("GAUGE: write %#x to PMIC %#x refused: read only from now", v, adr); gaugeLevel = 1; return false; }
+  return pmicPut(adr, v);
+}
+
+// The clock: its seven time registers (at most 7 bits each) and the word that makes the chip take them over, nothing else.
+bool T30Battery::clockWrite(uint16_t adr, uint16_t v)
+{
+  const bool time = adr >= kT30RtcSecond && adr <= kT30RtcSecond + 12 && !(adr & 1) && v < 0x80;
+  if (clockLevel < 2 || !(time || (adr == kT30RtcTake && v == 1))) { note("CLOCK: write %#x to %#x refused", v, adr); return false; }
+  if (fake) { if (time) fakeClock[(adr - kT30RtcSecond) / 2] = v; return true; }
+  return pmicPut(adr, v);
+}
+
+bool T30Battery::pmicPut(uint16_t adr, uint16_t v)
+{
   if (!pmicIdle()) return false;
   pwrap.write(0x884, v);
   pwrap.write(0x880, 1u << 29 | adr);
@@ -758,6 +791,34 @@ void T30Battery::gaugeLine(const char *why, const GaugeSample &g)
        g.vbat, g.ntc, g.vbif, t, g.cur, g.car, g.iavgHi, g.iavgLo, g.rawVbat, g.rawNtc, g.rawVbif);
 }
 
+// kern.t30_rtc (root only, with t30-rtc=2): the power chip's time in seconds since 1970, UTC; writing it sets the chip, not macOS's clock.
+int T30Battery::setClock(int64_t seconds)
+{
+  IOLockLock(pmicLock);
+  T30RtcTime t = {};
+  const int rc = t30RtcSet([this](uint16_t adr) { return fake ? int32_t(adr == kT30RtcControl ? 0 : fakeClock[(adr - kT30RtcSecond) / 2 & 7]) : pmicRead(adr); },
+                           [this](uint16_t adr, uint16_t v) { return clockWrite(adr, v); }, [](uint32_t us) { IOSleep(us / 1000 ? us / 1000 : 1); }, seconds, t);
+  if (!rc) { chipSeconds = t.unixSeconds; chipAt = microseconds(); }
+  IOLockUnlock(pmicLock);
+  static const char *const why[] = { "SET", "NOT set, the wrapper failed", "NOT set, no time from 2026 to 2095", "NOT set, the chip stayed busy", "the chip kept another time" };
+  note("CLOCK: %lld s: %s; it now says %04u-%02u-%02u %02u:%02u:%02u", seconds, why[rc], t.year, t.month, t.day, t.hour, t.minute, t.second);
+  return rc;
+}
+
+T30Battery *clockOwner;
+int clockSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  T30Battery *b = clockOwner;
+  int64_t v = b->chipAt ? b->chipSeconds + int64_t((microseconds() - b->chipAt) / 1000000) : 0;
+  const int error = sysctl_handle_quad(oidp, &v, 0, req);
+  if (error || !req->newptr) return error;
+  if (b->clockLevel < 2) return EPERM;
+  static constexpr int answer[] = { 0, EIO, EINVAL, EBUSY, EIO };
+  return answer[b->setClock(v)];
+}
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_rtc, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, clockSwitch, "Q", "the power chip's clock, seconds since 1970 UTC");
+void offerClock(T30Battery *b) { if (clockOwner || !number("t30-rtc", 0)) return; clockOwner = b; sysctl_register_oid(&sysctl__kern_t30_rtc); }
+
 void T30Battery::gaugeStart()
 {
   if (!gaugeLevel) return;
@@ -782,6 +843,8 @@ void T30Battery::gaugeStart()
     note("GAUGE: as left: battery %u mV, NTC %u of %u mV", (a0 & 0x7fff) * 3u * 1800 / 32768, (a3 & 0xfff) * 2u * 1800 / 4096, (a11 & 0xfff) * 2u * 1800 / 4096);
   if (sw < 0 || (sw >> 8 & 0xff) != 0x66) { note("GAUGETEST: FAILED, not an MT6366 (SWCID %#x): no gauge", sw); gaugeLevel = 0; return; }
   gaugeOk = true;
+  clock(true);
+  offerClock(this);
   if (gaugeLevel >= 2) {
     const char *why = con1 < 0 ? "FGADC_CON1 not read" : (con1 & ~(kLatched | kLatchRead | kLatchClear)) ? "FGADC_CON1 has other bits set" : nullptr;
     if (why) { note("GAUGE: no writes (%s): read only", why); gaugeLevel = 1; }
@@ -796,6 +859,53 @@ void T30Battery::gaugeStart()
        g.tempOk ? "read" : "not read", pmicWrites, pmicErrors);
 }
 
+// The time of the MT6366's clock as properties rtc-time and rtc-seconds (ioreg -c T30Battery), logged at the start and once an hour. With
+// t30-rtc=1 or 2 macOS's clock starts from it (startClock). A chip
+// that lost its power says 2010: then macOS stays as it is.
+void T30Battery::clock(bool first)
+{
+  T30RtcTime t = {};
+  const int rc = t30RtcRead([this](uint16_t adr) { return fake ? int32_t(fakeClock[(adr - kT30RtcSecond) / 2 & 7]) : pmicRead(adr); }, t);
+  if (rc) { if (first) note("CLOCK: not read (%s); raw %#x %#x %#x %#x %#x %#x %#x", rc == 1 ? "wrapper" : "no date", t.raw[0], t.raw[1], t.raw[2], t.raw[3], t.raw[4], t.raw[5], t.raw[6]); return; }
+  char s[40]; snprintf(s, sizeof(s), "%04u-%02u-%02u %02u:%02u:%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
+  setProperty("rtc-time", s); setProperty("rtc-seconds", uint64_t(t.unixSeconds), 64);
+  chipSeconds = t.unixSeconds; chipAt = microseconds();
+  if (first && clockLevel) {
+    startSeconds = chipSeconds; startAt = chipAt;
+    thread_t c;
+    retain();
+    if (kernel_thread_start([](void *me, wait_result_t) { static_cast<T30Battery *>(me)->startClock(); static_cast<T30Battery *>(me)->release(); thread_terminate(current_thread()); }, this, &c) == KERN_SUCCESS) thread_deallocate(c);
+    else { release(); note("CLOCK: no thread, macOS's clock left alone"); }
+  }
+  if (!first && t.unixSeconds / 3600 == lastHour) return;
+  lastHour = t.unixSeconds / 3600;
+  note("CLOCK: the power chip says %s (%lld s since 1970), %llu s after macOS's start; raw %#x %#x %#x %#x %#x %#x %#x", s, t.unixSeconds, microseconds() / 1000000,
+       t.raw[0], t.raw[1], t.raw[2], t.raw[3], t.raw[4], t.raw[5], t.raw[6]);
+}
+
+// Sets macOS's calendar from what clock() read. The kernel sets it once itself, to 1970 (bsd_init -> IOKitInitializeTime ->
+// clock_initialize_calendar: this platform has no clock), and that undoes whatever was set before. The resource IOBSD is published by the same
+// thread after that (bsd_autoconf) and before the disk is mounted and launchd starts: so wait for it. Its own thread: charging must not wait.
+void T30Battery::startClock()
+{
+  OSDictionary *match = IOService::resourceMatching("IOBSD");
+  IOService *bsd = match ? IOService::waitForMatchingService(match, 120000000000ull) : nullptr;
+  OSSafeReleaseNULL(match);
+  if (!bsd) { note("CLOCK: IOBSD never came, macOS's clock left alone"); return; }
+  bsd->release();
+  clock_sec_t now; clock_usec_t us;
+  clock_get_calendar_microtime(&now, &us);
+  const bool chip = startSeconds >= kT30RtcFrom && startSeconds < kT30RtcTo, macOS = int64_t(now) >= kT30RtcFrom;
+  if (chip && !macOS) {
+    const uint64_t t = microseconds() - startAt + 500000;      // the chip gives whole seconds: half a second is the middle
+    clock_set_calendar_microtime(clock_sec_t(startSeconds + int64_t(t / 1000000)), clock_usec_t(t % 1000000));
+  }
+  clock_get_calendar_microtime(&now, &us);
+  const uint64_t up = microseconds();
+  note("CLOCK: %s; macOS now has %lld s, %llu.%03llu s after its start (chip read at %llu.%03llu s)", chip ? macOS ? "macOS already has a time, left alone" : "macOS's clock set from the power chip" : "the power chip's clock was never set (sysctl -w kern.t30_rtc=SECONDS sets it): macOS's clock left alone",
+       int64_t(now), up / 1000000, up / 1000 % 1000, startAt / 1000000, startAt / 1000 % 1000);
+}
+
 void T30Battery::run()
 {
   const uint32_t period = number("t30-battery-ms", 10000) < 1000 ? 1000 : number("t30-battery-ms", 10000);
@@ -805,7 +915,7 @@ void T30Battery::run()
     for (unsigned round = 0;; round++) {
       fakeSample(s, round);
       const uint32_t p = estimate(s);
-      if (!round) { line("start", s, p); note("BATTEST: PASSED (fake)"); ledSetUp(); }
+      if (!round) { line("start", s, p); note("BATTEST: PASSED (fake)"); ledSetUp(); clock(true); offerClock(this); if (clockLevel >= 2) { setClock(1800000000); clock(false); } }
       else if (microseconds() - lastLine > 60000000) line("minute", s, p);
       led(s);
       publish(s, p);
@@ -851,7 +961,11 @@ void T30Battery::run()
       continue;
     }
     failures = 0;
-    if (gaugeOk && !gaugeRead(gauge) && (++gaugeFailures == 1 || gaugeFailures % 60 == 0))      // before manage(): it needs the temperature
+    IOLockLock(pmicLock);
+    if (gaugeOk) clock(false);
+    const bool gaugeRight = !gaugeOk || gaugeRead(gauge);
+    IOLockUnlock(pmicLock);
+    if (!gaugeRight && (++gaugeFailures == 1 || gaugeFailures % 60 == 0))      // before manage(): it needs the temperature
       note("GAUGE: reading failed %u times (%u wrapper errors)", gaugeFailures, pmicErrors);
     if (level >= 2) manage(s);
     p = estimate(s);
@@ -873,7 +987,10 @@ bool T30Battery::start(IOService *provider)
   cvTarget = number("t30-battery-cv", 0) > 4400 ? 4400 : number("t30-battery-cv", 0);
   teWanted = number("t30-battery-te", 0) == 1;
   if (cvTarget && cvTarget < 4000) cvTarget = 0;
+  clockLevel = number("t30-rtc", 0);
   if ((!fake && !level) || !IOService::start(provider)) return false;
+  pmicLock = IOLockAlloc();
+  if (!pmicLock) return false;
   if (gaugeLevel && !pwrap.open(0x10026000, 0x1000)) { note("GAUGE: cannot map the PMIC wrapper: no gauge"); gaugeLevel = 0; }
   if (!fake && (!top.open(0x10000000, 0x1000) || !infra.open(0x10001000, 0x1000) || !wrap.open(0x1101b000, 0x1000) || !gpio.open(0x10005000, 0x1000) ||
                 !i2c5.open(0x11017000, 0x1000) || !i2c6.open(0x1101a000, 0x1000))) { note("no memory"); return false; }

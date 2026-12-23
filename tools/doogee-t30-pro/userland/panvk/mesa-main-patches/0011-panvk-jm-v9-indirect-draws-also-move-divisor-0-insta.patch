@@ -1,0 +1,19 @@
+SPDX-License-Identifier: MIT
+
+panvk/jm: v9 indirect draws also move divisor-0 instance attributes by firstInstance
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 28638d121c9..85852bc214c 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -1838,8 +1838,9 @@ v9_attribs_moving_with_base_instance(struct panvk_cmd_buffer *cmdbuf,
+       const uint32_t stride =
+          dyns->vi_binding_strides[vi->attributes[i].binding];
+ 
++      /* Divisor 0 too: such an attribute reads element firstInstance. */
+       if (binding->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
+-          binding->divisor != 0 && stride != 0) {
++          stride != 0) {
+          mask |= BITFIELD_BIT(i);
+          info[2 * i] = vi->attributes[i].offset;
+          info[2 * i + 1] = stride;

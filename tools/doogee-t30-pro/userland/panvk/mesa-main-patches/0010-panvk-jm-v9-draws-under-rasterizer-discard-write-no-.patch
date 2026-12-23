@@ -1,0 +1,92 @@
+SPDX-License-Identifier: MIT
+
+panvk/jm: v9 draws under rasterizer discard write no depth/stencil and count no samples
+
+A v9 draw is always an IDVS job, so its primitives still reach the tiler
+and, when the batch has a framebuffer, the fragment job. Without a fragment
+shader (fs_required() is false under discard) they must also leave depth and
+stencil alone and stay out of occlusion queries.
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 0008f44d31f..28638d121c9 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -2025,8 +2025,13 @@ v9_prepare_zsd_blend(struct panvk_cmd_buffer *cmdbuf, struct v9_draw_state *st)
+    const struct vk_rasterization_state *rs = &dyns->rs;
+    const struct vk_depth_stencil_state *ds = &dyns->ds;
+    const struct panvk_shader_variant *fs = st->fs;
+-   bool test_s = has_stencil_att(cmdbuf) && ds->stencil.test_enable;
+-   bool test_z = has_depth_att(cmdbuf) && ds->depth.test_enable;
++   /* A v9 draw is always an IDVS job, so with rasterizer discard its
++    * primitives still reach the tiler (and the fragment job, if the batch
++    * has one): there they must leave depth and stencil alone. */
++   const bool discard = rs->rasterizer_discard_enable;
++   bool test_s =
++      !discard && has_stencil_att(cmdbuf) && ds->stencil.test_enable;
++   bool test_z = !discard && has_depth_att(cmdbuf) && ds->depth.test_enable;
+ 
+    struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
+    if (!zsd.gpu)
+@@ -2051,8 +2056,8 @@ v9_prepare_zsd_blend(struct panvk_cmd_buffer *cmdbuf, struct v9_draw_state *st)
+       }
+ 
+       cfg.stencil_from_shader = fs ? fs->info.fs.writes_stencil : 0;
+-      cfg.front_write_mask = ds->stencil.front.write_mask;
+-      cfg.back_write_mask = ds->stencil.back.write_mask;
++      cfg.front_write_mask = discard ? 0 : ds->stencil.front.write_mask;
++      cfg.back_write_mask = discard ? 0 : ds->stencil.back.write_mask;
+       cfg.front_value_mask = ds->stencil.front.compare_mask;
+       cfg.back_value_mask = ds->stencil.back.compare_mask;
+       cfg.front_reference_value = ds->stencil.front.reference;
+@@ -2066,7 +2071,7 @@ v9_prepare_zsd_blend(struct panvk_cmd_buffer *cmdbuf, struct v9_draw_state *st)
+          cfg.depth_source = pan_depth_source(&fs->info);
+ 
+       cfg.depth_write_enable = test_z && ds->depth.write_enable;
+-      cfg.depth_bias_enable = rs->depth_bias.enable;
++      cfg.depth_bias_enable = !discard && rs->depth_bias.enable;
+       cfg.depth_function = test_z ? translate_compare_func(ds->depth.compare_op)
+                                   : MALI_FUNC_ALWAYS;
+       cfg.depth_units = rs->depth_bias.constant_factor;
+@@ -2174,6 +2179,13 @@ v9_emit_dcd(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_data *draw,
+    /* Face culling is polygon state: never cull points and lines. */
+    const bool non_polygon = reduced_prim != MESA_PRIM_TRIANGLES;
+ 
++   /* Rasterizer discard: no fragment shader (fs_required()), no depth or
++    * stencil writes (v9_prepare_zsd_blend()), and no samples counted. */
++   const bool discard = rs->rasterizer_discard_enable;
++   const enum mali_occlusion_mode oq_mode =
++      discard ? MALI_OCCLUSION_MODE_DISABLED
++              : cmdbuf->state.gfx.occlusion_query.mode;
++
+    pan_pack(dcd, DRAW, cfg) {
+       if (fs) {
+          bool roa_color =
+@@ -2186,8 +2198,7 @@ v9_emit_dcd(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_data *draw,
+                ? PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT
+                : PAN_EARLYZS_ZS_TILEBUF_NOT_READ;
+          bool writes_zs = writes_depth(cmdbuf) || writes_stencil(cmdbuf);
+-         bool oq = cmdbuf->state.gfx.occlusion_query.mode !=
+-                   MALI_OCCLUSION_MODE_DISABLED;
++         bool oq = oq_mode != MALI_OCCLUSION_MODE_DISABLED;
+          struct pan_earlyzs_state earlyzs =
+             pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || oq,
+                             alpha_to_coverage, ds_test_always_passes(cmdbuf),
+@@ -2239,7 +2250,7 @@ v9_emit_dcd(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_data *draw,
+          !non_polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
+ 
+       cfg.flags_0.multisample_enable = msaa;
+-      cfg.flags_0.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
++      cfg.flags_0.occlusion_query = oq_mode;
+       cfg.flags_0.alpha_to_coverage = alpha_to_coverage;
+       cfg.flags_0.scissor_to_bounding_box = true;
+ 
+@@ -2252,7 +2263,8 @@ v9_emit_dcd(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_data *draw,
+       cfg.depth_stencil = st->zsd;
+       cfg.blend = st->blend;
+       cfg.blend_count = st->blend_count;
+-      cfg.occlusion = cmdbuf->state.gfx.occlusion_query.ptr;
++      cfg.occlusion =
++         discard ? 0 : cmdbuf->state.gfx.occlusion_query.ptr;
+    }
+ }
+ 

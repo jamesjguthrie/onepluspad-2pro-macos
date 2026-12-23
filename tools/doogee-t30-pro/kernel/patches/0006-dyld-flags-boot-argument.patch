@@ -28,6 +28,3 @@ index 076be92..9c69eeb 100644
  #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
  	if (owner_volumes) {
  	boot_progress_stage("Preboot mount enter");
--- 
-2.53.0
-

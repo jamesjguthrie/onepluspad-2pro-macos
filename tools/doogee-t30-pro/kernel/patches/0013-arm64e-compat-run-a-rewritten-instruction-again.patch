@@ -51,6 +51,3 @@ index cb41e61..f5f86f5 100644
  	printf("arm64e-compat: %s[%d] undefined instruction %08x at pc 0x%llx\n", proc_best_name(current_proc()),
  	    proc_pid(current_proc()), instr, get_saved_state_pc(state));
  	return false;
--- 
-2.53.0
-

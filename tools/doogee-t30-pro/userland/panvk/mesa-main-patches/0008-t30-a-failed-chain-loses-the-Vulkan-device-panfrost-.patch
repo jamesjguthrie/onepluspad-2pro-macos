@@ -1,0 +1,97 @@
+SPDX-License-Identifier: MIT
+
+t30: a failed chain loses the Vulkan device (panfrost vm_query_state on Darwin from T30Mali GetStatus; QueueWaitIdle checks the device status)
+
+(cherry picked from commit d98beb1b2bc0a927a43e20e6727cc720828abae0)
+
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index 6960555b56e..a453f134557 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -1104,6 +1104,18 @@ panfrost_kmod_perf_dump(struct pan_kmod_perf_session *session,
+    pthread_mutex_unlock(&panfrost_session->lock);
+ }
+ 
++#ifdef __APPLE__
++/* T30Mali counts the failed chains and MMU faults of each connection (one VM
++ * per device fd): any of them loses the device. panfrost on Linux reports
++ * nothing of the kind for JM (a faulted job just signals its syncobj). */
++static enum pan_kmod_vm_state
++panfrost_kmod_vm_query_state(struct pan_kmod_vm *vm)
++{
++   return t30drm_device_failed(vm->dev->fd) == 0 ? PAN_KMOD_VM_USABLE
++                                                 : PAN_KMOD_VM_FAULTY;
++}
++#endif
++
+ const struct pan_kmod_ops panfrost_kmod_ops = {
+    .dev_create = panfrost_kmod_dev_create,
+    .dev_destroy = panfrost_kmod_dev_destroy,
+@@ -1120,6 +1132,9 @@ const struct pan_kmod_ops panfrost_kmod_ops = {
+    .vm_create = panfrost_kmod_vm_create,
+    .vm_destroy = panfrost_kmod_vm_destroy,
+    .vm_bind = panfrost_kmod_vm_bind,
++#ifdef __APPLE__
++   .vm_query_state = panfrost_kmod_vm_query_state,
++#endif
+    .query_timestamp = panfrost_kmod_query_timestamp,
+    .bo_set_label = panfrost_kmod_bo_label,
+    .perf_create = panfrost_kmod_perf_create,
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index cd203fa26f8..e012f55d1bd 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -406,5 +406,5 @@ panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
+                                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+    assert(!ret);
+ 
+-   return VK_SUCCESS;
++   return vk_device_check_status(&dev->vk);
+ }
+diff --git a/src/t30drm/t30drm.c b/src/t30drm/t30drm.c
+index 522a7c43976..4207ff6b99e 100644
+--- a/src/t30drm/t30drm.c
++++ b/src/t30drm/t30drm.c
+@@ -118,7 +118,8 @@ static kern_return_t call(struct t30_dev *d, uint32_t sel, const void *in, size_
+    return kr;
+ }
+ 
+-/* 0 done, 1 not yet, -1 failed (the chain faulted, timed out or was lost in a reset: it still counts as signaled). */
++/* 0 done, 1 not yet, -1 failed (the chain faulted, timed out or was lost in a reset: it still counts as signaled, as a
++ * faulted job signals its syncobj in panfrost; the loss is reported by t30drm_device_failed, PanVK's vm_query_state). */
+ static int fence_wait(struct t30_dev *d, uint64_t fence, uint64_t timeout_ns)
+ {
+    struct T30MaliAbiWait w = { .what = fence, .timeout_ns = timeout_ns };
+@@ -128,6 +129,18 @@ static int fence_wait(struct t30_dev *d, uint64_t fence, uint64_t timeout_ns)
+    return r.result;
+ }
+ 
++int t30drm_device_failed(int fd)
++{
++   struct t30_dev *d = dev_of(fd);
++   if (!d) return fail(EBADF);
++   struct T30MaliAbiStatus st;
++   if (call(d, T30MaliMethodGetStatus, NULL, 0, &st, sizeof(st)) != KERN_SUCCESS) return fail(EIO);
++   if (dbg > 0 && (st.jobs_failed || st.faults))
++      fprintf(stderr, "t30drm: device lost: %llu failed chains, %llu faults, %llu resets\n",
++              (unsigned long long)st.jobs_failed, (unsigned long long)st.faults, (unsigned long long)st.resets);
++   return st.jobs_failed || st.faults;
++}
++
+ /* ------------------------------------------------------------------------------------------------------------ devices */
+ 
+ static io_service_t find_service(void)
+diff --git a/src/t30drm/t30drm.h b/src/t30drm/t30drm.h
+index ebc1ff6c76d..c6bdd1ea24b 100644
+--- a/src/t30drm/t30drm.h
++++ b/src/t30drm/t30drm.h
+@@ -21,6 +21,9 @@ int t30drm_close(int fd);
+ /* mmap(2)/munmap(2) for BO mappings: offset as DRM_IOCTL_PANFROST_MMAP_BO returned it. */
+ void *t30drm_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset);
+ int t30drm_munmap(void *addr, size_t size);
++/* 1 if a chain of this device fd's connection failed (GPU fault, 2 s timeout, reset, failed wait fence) or its address space
++ * faulted: the Vulkan device is lost. 0 if none, -1 and errno if fd is not a device fd or T30Mali did not answer. */
++int t30drm_device_failed(int fd);
+ 
+ #ifdef __cplusplus
+ }

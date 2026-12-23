@@ -11,6 +11,11 @@
 //   t30-touch-fake=2 the same stroke every 20 s for 10 minutes (for hidd and hidutil in userland)
 //   t30-touch-hid=1  also an HID touch screen (T30TouchHID, an IOHIDDevice): a multi-touch digitizer report for each change, which Apple's
 //                    IOHIDEventDriver turns into digitizer events (personality in T30Touch.json, under IOHIDFamily, which holds that class: nothing of Apple's matches a touch screen)
+//   t30-touch-hid=2  instead an absolute pointer (generic desktop mouse, X/Y 0..32767 over the desktop, button 1): the first finger moves
+//                    the pointer and holds the button while down, so a tap clicks and a drag drags, in the login window as anywhere
+//                    (macOS takes digitizer touch screens only with a matching display UUID; a pointer is taken everywhere)
+//   t30-touch-rotate=90|270|0  the desktop's rotation for =2 (NativeGopDisplay's t30-rotate; default 90): 90 = desktop x along the
+//                    portrait screen's y, desktop y = 1599 - portrait x (the panel's top edge on the left of the landscape picture)
 // Bus timing: Linux's i2c-mt65xx.c (mtk_i2c_set_speed, _calculate_speed, _check_ac_timing, _init_hw for timing_adjust + ltiming_adjust).
 // Register facts: the tablet's device tree (i2c@11e00000, apirq@1000b000, pinctrl@10005000, the overlay's focaltech@38: reset GPIO 152,
 // interrupt GPIO 9 falling edge) and its Android modules i2c-mt65xx (mt6983_compat, mt_i2c_regs_v2), clk-mt6789-i2c, pinctrl-mt6789, focaltech.
@@ -121,22 +126,38 @@ public:
   OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x2808, 32); }      // FocalTech's USB vendor ID
   OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x8203, 32); }
   OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x11e00038, 32); }      // i2c0, address 0x38
-  OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(kHIDPage_Digitizer, 32); }
-  OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(kHIDUsage_Dig_TouchScreen, 32); }
-  IOReturn send(const uint8_t *bytes)
+  OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(pointer ? uint32_t(kHIDPage_GenericDesktop) : uint32_t(kHIDPage_Digitizer), 32); }
+  OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(pointer ? uint32_t(kHIDUsage_GD_Mouse) : uint32_t(kHIDUsage_Dig_TouchScreen), 32); }
+  IOReturn send(const uint8_t *bytes, unsigned bytesCount = kReportBytes)
   {
-    report->setLength(kReportBytes); report->writeBytes(0, bytes, kReportBytes);
+    report->setLength(bytesCount); report->writeBytes(0, bytes, bytesCount);
     return handleReport(report, kIOHIDReportTypeInput);
   }
+  bool pointer = false;      // t30-touch-hid=2: an absolute pointer instead of the touch screen
 private:
   IOBufferMemoryDescriptor *report = nullptr;
 };
+// Report 2 (t30-touch-hid=2): buttons (bit 0), then X and Y, 16 bits each, absolute, 0..32767 over the whole desktop.
+static const uint8_t kPointerDescriptor[] = {
+  0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02,      // generic desktop, mouse, application collection, report 2
+  0x09, 0x01, 0xa1, 0x00,                              // pointer, physical collection
+  0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,      // button 1
+  0x75, 0x07, 0x95, 0x01, 0x81, 0x03,                  // padding
+  0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,      // X, Y absolute
+  0xc0, 0xc0};
+constexpr unsigned kPointerReportBytes = 6;
 OSDefineMetaClassAndStructors(T30TouchHID, IOHIDDevice)
 
 // Report 1: for each of 10 contacts { tip switch, in range, 6 bits padding; contact identifier; x; y } (x, y 16 bits, screen pixels,
 // physical size in 0.1 mm), then the contact count. As a Windows precision touch screen, without its feature reports.
 IOReturn T30TouchHID::newReportDescriptor(IOMemoryDescriptor **descriptor) const
 {
+  if (pointer) {
+    IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::withBytes(kPointerDescriptor, sizeof(kPointerDescriptor), kIODirectionNone);
+    if (!m) return kIOReturnNoMemory;
+    *descriptor = m;
+    return kIOReturnSuccess;
+  }
   uint8_t d[1024]; unsigned n = 0; bool full = false;      // 741 bytes for 10 contacts (512 was too small: a panic in QEMU, 2026-12-19)
 #define put(...) do { const uint8_t bytes_[] = {__VA_ARGS__}; if (n + sizeof(bytes_) > sizeof(d)) full = true; else { memcpy(d + n, bytes_, sizeof(bytes_)); n += sizeof(bytes_); } } while (0)
   put(0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x01);      // digitizer, touch screen, application collection, report 1
@@ -177,6 +198,8 @@ private:
   bool irqOn = false;
   T30TouchHID *hid = nullptr;
   struct Contact { bool on; uint16_t x, y; } contacts[kContacts] = {};
+  uint32_t rotate = 90;
+  uint16_t lastX = 0, lastY = 0;
   unsigned reports = 0;
   void startHID();
   void pretend();
@@ -376,9 +399,11 @@ void T30Touch::startHID()
 {
   hid = OSTypeAlloc(T30TouchHID);
   if (!hid || !hid->init() || !hid->attach(this)) { note("HID: no device"); OSSafeReleaseNULL(hid); return; }
+  hid->pointer = number("t30-touch-hid", 0) == 2;
+  rotate = number("t30-touch-rotate", 90);
   hid->setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
   if (!hid->start(this)) { note("HID: the device did not start"); hid->detach(this); OSSafeReleaseNULL(hid); return; }
-  note("HID: touch screen device started");
+  note("HID: %s device started", hid->pointer ? "absolute pointer" : "touch screen");
 }
 
 // One report per change: the contacts the controller lists (down or moving: tip on; up: tip off, once), at screen coordinates
@@ -401,6 +426,24 @@ void T30Touch::sendHID(const uint8_t *b, unsigned count)
     e[2] = contacts[id].x & 0xff; e[3] = contacts[id].x >> 8; e[4] = contacts[id].y & 0xff; e[5] = contacts[id].y >> 8;
   }
   if (!n) return;
+  if (hid->pointer) {      // the first finger down (lowest id) is the pointer; the button is down while any finger is
+    int lead = -1;
+    for (unsigned id = 0; id < kContacts; id++) if (contacts[id].on) { lead = int(id); break; }
+    const bool down = lead >= 0;
+    if (down) {
+      const uint32_t x = contacts[lead].x, y = contacts[lead].y;      // portrait screen pixels, 0,0 top left
+      uint32_t dx, dy, dw, dh;
+      if (rotate == 90) { dx = y; dy = kWidth - 1 - x; dw = kHeight; dh = kWidth; }
+      else if (rotate == 270) { dx = kHeight - 1 - y; dy = x; dw = kHeight; dh = kWidth; }
+      else { dx = x; dy = y; dw = kWidth; dh = kHeight; }
+      lastX = static_cast<uint16_t>(dx * 32767 / (dw - 1)); lastY = static_cast<uint16_t>(dy * 32767 / (dh - 1));
+    }
+    const uint8_t m[kPointerReportBytes] = {2, static_cast<uint8_t>(down ? 1 : 0), static_cast<uint8_t>(lastX & 0xff),
+                                            static_cast<uint8_t>(lastX >> 8), static_cast<uint8_t>(lastY & 0xff), static_cast<uint8_t>(lastY >> 8)};
+    const IOReturn rc = hid->send(m, sizeof(m));
+    if (++reports <= 5 || rc) note("HID: pointer report %u: %s at %u,%u of 32767: %#x", reports, down ? "down" : "up", lastX, lastY, rc);
+    return;
+  }
   r[kReportBytes - 1] = static_cast<uint8_t>(n);
   const IOReturn rc = hid->send(r);
   if (++reports <= 3 || rc) note("HID: report %u (%u contacts): %#x", reports, n, rc);

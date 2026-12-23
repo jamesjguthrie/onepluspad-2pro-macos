@@ -11,7 +11,7 @@
 //     executable BOs below 4 GiB - 16 MiB (panfrost_drm_mm_color_adjust)
 //   - jobs: one chain at a time on slot 0 (fragment) and slot 1 (everything else), FIFO per slot, fence waits before start; a
 //     fault or a 2 s timeout fails the chain and resets the GPU (soft reset, cores on again, all slots unbound)
-//   - power stays on (no runtime power management yet); heap BOs are backed in full (no grow on fault yet)
+//   - power stays on (no runtime power management yet); heap BOs get their memory in 2 MiB chunks when the GPU first touches them
 // t30-gpu=6 also runs a self-test through the same calls the user client makes (GPUTEST lines).
 // t30-metal=1 also publishes the Metal accelerator (AGXAccelerator below): the service Metal's discovery looks for, naming the Metal
 // plugin bundle (T30MaliMetal.bundle in /Library/GPUBundles) whose device runs Metal on PanVK through this driver's user client.
@@ -27,6 +27,40 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include "T30MaliABI.h"
+extern "C" void proc_selfname(char *buf, int size);
+extern "C" vm_offset_t phystokv(uint64_t pa);
+extern "C" boolean_t pmap_valid_address(uint64_t physical);
+extern "C" void _disable_preemption(void);
+extern "C" void _enable_preemption(void);
+
+// The sandbox grant, per caller. Our kernel's native_sandbox_grant (IOUserClient.cpp) reads the opened service's
+// NativeSandboxGrantProcess with getProperty(const char *) at each open and lets the process whose name (16 characters) equals it skip
+// the sandbox's verdict. It names one process; the processes that draw with Metal on macOS are several, and their profiles name no
+// class of ours either. metal9..11 logs: "IOUC AGXDeviceUserClient failed MACF in process WallpaperAerials" (no wallpaper),
+// VTDecoderXPCService (video decoding: the aerial wallpaper is a video), MenuBarAgent, iconservicesagent, NotificationCenter, Siri,
+// GeneralSettings, avconferenced. So both services (T30Mali, which PanVK opens, and the accelerator, which Metal opens) answer that key
+// with the caller's own name when it is one of these Apple processes, and with nothing for any other caller (the sandbox decides as
+// before). t30-metal-grant=0: WindowServer alone, as before.
+static const char *const kGrantProcesses[] = {"WindowServer", "WallpaperAerials", "VTDecoderXPCServ", "MenuBarAgent", "iconservicesagen",
+                                              "NotificationCent", "Siri AI", "GeneralSettings", "avconferenced"};
+constexpr unsigned kGrantCount = sizeof(kGrantProcesses) / sizeof(kGrantProcesses[0]);
+static OSString *gGrantNames[kGrantCount];
+static bool gGrantList;
+static void grantSetup(bool list)
+{
+  gGrantList = list;
+  for (unsigned i = 0; i < kGrantCount; i++)
+    if (!gGrantNames[i]) gGrantNames[i] = OSString::withCStringNoCopy(kGrantProcesses[i]);      // kept for good
+}
+static OSObject *grantFor(const char *key)
+{
+  if (!key || strcmp(key, "NativeSandboxGrantProcess") || !gGrantNames[0]) return nullptr;
+  char name[17] = {};
+  proc_selfname(name, sizeof(name));
+  for (unsigned i = 0; i < (gGrantList ? kGrantCount : 1); i++)
+    if (!strncmp(name, kGrantProcesses[i], 16)) return gGrantNames[i];
+  return nullptr;
+}
 
 extern "C" void proc_selfname(char *buf, int size);
 
@@ -68,7 +102,18 @@ constexpr uint32_t kIntGpu = 428, kIntMmu = 429, kIntJob = 430;
 constexpr uint64_t kVaStart = 32ull << 20, kVaEnd = 4ull << 30, kExecEnd = kVaEnd - (16ull << 20);
 constexpr uint64_t kMaxBo = 512ull << 20, kBoAlign = 16384, kPaMask = 0xfffffff000ull;      // PA bits 40 (MMU_FEATURES 0x2830)
 constexpr unsigned kRing = 256, kSlots = 2, kAs = 8;
-constexpr uint64_t kTimeoutNs = 2000000000ull;
+// The longest a chain may run before a hard stop and reset: t30-gpu-timeout-ms (default 2000, panfrost's 500 ms x 4). WindowServer's
+// first big jobs (metal5: after a 3840x2160 surface upload) passed 2 s, and the translator treats the reset as a lost device.
+static uint64_t kTimeoutNs = 2000000000ull;
+static uint32_t slowJobsLogged;
+// t30-gpu-stats=1: every 10 s while chains finish, per slot the chains, their summed run time (one chain runs per slot, so this is
+// the slot's busy time), the longest, and the summed wait from submit to START (dependencies + the other slot).
+static bool gStats;
+struct SlotStats { uint64_t chains, busyNs, maxNs, waitNs; };
+static SlotStats gSlotStats[2];
+static uint64_t gStatsStart;
+constexpr uint64_t kChunk = 2ull << 20;      // heap BOs grow by this much per fault, as panfrost's
+static uint64_t gHeapBytes, gHeapGrown;      // heap memory in use now, chunks handed out since boot (under the gate)
 // GPU registers (panfrost_regs.h)
 enum : uint32_t {
   GPU_IRQ_RAWSTAT = 0x20, GPU_IRQ_CLEAR = 0x24, GPU_IRQ_MASK = 0x28, GPU_IRQ_STATUS = 0x2c, GPU_COMMAND = 0x30, GPU_STATUS = 0x34,
@@ -115,6 +160,40 @@ void cleanInvalidate(const volatile void *p, size_t bytes)
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
+// An imported BO's memory: physically contiguous runs, in order
+struct Span { uint64_t off, pa, bytes; };
+static uint64_t gImports, gImportBytes;      // alive now (under the gate)
+static uint64_t gSyncs, gSyncBytes, gSyncNs;      // since the last stats line (atomic)
+
+// The same maintenance over [off, off + bytes) of an import, through the kernel's physical aperture: lines are physically tagged, so
+// it reaches what any task's mapping left. In runs of at most 64 pages with preemption off, each closed by a DSB on the core that
+// issued it (a DSB completes only its own core's operations), as upstream's NativeAdrenoMaintainPhysicalPages does.
+static void maintain(const Span *spans, unsigned count, uint64_t off, uint64_t bytes, bool invalidate)
+{
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  const uint64_t line = uint64_t(4) << ((ctr >> 16) & 0xf), end = off + bytes;
+  unsigned run = 0;
+  for (unsigned i = 0; i < count && spans[i].off < end; i++) {
+    const Span &s = spans[i];
+    if (s.off + s.bytes <= off) continue;
+    const uint64_t from = off > s.off ? off - s.off : 0, to = end < s.off + s.bytes ? end - s.off : s.bytes;
+    for (uint64_t at = from; at < to;) {
+      const uint64_t next = IOMin((at & ~4095ull) + 4096, to), page = (s.pa + at) & ~4095ull;
+      if (pmap_valid_address(page)) {
+        if (!run) { _disable_preemption(); __asm__ volatile("dsb sy" ::: "memory"); }
+        const uintptr_t base = uintptr_t(phystokv(page)), last = base + ((next - 1) & 4095);
+        uintptr_t a = (base + (at & 4095)) & ~(line - 1);
+        if (invalidate) for (; a <= last; a += line) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+        else for (; a <= last; a += line) __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+        if (++run == 64) { __asm__ volatile("dsb sy" ::: "memory"); _enable_preemption(); run = 0; }
+      }
+      at = next;
+    }
+  }
+  if (run) { __asm__ volatile("dsb sy" ::: "memory"); _enable_preemption(); }
+}
+
 // One 4 KiB page-table page and the software tree beside it
 struct Table {
   volatile uint64_t *hw;
@@ -158,6 +237,7 @@ public:
   bool faulty = false;
   uint32_t active = 0;      // chains on the GPU
   uint64_t lru = 0, faults = 0;
+  class T30MaliBo *heaps = nullptr;      // the heap BOs in this address space
   Range *ranges = nullptr;
   unsigned count = 0, cap = 0;
   static T30MaliVm *create(T30Mali *dev);
@@ -173,10 +253,19 @@ class T30MaliBo : public OSObject {
   OSDeclareDefaultStructors(T30MaliBo)
 public:
   T30MaliVm *vm = nullptr;
-  IOBufferMemoryDescriptor *mem = nullptr;
+  IOMemoryDescriptor *mem = nullptr;
+  Span *spans = nullptr;      // an imported BO alone (never changed after boImport): its physical runs, for BoSync
+  unsigned spanCount = 0;
   uint64_t bytes = 0, va = 0, lastFence = 0;
   uint32_t flags = 0;
   bool mapped = false;
+  // A heap BO (T30MaliBoHeap) has no mem: chunk i backs [i * kChunk, (i + 1) * kChunk) once the GPU has touched it
+  IOBufferMemoryDescriptor **chunks = nullptr;
+  unsigned chunkCount = 0, stale = 0;
+  T30MaliBo *nextHeap = nullptr;
+  bool grow(uint64_t at);
+  static IOReturn backing(uint64_t bytes, IOBufferMemoryDescriptor **out);
+  static IOReturn pages(task_t task, uint64_t address, uint64_t bytes, IOMemoryDescriptor **out, Span **spans, unsigned *count);
   static T30MaliBo *make() { T30MaliBo *b = new T30MaliBo; if (b && !b->init()) OSSafeReleaseNULL(b); return b; }
   void free() override;
 };
@@ -196,8 +285,11 @@ public:
   void free() override;
   void close();
   T30MaliBo *lookup(uint64_t handle);
-  IOReturn boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCreateReply *reply);
+  IOReturn boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCreateReply *reply, IOBufferMemoryDescriptor *mem = nullptr);
+  IOReturn boImport(uint64_t bytes, IOMemoryDescriptor *mem, Span *spans, unsigned count, T30MaliAbiBoCreateReply *reply);
   IOReturn boFree(uint64_t handle);
+  IOReturn freeSlot(unsigned *index);
+  void publish(unsigned index, T30MaliBo *bo, T30MaliAbiBoCreateReply *reply);
   IOReturn submit(const T30MaliAbiSubmit *s, const uint64_t *handles, uint64_t *fence);
   IOReturn waitFence(uint64_t fence, uint64_t timeoutNs, int32_t *result);
   IOReturn waitBo(uint64_t handle, uint64_t timeoutNs, int32_t *result);
@@ -209,10 +301,15 @@ class T30Mali : public IOService {
 public:
   bool start(IOService *provider) override;
   IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+  IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) override;
+  using IOService::getProperty;
+  OSObject *getProperty(const char *key) const override
+  { if (OSObject *g = grantFor(key)) return g; return strcmp(key, "NativeSandboxGrantProcess") ? IOService::getProperty(key) : nullptr; }
   void note(const char *format, ...) __printflike(2, 3);
+  uint64_t retiredFence();      // gated: every fence up to this one is done or failed
 
   struct Job {
-    uint64_t fence, jc, started;
+    uint64_t fence, jc, started, submitted;
     uint32_t slot, state, waitCount, boCount;
     T30MaliContext *ctx;      // not retained; cleared when the context closes
     T30MaliVm *vm;
@@ -248,6 +345,7 @@ public:
   void unbind(unsigned n);
   bool acquire(T30MaliVm *vm);
   void flush(T30MaliVm *vm, uint64_t va, uint64_t size);
+  bool growHeap(T30MaliVm *vm, uint64_t fault);
   void vmFreed(T30MaliVm *vm);
   // jobs
   int fenceState(uint64_t fence);
@@ -275,6 +373,8 @@ class AGXDeviceUserClient : public IOUserClient {
 public:
   T30Mali *dev = nullptr;
   T30MaliContext *ctx = nullptr;
+  task_t owner = nullptr;      // whose pages BoImport takes; the client goes with its task
+  IOReturn sync(const void *in, uint32_t size);
   bool start(IOService *provider) override;
   IOReturn clientClose() override;
   IOReturn clientDied() override;
@@ -306,6 +406,9 @@ public:
   IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
   using IOService::copyProperty;
   OSObject *copyProperty(const OSSymbol *key) const override;
+  using IOService::getProperty;
+  OSObject *getProperty(const char *key) const override
+  { if (OSObject *g = grantFor(key)) return g; return strcmp(key, "NativeSandboxGrantProcess") ? IOService::getProperty(key) : nullptr; }
 };
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
@@ -405,13 +508,105 @@ void T30MaliVm::unmap(uint64_t va, uint64_t bytes)
 
 void T30MaliBo::free()
 {
+  if (vm && chunks)
+    for (T30MaliBo **b = &vm->heaps; *b; b = &(*b)->nextHeap) if (*b == this) { *b = nextHeap; break; }
   if (vm) {
     if (mapped) vm->unmap(va, bytes);
     if (va) vm->unreserve(va);
     vm->release();
   }
   if (mem) { mem->complete(); mem->release(); }
+  if (spans) { IOFree(spans, spanCount * sizeof(Span)); gImports--; gImportBytes -= bytes; }
+  if (chunks) {
+    for (unsigned i = 0; i < chunkCount; i++) if (chunks[i]) { gHeapBytes -= chunks[i]->getLength(); chunks[i]->complete(); chunks[i]->release(); }
+    IOFree(chunks, chunkCount * sizeof(chunks[0]));
+  }
   OSObject::free();
+}
+
+// Zeroed, wired memory for a BO, clean in the CPU caches. Needs no gate, and should not hold it: 128 MiB take over 100 ms, and
+// while the gate is held no finished chain is seen and none is started.
+// The VM zero-fills fresh pages through the kernel's cached physical map; the GPU and our write-combined mappings bypass the
+// cache, so those dirty zero lines would land in memory whenever they are evicted, over what the GPU or the CPU wrote since
+// (mali1/mali2 self-test 1: right data at completion, zeros a moment later at each BO's start; PanVK: zeros in buffers and
+// descriptors). Clean and invalidate once here, as Linux's dma mapping does for panfrost; by hand, through the buffer's kernel
+// address, as performOperation(kIOMemoryIncoherentIOFlush) does nothing on this kernel (see cleanInvalidate). The pageable
+// buffer has no kernel address of its own (getBytesNoCopy() is null): kernel mappings for the duration, 2 MiB at a time (one
+// of a whole 128 MiB pool was refused).
+IOReturn T30MaliBo::backing(uint64_t bytes, IOBufferMemoryDescriptor **out)
+{
+  *out = nullptr;
+  IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithOptions(nullptr, IOOptionBits(kIODirectionInOut) |
+      IOOptionBits(kIOMemoryPageable) | IOOptionBits(kIOMapWriteCombineCache), bytes, 4096);
+  const IOReturn rc = m ? m->prepare() : kIOReturnNoMemory;
+  if (rc != kIOReturnSuccess) { OSSafeReleaseNULL(m); return rc; }
+  for (uint64_t off = 0; off < bytes; off += 2u << 20) {
+    const uint64_t n = bytes - off < (2u << 20) ? bytes - off : (2u << 20);
+    IOMemoryMap *km = m->createMappingInTask(kernel_task, 0, kIOMapAnywhere, off, n);
+    if (!km) {
+      IOLog("T30Mali: no kernel window at %llu of %llu bytes for the cache clean\n", off, bytes);
+      m->complete(); m->release(); return kIOReturnNoMemory;
+    }
+    cleanInvalidate(reinterpret_cast<const void *>(km->getVirtualAddress()), n);
+    km->release();
+  }
+  *out = m;
+  return kIOReturnSuccess;
+}
+
+// Wire a task's own pages for an import, and list their physical runs. As upstream's importTask: through a memory entry of its own
+// (kIOMemoryPersistent), so the pages outlive the task's mapping if it goes first. Pages the task cannot write fail prepare(): the
+// translator then keeps its copy of them. Clean and invalidated once here, so no old dirty line lands on what the GPU writes. No gate.
+IOReturn T30MaliBo::pages(task_t task, uint64_t address, uint64_t bytes, IOMemoryDescriptor **out, Span **spans, unsigned *count)
+{
+  *out = nullptr; *spans = nullptr; *count = 0;
+  if (!task || !address || (address & 4095) || !bytes || (bytes & 4095) || bytes > kMaxBo || address + bytes < address) return kIOReturnBadArgument;
+  const IOOptionBits options = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone);
+  IOMemoryDescriptor *m = IOMemoryDescriptor::withAddressRange(address, bytes, options | IOOptionBits(kIOMemoryPersistent), task);
+  if (!m) m = IOMemoryDescriptor::withAddressRange(address, bytes, options, task);
+  if (!m) return kIOReturnNoMemory;
+  IOReturn rc = m->prepare();
+  if (rc != kIOReturnSuccess) { m->release(); return rc; }
+  Span *list = nullptr;
+  unsigned n = 0;
+  rc = m->getLength() == bytes ? kIOReturnSuccess : kIOReturnUnsupported;
+  for (unsigned pass = 0; pass < 2 && rc == kIOReturnSuccess; pass++) {      // count the runs, then list them
+    unsigned i = 0;
+    uint64_t end = 0;
+    for (uint64_t off = 0; off < bytes;) {
+      IOByteCount len = 0;
+      const uint64_t pa = m->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+      if (!pa || (pa & 4095) || !len || (len & 4095)) { rc = kIOReturnUnsupported; break; }
+      const uint64_t l = IOMin(uint64_t(len), bytes - off);
+      if (off && pa == end) { if (pass) list[i - 1].bytes += l; }
+      else { if (pass) list[i] = {off, pa, l}; i++; }
+      end = pa + l; off += l;
+    }
+    if (rc != kIOReturnSuccess || pass) break;
+    n = i;
+    list = static_cast<Span *>(IOMalloc(n * sizeof(Span)));
+    if (!list) rc = kIOReturnNoMemory;
+  }
+  if (rc != kIOReturnSuccess) { if (list) IOFree(list, n * sizeof(Span)); m->complete(); m->release(); return rc; }
+  maintain(list, n, 0, bytes, true);
+  *out = m; *spans = list; *count = n;
+  return kIOReturnSuccess;
+}
+
+// Back the chunk of a heap BO that holds byte `at` (panfrost_mmu_map_fault_addr). The flush at the end of map() also lets the
+// GPU's waiting access go on. A fault on a chunk that is there already (two units touched it at once, the second report read
+// after the first was served) needs that flush alone; a thousand of them in a row mean something else is wrong.
+bool T30MaliBo::grow(uint64_t at)
+{
+  const unsigned i = unsigned(at / kChunk);
+  if (i >= chunkCount) return false;
+  const uint64_t off = i * kChunk, n = IOMin(kChunk, bytes - off);
+  if (chunks[i]) { if (++stale > 1000) return false; vm->dev->flush(vm, va + off, n); return true; }
+  IOBufferMemoryDescriptor *m = nullptr;
+  if (backing(n, &m) != kIOReturnSuccess) return false;
+  chunks[i] = m; stale = 0;
+  gHeapBytes += n; gHeapGrown++;
+  return vm->map(va + off, m, n, false);
 }
 
 // ---------------------------------------------------------------------------------------------------------------- the MMU
@@ -495,6 +690,12 @@ void T30Mali::vmFreed(T30MaliVm *vm)
   vm->slot = -1;
 }
 
+bool T30Mali::growHeap(T30MaliVm *vm, uint64_t fault)
+{
+  for (T30MaliBo *b = vm->heaps; b; b = b->nextHeap) if (fault >= b->va && fault < b->va + b->bytes) return b->grow(fault - b->va);
+  return false;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- interrupts
 
 void T30Mali::gpuLine(void *c)
@@ -531,11 +732,12 @@ void T30Mali::handle(OSObject *o, IOInterruptEventSource *, int)
   const uint32_t job = __atomic_exchange_n(&d->pendJob, 0, __ATOMIC_ACQ_REL);
   const uint32_t gpu = __atomic_exchange_n(&d->pendGpu, 0, __ATOMIC_ACQ_REL);
   const char *needReset = nullptr;
-  for (unsigned n = 0; n < kAs; n++) {      // panfrost_mmu_irq_handler_thread, without grow-on-fault: every fault is terminal
+  for (unsigned n = 0; n < kAs; n++) {      // panfrost_mmu_irq_handler_thread: a translation fault in a heap BO gets it memory, any other is terminal
     const uint32_t bits = (1u << n) | (1u << (n + 16));
     if (!(mmu & bits)) continue;
     const uint32_t fs = d->regs.read(as(n, 0x1c));
     const uint64_t fa = uint64_t(d->regs.read(as(n, 0x24))) << 32 | d->regs.read(as(n, 0x20));
+    if (!(mmu & (1u << (n + 16))) && (fs & 0xf8) == 0xc0 && d->owner[n] && !d->owner[n]->faulty && d->growHeap(d->owner[n], fa)) continue;
     d->note("MMU fault: AS%u status %#x (exception %#x, access %u, source %#x) at %#llx%s", n, fs, fs & 0xff, fs >> 8 & 3, fs >> 16, fa,
             mmu & (1u << (n + 16)) ? ", bus error" : "");
     d->faultyMask |= bits;
@@ -632,6 +834,7 @@ void T30Mali::schedule()
         regs.write(js(s, 0x50), uint32_t(params.shader_present)); regs.write(js(s, 0x54), uint32_t(params.shader_present >> 32));
         regs.write(js(s, 0x58), cfg);
         absolutetime_to_nanoseconds(mach_absolute_time(), &pick->started);
+        if (gStats && pick->submitted && pick->started > pick->submitted) gSlotStats[s].waitNs += pick->started - pick->submitted;
         pick->state = Running;
         running[s] = pick->fence;
         regs.write(js(s, 0x60), 1);      // START
@@ -646,6 +849,33 @@ void T30Mali::finish(unsigned slot, bool ok)
   if (!running[slot]) return;
   Job &j = ring[running[slot] % kRing];
   running[slot] = 0;
+  if (j.state == Running) {      // chains over 500 ms, the first 100: how long the slow ones take when they are let run
+    uint64_t now; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    if (now - j.started > 500000000ull && slowJobsLogged < 100) {
+      slowJobsLogged++;
+      note("job slot %u: chain %llu took %llu ms (%s)", slot, j.fence, (now - j.started) / 1000000, ok ? "done" : "failed");
+    }
+    if (gStats) {
+      SlotStats &st = gSlotStats[slot];
+      const uint64_t ns = now - j.started;
+      st.chains++; st.busyNs += ns; if (ns > st.maxNs) st.maxNs = ns;
+      if (!gStatsStart) gStatsStart = now;
+      if (now - gStatsStart >= 10000000000ull) {
+        const uint64_t span = (now - gStatsStart) / 1000000;
+        const SlotStats &a = gSlotStats[0], &b = gSlotStats[1];
+        note("stats %llu ms: slot 0 %llu chains busy %llu ms (%llu%%) mean %llu us max %llu ms wait %llu ms; slot 1 %llu chains busy %llu ms "
+             "(%llu%%) mean %llu us max %llu ms wait %llu ms", span, a.chains, a.busyNs / 1000000, a.busyNs / 10000 / (span ? span : 1),
+             a.chains ? a.busyNs / a.chains / 1000 : 0, a.maxNs / 1000000, a.waitNs / 1000000, b.chains, b.busyNs / 1000000,
+             b.busyNs / 10000 / (span ? span : 1), b.chains ? b.busyNs / b.chains / 1000 : 0, b.maxNs / 1000000, b.waitNs / 1000000);
+        note("heaps %llu MiB in use, %llu chunks since boot", gHeapBytes >> 20, gHeapGrown);
+        const uint64_t syncs = __atomic_exchange_n(&gSyncs, 0, __ATOMIC_RELAXED), syncBytes = __atomic_exchange_n(&gSyncBytes, 0, __ATOMIC_RELAXED),
+                       syncNs = __atomic_exchange_n(&gSyncNs, 0, __ATOMIC_RELAXED);
+        note("imports %llu alive, %llu MiB; %llu cache syncs, %llu MiB, %llu ms", gImports, gImportBytes >> 20, syncs, syncBytes >> 20, syncNs / 1000000);
+        gSlotStats[0] = gSlotStats[1] = SlotStats{};
+        gStatsStart = now;
+      }
+    }
+  }
   if (j.state == Running && j.vm->active) j.vm->active--;
   j.state = ok ? Done : Failed;
   if (j.ctx) { if (ok) j.ctx->done++; else j.ctx->failed++; }
@@ -739,10 +969,8 @@ T30MaliBo *T30MaliContext::lookup(uint64_t handle)
   return e.bo && e.gen == (handle >> 20 & 0xfff) ? e.bo : nullptr;
 }
 
-IOReturn T30MaliContext::boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCreateReply *reply)
+IOReturn T30MaliContext::freeSlot(unsigned *out)
 {
-  if (!bytes || bytes > kMaxBo || (flags & ~uint32_t(T30MaliBoNoExec | T30MaliBoHeap)) || !vm) return kIOReturnBadArgument;
-  bytes = (bytes + kBoAlign - 1) & ~(kBoAlign - 1);
   unsigned index = 0;
   while (index < count && table[index].bo) index++;
   if (index >= 0xfffff) return kIOReturnNoResources;
@@ -753,42 +981,75 @@ IOReturn T30MaliContext::boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCr
     if (table) { memcpy(t, table, cap * sizeof(Entry)); IOFree(table, cap * sizeof(Entry)); }
     table = t; cap = n;
   }
-  T30MaliBo *bo = T30MaliBo::make();
-  if (!bo) return kIOReturnNoMemory;
-  bo->vm = vm; vm->retain();
-  bo->bytes = bytes; bo->flags = flags;
-  bo->mem = IOBufferMemoryDescriptor::inTaskWithOptions(nullptr, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPageable) |
-                                                        IOOptionBits(kIOMapWriteCombineCache), bytes, 4096);
-  IOReturn rc = bo->mem ? bo->mem->prepare() : kIOReturnNoMemory;
-  if (rc != kIOReturnSuccess) { OSSafeReleaseNULL(bo->mem); bo->release(); return rc; }
-  // The VM zero-fills fresh pages through the kernel's cached physical map; the GPU and our write-combined mappings bypass the
-  // cache, so those dirty zero lines would land in memory whenever they are evicted, over what the GPU or the CPU wrote since
-  // (mali1/mali2 self-test 1: right data at completion, zeros a moment later at each BO's start; PanVK: zeros in buffers and
-  // descriptors). Clean and invalidate once here, as Linux's dma mapping does for panfrost; by hand, through the buffer's kernel
-  // address, as performOperation(kIOMemoryIncoherentIOFlush) does nothing on this kernel (see cleanInvalidate). The pageable
-  // buffer has no kernel address of its own (getBytesNoCopy() is null): kernel mappings for the duration, 2 MiB at a time (one
-  // of a whole 128 MiB pool was refused).
-  for (uint64_t off = 0; off < bytes; off += 2u << 20) {
-    const uint64_t n = bytes - off < (2u << 20) ? bytes - off : (2u << 20);
-    IOMemoryMap *km = bo->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere, off, n);
-    if (!km) {
-      IOLog("T30Mali: boCreate: no kernel window at %llu of %llu bytes for the cache clean\n", off, bytes);
-      bo->mem->complete(); OSSafeReleaseNULL(bo->mem); bo->release(); return kIOReturnNoMemory;
-    }
-    cleanInvalidate(reinterpret_cast<const void *>(km->getVirtualAddress()), n);
-    km->release();
-  }
-  const bool exec = !(flags & T30MaliBoNoExec);
-  if (!vm->reserve(bytes, exec, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
-  bo->mapped = true;
-  if (!vm->map(bo->va, bo->mem, bytes, exec)) { bo->release(); return kIOReturnNoMemory; }
+  *out = index;
+  return kIOReturnSuccess;
+}
+
+void T30MaliContext::publish(unsigned index, T30MaliBo *bo, T30MaliAbiBoCreateReply *reply)
+{
   if (index == count) count++;
   table[index].bo = bo;
   table[index].gen = (table[index].gen + 1) & 0xfff;
   if (!table[index].gen) table[index].gen = 1;
   reply->handle = uint64_t(table[index].gen) << 20 | (index + 1);
   reply->gpu_va = bo->va;
-  reply->bytes = bytes;
+  reply->bytes = bo->bytes;
+}
+
+// mem is prepared; on success the BO owns it and the spans, on failure the caller still does
+IOReturn T30MaliContext::boImport(uint64_t bytes, IOMemoryDescriptor *mem, Span *spans, unsigned spanCount, T30MaliAbiBoCreateReply *reply)
+{
+  if (!vm) return kIOReturnBadArgument;
+  unsigned index = 0;
+  const IOReturn rc = freeSlot(&index);
+  if (rc != kIOReturnSuccess) return rc;
+  T30MaliBo *bo = T30MaliBo::make();
+  if (!bo) return kIOReturnNoMemory;
+  bo->vm = vm; vm->retain();
+  bo->bytes = bytes; bo->flags = T30MaliBoNoExec;
+  // whole 16 KiB of GPU addresses, as every BO; only the pages themselves are mapped
+  if (!vm->reserve((bytes + kBoAlign - 1) & ~(kBoAlign - 1), false, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
+  bo->mapped = true;
+  if (!vm->map(bo->va, mem, bytes, false)) { bo->release(); return kIOReturnNoMemory; }
+  bo->mem = mem; bo->spans = spans; bo->spanCount = spanCount;
+  gImports++; gImportBytes += bytes;
+  publish(index, bo, reply);
+  return kIOReturnSuccess;
+}
+
+IOReturn T30MaliContext::boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCreateReply *reply, IOBufferMemoryDescriptor *mem)
+{
+  if (!bytes || bytes > kMaxBo || (flags & ~uint32_t(T30MaliBoNoExec | T30MaliBoHeap)) || !vm) return kIOReturnBadArgument;
+  bytes = (bytes + kBoAlign - 1) & ~(kBoAlign - 1);
+  const bool heap = (flags & T30MaliBoHeap) && (flags & T30MaliBoNoExec);      // panfrost refuses executable heaps; here: backed in full
+  unsigned index = 0;
+  const IOReturn slot = freeSlot(&index);
+  if (slot != kIOReturnSuccess) return slot;
+  T30MaliBo *bo = T30MaliBo::make();
+  if (!bo) return kIOReturnNoMemory;
+  bo->vm = vm; vm->retain();
+  bo->bytes = bytes; bo->flags = flags;
+  if (heap) {
+    bo->chunkCount = unsigned((bytes + kChunk - 1) / kChunk);
+    bo->chunks = static_cast<IOBufferMemoryDescriptor **>(IOMallocZero(bo->chunkCount * sizeof(bo->chunks[0])));
+    if (!bo->chunks) { bo->chunkCount = 0; bo->release(); return kIOReturnNoMemory; }
+    bo->nextHeap = vm->heaps; vm->heaps = bo;
+  } else if (mem) {
+    if (mem->getLength() != bytes) { bo->release(); return kIOReturnBadArgument; }
+    mem->retain(); bo->mem = mem;
+    const IOReturn rc = mem->prepare();      // the BO's own; the caller completes its one
+    if (rc != kIOReturnSuccess) { OSSafeReleaseNULL(bo->mem); bo->release(); return rc; }
+  } else {
+    IOBufferMemoryDescriptor *made = nullptr;
+    const IOReturn rc = T30MaliBo::backing(bytes, &made);
+    if (rc != kIOReturnSuccess) { bo->release(); return rc; }
+    bo->mem = made;
+  }
+  const bool exec = !(flags & T30MaliBoNoExec);
+  if (!vm->reserve(bytes, exec, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
+  bo->mapped = true;
+  if (!heap && !vm->map(bo->va, bo->mem, bytes, exec)) { bo->release(); return kIOReturnNoMemory; }
+  publish(index, bo, reply);
   return kIOReturnSuccess;
 }
 
@@ -822,12 +1083,70 @@ IOReturn T30MaliContext::submit(const T30MaliAbiSubmit *s, const uint64_t *handl
   }
   j = {};
   j.fence = f; j.jc = s->jc; j.slot = (s->requirements & T30MaliSubmitFragment) ? 0 : 1; j.state = T30Mali::Queued;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &j.submitted);
   j.ctx = this; j.vm = vm; vm->retain(); j.bos = bos; j.boCount = s->bo_count; j.waitCount = s->wait_count;
   memcpy(j.waits, s->wait_fences, sizeof(j.waits));
   dev->nextFence++;
   *fence = f;
   dev->schedule();
   return kIOReturnSuccess;
+}
+
+uint64_t T30Mali::retiredFence()
+{
+  const uint64_t first = nextFence > kRing ? nextFence - kRing : 1;
+  for (uint64_t f = first; f < nextFence; f++) {
+    const Job &j = ring[f % kRing];
+    if (j.fence == f && (j.state == Queued || j.state == Running)) return f - 1;
+  }
+  return nextFence - 1;
+}
+
+// The display's GPU fence protocol (NativeGopDisplay: gpuFence, gpuRetired, waitGpuFence; the names are upstream's Sm8750Gpu's):
+// WindowServer swaps a frame when its command buffer is scheduled, not when the GPU finished it, so the display asks for the newest
+// fence handed out at the swap and copies the frame only once that fence retired. Without this the panel showed frames the GPU was
+// still drawing (metal11: the password box in pieces, flashing). Fences are the low 32 bits of ours (compared with wrap-around).
+//   native-adreno-fences   p1 uint32_t *newest handed out, p2 uint32_t *newest with all before it retired
+//   sm8750-gpu-fence-wait  p1 fence, p2 deadline (mach absolute, 0: none), p3 int32_t *status: kIOReturnSuccess when it and all
+//                          before it are done, kIOReturnNotResponding if it failed, kIOReturnTimeout at the deadline (and after
+//                          30 s with none: the job timeout is shorter, so a fence never waits that long), kIOReturnNotReady if unknown.
+// The display's hold and deadline calls are not offered: it falls back to the fences.
+IOReturn T30Mali::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4)
+{
+  if (name && name->isEqualTo("native-adreno-fences") && gate && ring) {
+    uint32_t *newest = static_cast<uint32_t *>(p1), *retired = static_cast<uint32_t *>(p2);
+    return gated([&]() -> IOReturn {
+      if (newest) *newest = uint32_t(nextFence - 1);
+      if (retired) *retired = uint32_t(retiredFence());
+      return kIOReturnSuccess;
+    });
+  }
+  if (name && name->isEqualTo("sm8750-gpu-fence-wait") && gate && ring) {
+    const uint32_t want = uint32_t(uintptr_t(p1));
+    const uint64_t deadline = uint64_t(uintptr_t(p2));
+    int32_t *status = static_cast<int32_t *>(p3);
+    uint64_t cap = 0;
+    nanoseconds_to_deadline(30000000000ull, &cap);
+    const uint64_t until = deadline ? IOMin(deadline, cap) : cap;
+    const IOReturn st = gated([&]() -> IOReturn {
+      // the 64-bit fence nearest below the newest handed out with these low 32 bits
+      const uint64_t newest = nextFence - 1;
+      const uint64_t fence = newest - uint32_t(uint32_t(newest) - want);
+      if (!fence || fence > newest) return kIOReturnNotReady;
+      for (;;) {
+        if (retiredFence() >= fence) return fenceState(fence) == Failed ? kIOReturnNotResponding : kIOReturnSuccess;
+        uint64_t now = mach_absolute_time();
+        if (now >= until) return kIOReturnTimeout;
+        uint64_t step = 0;
+        nanoseconds_to_absolutetime(50000000ull, &step);      // also look again every 50 ms
+        AbsoluteTime at; at = IOMin(until, now + step);
+        if (gate->commandSleep(ring, at, THREAD_UNINT) == THREAD_INTERRUPTED) return kIOReturnAborted;
+      }
+    });
+    if (status) *status = st;
+    return kIOReturnSuccess;
+  }
+  return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
 }
 
 IOReturn T30MaliContext::waitFence(uint64_t fence, uint64_t timeoutNs, int32_t *result)
@@ -891,6 +1210,7 @@ bool T30Mali::start(IOService *provider)
   p.l2_present = uint64_t(regs.read(0x124)) << 32 | regs.read(0x120);
   p.stack_present = uint64_t(regs.read(0xe04)) << 32 | regs.read(0xe00);
   p.nr_core_groups = 1;
+  p.features = T30MaliFeatureImport;
   p.va_start = kVaStart; p.va_end = kVaEnd; p.max_bo_bytes = kMaxBo;
   uint64_t freq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq)); p.timestamp_frequency = freq;
   if ((p.gpu_id >> 16) != 0x9093 || (p.mmu_features & 0xff) < 48 || (p.as_present & 0xff) != 0xff) {
@@ -923,7 +1243,18 @@ bool T30Mali::start(IOService *provider)
   // opened service's NativeSandboxGrantProcess gets its user client without the sandbox's verdict. WindowServer's profile names no
   // class of ours (metal1/metal2 on the tablet: "IOUC T30MaliClient / AGXDeviceUserClient failed MACF" on every open), so PanVK there
   // found no GPU. PanVK (t30drm) opens this service; the accelerator carries the same grant (upstream's place for it).
-  if (number("t30-metal", 0)) setProperty("NativeSandboxGrantProcess", "WindowServer");
+  if (number("t30-metal", 0)) {
+    grantSetup(number("t30-metal-grant", 1) != 0);
+    setProperty("NativeSandboxGrantProcess", "WindowServer");      // what ioreg shows; the grant itself is grantFor (per caller)
+    note("sandbox grant: %s", gGrantList ? "WindowServer, WallpaperAerials, VTDecoderXPCService, MenuBarAgent, iconservicesagent, "
+                                           "NotificationCenter, Siri AI, GeneralSettings, avconferenced" : "WindowServer");
+  }
+  if (const uint32_t ms = number("t30-gpu-timeout-ms", 0); ms >= 100 && ms <= 120000) {
+    kTimeoutNs = uint64_t(ms) * 1000000ull;
+    note("job timeout %u ms", ms);
+  }
+  gStats = number("t30-gpu-stats", 0) != 0;
+  if (gStats) note("GPU stats every 10 s (t30-gpu-stats=1)");
   registerService();
   if (number("t30-metal", 0)) publishAccelerator();
   if (number("t30-gpu", 0) >= 6 && number("t30-mali-test", 1)) selfTest();
@@ -937,6 +1268,7 @@ IOReturn T30Mali::newUserClient(task_t owningTask, void *securityID, UInt32 type
   if (!c || !c->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(c); return kIOReturnNoMemory; }
   if (!c->attach(this)) { c->release(); return kIOReturnError; }
   if (!c->start(this)) { c->detach(this); c->release(); return kIOReturnError; }
+  c->owner = owningTask;
   *handler = c;
   return kIOReturnSuccess;
 }
@@ -1011,7 +1343,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
   IOReturn rc = kIOReturnBadArgument;
   dev->gated([&]() -> IOReturn {
     T30MaliBo *bo = ctx ? ctx->lookup(type) : nullptr;
-    if (bo) { bo->mem->retain(); *memory = bo->mem; *options = 0; rc = kIOReturnSuccess; }
+    if (bo && bo->mem && !bo->spans) { bo->mem->retain(); *memory = bo->mem; *options = 0; rc = kIOReturnSuccess; }
     return kIOReturnSuccess;
   });
   return rc;
@@ -1028,9 +1360,48 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
     {&method, 0, sizeof(T30MaliAbiWait), 0, sizeof(T30MaliAbiWaitReply)},
     {&method, 0, sizeof(T30MaliAbiWait), 0, sizeof(T30MaliAbiWaitReply)},
     {&method, 0, 0, 0, sizeof(T30MaliAbiStatus)},
-    {&method, 0, 0, 0, sizeof(T30MaliAbiTimestamp)}};
+    {&method, 0, 0, 0, sizeof(T30MaliAbiTimestamp)},
+    {&method, 0, sizeof(T30MaliAbiBoImport), 0, sizeof(T30MaliAbiBoCreateReply)},
+    {&method, 0, kIOUCVariableStructureSize, 0, 0}};
   if (selector >= T30MaliMethodCount) return kIOReturnUnsupported;
   return IOUserClient::externalMethod(selector, args, const_cast<IOExternalMethodDispatch *>(&table[selector]), this, nullptr);
+}
+
+// BoSync: the BOs are looked up and held under the gate, the caches worked on outside it (a surface takes milliseconds), and the BOs
+// let go under it again (the last reference unmaps)
+IOReturn AGXDeviceUserClient::sync(const void *in, uint32_t size)
+{
+  const T30MaliAbiSync *s = static_cast<const T30MaliAbiSync *>(in);
+  if (!s || size < sizeof(*s) || (s->op != T30MaliSyncClean && s->op != T30MaliSyncCleanInvalidate) || !s->count ||
+      s->count > T30MaliMaxSyncRanges || size != sizeof(*s) + s->count * sizeof(T30MaliAbiSyncRange))
+    return kIOReturnBadArgument;
+  const T30MaliAbiSyncRange *r = reinterpret_cast<const T30MaliAbiSyncRange *>(s + 1);
+  T30MaliBo **bos = static_cast<T30MaliBo **>(IOMallocZero(s->count * sizeof(T30MaliBo *)));
+  if (!bos) return kIOReturnNoMemory;
+  IOReturn rc = dev->gated([&]() -> IOReturn {
+    if (!ctx) return kIOReturnNotOpen;
+    for (uint32_t i = 0; i < s->count; i++) {
+      T30MaliBo *bo = ctx->lookup(r[i].handle);
+      if (!bo || !bo->spans || r[i].offset > bo->bytes || r[i].bytes > bo->bytes - r[i].offset) return kIOReturnBadArgument;
+      bo->retain(); bos[i] = bo;
+    }
+    return kIOReturnSuccess;
+  });
+  if (rc == kIOReturnSuccess) {
+    const uint64_t began = mach_absolute_time();
+    uint64_t total = 0, ns = 0;
+    for (uint32_t i = 0; i < s->count; i++) {
+      if (r[i].bytes) maintain(bos[i]->spans, bos[i]->spanCount, r[i].offset, r[i].bytes, s->op == T30MaliSyncCleanInvalidate);
+      total += r[i].bytes;
+    }
+    absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+    __atomic_fetch_add(&gSyncs, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gSyncBytes, total, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gSyncNs, ns, __ATOMIC_RELAXED);
+  }
+  dev->gated([&]() -> IOReturn { for (uint32_t i = 0; i < s->count; i++) if (bos[i]) bos[i]->release(); return kIOReturnSuccess; });
+  IOFree(bos, s->count * sizeof(T30MaliBo *));
+  return rc;
 }
 
 IOReturn AGXDeviceUserClient::method(OSObject *target, void *, IOExternalMethodArguments *args)
@@ -1045,14 +1416,38 @@ IOReturn AGXDeviceUserClient::method(OSObject *target, void *, IOExternalMethodA
   case T30MaliMethodBoCreate: {
     const T30MaliAbiBoCreate *r = static_cast<const T30MaliAbiBoCreate *>(in);
     if (r->reserved) return kIOReturnBadArgument;
-    return d->gated([&]() -> IOReturn { return c->ctx->boCreate(r->bytes, r->flags, static_cast<T30MaliAbiBoCreateReply *>(out)); });
+    // the memory is made, zeroed and cleaned before the gate is taken (see backing)
+    IOBufferMemoryDescriptor *mem = nullptr;
+    if (r->bytes && r->bytes <= kMaxBo && !(r->flags & T30MaliBoHeap)) {
+      const IOReturn made = T30MaliBo::backing((r->bytes + kBoAlign - 1) & ~(kBoAlign - 1), &mem);
+      if (made != kIOReturnSuccess) return made;
+    }
+    const IOReturn rc = d->gated([&]() -> IOReturn {
+      return c->ctx ? c->ctx->boCreate(r->bytes, r->flags, static_cast<T30MaliAbiBoCreateReply *>(out), mem) : kIOReturnNotOpen;
+    });
+    if (mem) { mem->complete(); mem->release(); }
+    return rc;
   }
+  case T30MaliMethodBoImport: {
+    const T30MaliAbiBoImport *r = static_cast<const T30MaliAbiBoImport *>(in);
+    IOMemoryDescriptor *mem = nullptr;
+    Span *spans = nullptr;
+    unsigned count = 0;
+    IOReturn rc = T30MaliBo::pages(c->owner, r->address, r->bytes, &mem, &spans, &count);      // wired before the gate is taken
+    if (rc != kIOReturnSuccess) return rc;
+    rc = d->gated([&]() -> IOReturn {
+      return c->ctx ? c->ctx->boImport(r->bytes, mem, spans, count, static_cast<T30MaliAbiBoCreateReply *>(out)) : kIOReturnNotOpen;
+    });
+    if (rc != kIOReturnSuccess) { IOFree(spans, count * sizeof(Span)); mem->complete(); mem->release(); }
+    return rc;
+  }
+  case T30MaliMethodBoSync: return c->sync(in, args->structureInputDescriptor ? 0 : args->structureInputSize);
   case T30MaliMethodBoFree:
     return d->gated([&]() -> IOReturn { return c->ctx->boFree(static_cast<const T30MaliAbiBo *>(in)->handle); });
   case T30MaliMethodBoCpuMap:
     return d->gated([&]() -> IOReturn {
       T30MaliBo *bo = c->ctx->lookup(static_cast<const T30MaliAbiBo *>(in)->handle);
-      if (!bo) return kIOReturnBadArgument;
+      if (!bo || !bo->mem || bo->spans) return kIOReturnBadArgument;      // no CPU view of a heap; an import has its owner's
       T30MaliAbiBoCpuMapReply *r = static_cast<T30MaliAbiBoCpuMapReply *>(out);
       r->token = uint32_t(static_cast<const T30MaliAbiBo *>(in)->handle); r->reserved = 0; r->bytes = bo->bytes;
       return kIOReturnSuccess;
@@ -1226,6 +1621,39 @@ void T30Mali::selfTest()
     const bool t5 = r5 == 0 && data[5] == 0xE0E0E030;
     passed += t5;
     note("selftest 5 (after the reset): %s; result %d, data %#x", t5 ? "PASSED" : "FAILED", r5, data[5]);
+    // 5b. a 5 MiB heap BO: no memory until the GPU writes to it, then the touched chunks alone (the second and the short last one)
+    tests++;
+    {
+      T30MaliAbiBoCreateReply heap = {};
+      const uint64_t before = gHeapBytes, resetsAt = resets, faultsAt = ctx->vm->faults;
+      const uint64_t inSecond = kChunk + 0x12340, inLast = 2 * kChunk + 0x80;
+      uint64_t f = 0, t = 0, grown = 0;
+      int32_t r = 2;
+      uint32_t a = 0, b = 0, zero = 1;
+      rc = gated([&]() -> IOReturn { return ctx->boCreate(5ull << 20, T30MaliBoNoExec | T30MaliBoHeap, &heap); });
+      const bool empty = !rc && gHeapBytes == before;
+      if (!rc) {
+        writeJob(6, 1, 0, jobBo.gpu_va + 896, heap.gpu_va + inSecond, 0xF0F0F030);
+        writeJob(7, 2, 1, 0, heap.gpu_va + inLast, 0xF1F1F130);
+        const uint64_t at = mach_absolute_time();
+        rc = run(jobBo.gpu_va + 768, 0, 0, &f);
+        r = rc ? 2 : wait(f);
+        absolutetime_to_nanoseconds(mach_absolute_time() - at, &t);
+        gated([&]() -> IOReturn {
+          T30MaliBo *h = ctx->lookup(heap.handle);
+          grown = gHeapBytes - before;
+          if (h && h->chunkCount == 3 && !h->chunks[0] && h->chunks[1] && h->chunks[2]) {
+            h->chunks[1]->readBytes(0x12340, &a, 4); h->chunks[1]->readBytes(0x12344, &zero, 4); h->chunks[2]->readBytes(0x80, &b, 4);
+          }
+          return ctx->boFree(heap.handle);
+        });
+      }
+      const bool good5 = empty && r == 0 && a == 0xF0F0F030 && b == 0xF1F1F130 && !zero && grown == (3ull << 20) && gHeapBytes == before &&
+                         resets == resetsAt && ctx->vm->faults == faultsAt;
+      passed += good5;
+      note("selftest 5b (heap grows on fault): %s; rc %#x result %d, data %#x %#x %#x, %llu KiB grown, %llu KiB left, %llu us", good5 ? "PASSED" : "FAILED",
+           rc, r, a, b, zero, grown >> 10, (gHeapBytes - before) >> 10, t / 1000);
+    }
     // 6. test 1 again, warm (diagnostic: first-use effect or the chain itself?)
     tests++;
     for (unsigned i = 6; i < 12; i++) data[i] = 0x22222222;
@@ -1332,6 +1760,44 @@ void T30Mali::selfTest()
     passed += t10;
     note("selftest 10 (timestamp): %s; counter %s, write job result %d value %#llx, allowed %#llx..%#llx (submit to wait %llu ticks)",
          t10 ? "PASSED" : "FAILED", moves ? "moves with CNTVCT" : "does NOT move with CNTVCT", r10, v10, low, high, c5 - c4);
+    // 11. an import: cacheable pages of a task (here the kernel's), full of dirty lines, handed to the GPU, which writes one word in each
+    //     page; after the second maintenance the CPU must read the GPU's words, and its own beside them. (What the GPU reads of the
+    //     CPU's writes needs a job that reads: the Vulkan import test does that.)
+    tests++;
+    {
+      constexpr uint32_t kWords = 3 * 1024;      // three pages, not a multiple of 16 KiB
+      const uint64_t liveBefore = gImports;
+      IOBufferMemoryDescriptor *own = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut), kWords * 4, 4096);
+      volatile uint32_t *w = own ? static_cast<volatile uint32_t *>(own->getBytesNoCopy()) : nullptr;
+      IOMemoryDescriptor *mem = nullptr;
+      Span *spans = nullptr;
+      unsigned n = 0, wrong = 0;
+      T30MaliAbiBoCreateReply r = {};
+      uint64_t f = 0;
+      int32_t result = 2;
+      rc = w ? T30MaliBo::pages(kernel_task, uint64_t(uintptr_t(w)), kWords * 4, &mem, &spans, &n) : kIOReturnNoMemory;
+      if (!rc) {
+        rc = gated([&]() -> IOReturn { return ctx->boImport(kWords * 4, mem, spans, n, &r); });
+        if (rc) { IOFree(spans, n * sizeof(Span)); mem->complete(); mem->release(); }
+      }
+      const bool imported = !rc;
+      if (imported) {
+        for (uint32_t i = 0; i < kWords; i++) w[i] = 0x66000000 + i;
+        maintain(spans, n, 0, kWords * 4, true);
+        writeJob(6, 1, 0, jobBo.gpu_va + 896, r.gpu_va + 64, 0xC4C4C034);
+        writeJob(7, 2, 1, 0, r.gpu_va + 8192 + 2048, 0xC5C5C035);
+        rc = run(jobBo.gpu_va + 768, 0, 0, &f);
+        result = rc ? 2 : wait(f);
+        maintain(spans, n, 0, kWords * 4, true);
+        for (uint32_t i = 0; i < kWords; i++) wrong += w[i] != (i == 16 ? 0xC4C4C034 : i == 2560 ? 0xC5C5C035 : 0x66000000 + i);
+        gated([&]() -> IOReturn { return ctx->boFree(r.handle); });
+      }
+      const bool t11 = imported && result == 0 && !wrong && gImports == liveBefore;
+      passed += t11;
+      note("selftest 11 (imported pages): %s; rc %#x result %d, %u of %u words wrong, %u physical runs, %llu imports left", t11 ? "PASSED" : "FAILED",
+           rc, result, wrong, kWords, n, gImports - liveBefore);
+      OSSafeReleaseNULL(own);
+    }
   }
   OSSafeReleaseNULL(jm); OSSafeReleaseNULL(dm);
   gated([&]() -> IOReturn {

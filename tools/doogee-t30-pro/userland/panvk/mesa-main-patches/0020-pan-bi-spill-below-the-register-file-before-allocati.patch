@@ -1,0 +1,86 @@
+SPDX-License-Identifier: MIT
+
+pan/bi: spill below the register file before allocation when demand exceeds it
+
+Going out of SSA, lowering vectors and tying operands add pressure the SSA
+demand estimate does not see. Spilling down to exactly the register file
+leaves the iterative allocator to spill the remainder one value per round,
+each round a full allocation: a 46000-instruction fragment shader of the
+macOS WindowServer (demand 306) took 160 rounds, 350 s on a desktop CPU and
+hours on the tablet. Aiming 16 registers lower leaves about one round (8 s).
+Shaders that fit the register file are not touched.
+
+Also T30_RA_LOG=1: print the shader size, the demand and each round with
+its time to stderr.
+
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 3d05ab18cae..78f44495e8c 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -9,6 +9,9 @@
+ #include "compiler.h"
+ #include "nodearray.h"
+ #include "valhall.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include "util/os_time.h"
+ 
+ struct lcra_state {
+    unsigned node_count;
+@@ -1287,6 +1290,12 @@ bi_register_allocate(bi_context *ctx)
+    unsigned max_iters = 2000;
+    /* Number of bytes of memory we've spilled into */
+    unsigned spill_count = ctx->info.tls_size;
++   /* T30 diagnostic: T30_RA_LOG=1 prints the shader size, demand and each allocation round with its time. */
++   const bool t30log = getenv("T30_RA_LOG") != NULL;
++   int64_t t30start = os_time_get_nano(), t30mark = t30start;
++   unsigned t30instrs = 0;
++   bi_foreach_instr_global(ctx, I) t30instrs++;
++   if (t30log) fprintf(stderr, "t30-ra: stage %d, %u instructions, %u values, %u blocks\n", ctx->stage, t30instrs, ctx->ssa_alloc, ctx->num_blocks);
+ 
+    if (ctx->arch >= 9)
+       va_lower_split_64bit(ctx);
+@@ -1306,7 +1315,16 @@ bi_register_allocate(bi_context *ctx)
+          bi_print_shader(ctx, stderr);
+       }
+       unsigned register_demand = bi_calc_register_demand(ctx);
++      if (t30log) fprintf(stderr, "t30-ra: register demand %u of %u\n", register_demand, regs_to_use);
+       if (register_demand > regs_to_use) {
++         /* Going out of SSA, lowering vectors and tying operands add pressure this estimate does not see, so
++          * spilling down to the full register file leaves the iterative allocator below to spill the rest, one
++          * value per round with a full allocation each: hundreds of rounds for a large shader (a 46000-instruction
++          * fragment shader of the macOS WindowServer: 160 rounds, 350 s on a desktop CPU). Aiming 16 registers
++          * lower leaves it about one round (8 s). Shaders that fit the register file are not touched.
++          */
++         if (regs_to_use == BI_MAX_REGS)
++            regs_to_use = BI_MAX_REGS - 16;
+          /* spill registers if we can */
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+@@ -1328,6 +1346,7 @@ bi_register_allocate(bi_context *ctx)
+       }
+    }
+ 
++   if (t30log) { int64_t n = os_time_get_nano(); fprintf(stderr, "t30-ra: ssa spill pass %.3f s, tls %u\n", (n - t30mark) / 1e9, spill_count); t30mark = n; }
+    /* Lower tied operands. SSA is broken from here on. */
+    unsigned first_reg = bi_out_of_ssa(ctx);
+    bi_lower_vector(ctx, first_reg);
+@@ -1347,8 +1366,10 @@ bi_register_allocate(bi_context *ctx)
+    }
+ 
+    /* Otherwise, use the register file and spill until we succeed */
++   if (t30log) { int64_t n = os_time_get_nano(); fprintf(stderr, "t30-ra: out of ssa + 32-register try %.3f s, %s, %u values\n", (n - t30mark) / 1e9, success ? "fits" : "no", ctx->ssa_alloc); t30mark = n; }
+    while (!success && ((iter_count++) < max_iters)) {
+       l = bi_allocate_registers(ctx, &success, true);
++      if (t30log) { int64_t n = os_time_get_nano(); fprintf(stderr, "t30-ra: round %u: %s, %.3f s, %u values\n", iter_count, success ? "fits" : "spill", (n - t30mark) / 1e9, ctx->ssa_alloc); t30mark = n; }
+ 
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
+@@ -1375,6 +1396,7 @@ bi_register_allocate(bi_context *ctx)
+    }
+ 
+    compute_spill_cost(ctx);
++   if (t30log) fprintf(stderr, "t30-ra: done after %u rounds, %.3f s, tls %u\n", iter_count, (os_time_get_nano() - t30start) / 1e9, spill_count);
+ 
+    assert(success);
+    assert(l != NULL);

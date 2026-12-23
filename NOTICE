@@ -890,6 +890,18 @@ Doogee T30 Pro port (tools/doogee-t30-pro, docs/doogee-t30-pro)
   - drivers/LogCursor.h comes from this repository's OnePlus code.
   - userland/unzbm.c is built against the LZBITMAP decoder of the pinned
     linux-apfs-rw, which is not included here.
+  - userland/panvk/mesa-main-patches, mesa-patches (MIT): changes to Mesa. The
+    Mali-G57 work starts from Mesa merge request !40244 by Ashley Smith and
+    Erik Faye-Lund (Collabora). src/t30drm in them contains declarations of
+    libdrm's xf86drm.h, whose copyright notice is kept in the file.
+  - userland/t30metal/m2v-patches (GPL-2.0-or-later OR LGPL-3.0-or-later):
+    changes to metal2vulkan, which is not included here.
+  - userland/cts/t30-osx-headless.patch (Apache-2.0): a change to VK-GL-CTS,
+    which is not included here.
+  - userland/t30vt/VTPlugInABI.h (BSD-2-Clause): declarations from WebKit's
+    CMBaseObjectSPI.h and VTVideoDecoderSPI.h, Copyright (C) 2020 Apple Inc.
+  - drivers/T30VdecClip.h: one picture of ffmpeg's test pattern, encoded with
+    x265 for this project.
   - HelioDarwin (https://github.com/squeeeezy/HelioDarwin, XNU on another
     MT6789 device) was read as a reference for the storage driver; no code
     was copied from it.

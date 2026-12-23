@@ -318,6 +318,40 @@ static id deviceForPort(io_service_t port)
         // PanVK lists a v9 (job manager) GPU only with PAN_I_WANT_A_BROKEN_VULKAN_DRIVER set (Mesa's warning for the architectures
         // it does not test); our payloads and CTS runs set it the same way. Set once, before the first device, unless already set.
         setenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);
+        // Diagnostics, both only when their file exists (root-owned folder): /private/var/t30metal/env holds NAME=VALUE lines set
+        // here before the first device (for example METAL2VULKAN_ENCODER_TIMES=200ms: launchctl setenv is lost at every restart);
+        // /private/var/t30metal/stderr sends this process's stderr to /private/var/tmp/t30-stderr-<process>.txt (the translator's
+        // diagnostics go to stderr: the frontend gives it no message sink; /private/var/tmp is writable inside WindowServer's sandbox).
+        static bool diagDone = false;
+        if (!diagDone) {
+            diagDone = true;
+            if (FILE *env = fopen("/private/var/t30metal/env", "r")) {
+                char line[512];
+                while (fgets(line, sizeof line, env)) {
+                    line[strcspn(line, "\r\n")] = 0;
+                    char *eq = strchr(line, '=');
+                    if (line[0] == '#' || !eq || eq == line) continue;
+                    *eq = 0;
+                    setenv(line, eq + 1, 1);
+                    os_log(OS_LOG_DEFAULT, "T30 Metal: %{public}s set from /private/var/t30metal/env", line);
+                }
+                fclose(env);
+            }
+            if (access("/private/var/t30metal/stderr", F_OK) == 0) {
+                char path[160];
+                snprintf(path, sizeof path, "/private/var/tmp/t30-stderr-%s.txt", getprogname());
+                if (freopen(path, "a", stderr)) { setvbuf(stderr, nullptr, _IOLBF, 0); fprintf(stderr, "T30 Metal: stderr of %s (pid %d) from here\n", getprogname(), getpid()); }
+                os_log(OS_LOG_DEFAULT, "T30 Metal: stderr to %{public}s", path);
+            }
+        }
+        // Mesa's disk cache of compiled shaders: its default folder is under the home folder, which _windowserver and the other
+        // system users cannot write, so it was off and every login compiled WindowServer's shaders again (one took hours before
+        // Mesa patch 0020). /private/var/tmp is writable inside WindowServer's sandbox; one folder per user, as Mesa makes it 0700.
+        if (!getenv("MESA_SHADER_CACHE_DIR")) {
+            char cache[64];
+            snprintf(cache, sizeof cache, "/private/var/tmp/t30-mesa-cache-%u", (unsigned)getuid());
+            setenv("MESA_SHADER_CACHE_DIR", cache, 0);
+        }
         // Bring-up check (metal2: PanVK found no GPU inside WindowServer, none outside it): the steps t30drm takes, logged.
         {
             io_service_t mali = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("T30Mali"));

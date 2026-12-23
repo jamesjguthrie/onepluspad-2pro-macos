@@ -1,0 +1,123 @@
+SPDX-License-Identifier: MIT
+
+panvk: a compute-only queue family on v9
+
+Vulkan queue family 1 is now, on v9 (job manager), a compute and transfer
+family with one queue. It runs on the same GPU queue code as family 0:
+the job manager queue may still use the tiler and fragment jobs for meta
+operations (clears, AFBC copies) that the application records as
+transfer commands. v10+ keep family 1 as the sparse binding family, and
+v6/v7 are unchanged. panvk_queue_family_kind() maps a Vulkan family
+index to the family.
+
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 2ee2e8bf842..ce431c62fe5 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -36,9 +36,25 @@ struct panvk_device_draw_context;
+ enum panvk_queue_family {
+    PANVK_QUEUE_FAMILY_GPU,
+    PANVK_QUEUE_FAMILY_BIND,
++   /* Compute and transfer only, on the same GPU queue code as
++    * PANVK_QUEUE_FAMILY_GPU (v9). */
++   PANVK_QUEUE_FAMILY_COMPUTE,
+    PANVK_QUEUE_FAMILY_COUNT,
+ };
+ 
++/* The family behind a Vulkan queue family index: 0 is the GPU family, 1 the
++ * compute family on v9 and the sparse binding family from v10 on.
++ * PANVK_QUEUE_FAMILY_COUNT for an index there is none for. */
++static inline enum panvk_queue_family
++panvk_queue_family_kind(unsigned arch, uint32_t index)
++{
++   if (index == 0)
++      return PANVK_QUEUE_FAMILY_GPU;
++   if (index == 1)
++      return arch == 9 ? PANVK_QUEUE_FAMILY_COMPUTE : PANVK_QUEUE_FAMILY_BIND;
++   return PANVK_QUEUE_FAMILY_COUNT;
++}
++
+ enum panvk_va_heap_id {
+    PANVK_INVALID_VA_HEAP = -1,
+    PANVK_EXEC_VA_HEAP = 0,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 7dd767993ac..5818bfb2823 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -529,6 +529,7 @@ panvk_fill_global_priority(const struct panvk_physical_device *physical_device,
+    uint32_t prio_idx = 0;
+ 
+    switch (family_idx) {
++   case PANVK_QUEUE_FAMILY_COMPUTE:
+    case PANVK_QUEUE_FAMILY_GPU: {
+       enum pan_kmod_group_allow_priority_flags prio_mask =
+          physical_device->kmod.dev->props.allowed_group_priorities_mask;
+@@ -593,11 +594,21 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
+          .queueFlags = VK_QUEUE_SPARSE_BINDING_BIT,
+          .queueCount = 1,
+       },
++      [PANVK_QUEUE_FAMILY_COMPUTE] = {
++         .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
++         .queueCount = 1,
++         .timestampValidBits = 0,
++         .minImageTransferGranularity = {1, 1, 1},
++      },
+    };
+ 
+-   for (uint32_t family = 0; family < ARRAY_SIZE(qfamily_props); family++) {
+-      if (family == PANVK_QUEUE_FAMILY_BIND &&
+-          !physical_device->vk.supported_features.sparseBinding)
++   for (uint32_t idx = 0; idx < 2; idx++) {
++      const enum panvk_queue_family family =
++         panvk_queue_family_kind(arch, idx);
++
++      if (family == PANVK_QUEUE_FAMILY_COUNT ||
++          (family == PANVK_QUEUE_FAMILY_BIND &&
++           !physical_device->vk.supported_features.sparseBinding))
+          break;
+ 
+       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 9df62a57002..e62b760d2be 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -300,7 +300,8 @@ check_global_priority(const struct panvk_physical_device *phys_dev,
+       priority_info ? priority_info->globalPriority
+                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+ 
+-   switch (create_info->queueFamilyIndex) {
++   switch (panvk_queue_family_kind(arch, create_info->queueFamilyIndex)) {
++   case PANVK_QUEUE_FAMILY_COMPUTE:
+    case PANVK_QUEUE_FAMILY_GPU: {
+       enum pan_kmod_group_allow_priority_flags requested_prio =
+          global_priority_to_group_allow_priority_flag(priority);
+@@ -335,7 +336,8 @@ check_global_priority(const struct panvk_physical_device *phys_dev,
+ static VkResult
+ panvk_queue_check_status(struct vk_queue *queue)
+ {
+-   switch (queue->queue_family_index) {
++   switch (panvk_queue_family_kind(PAN_ARCH, queue->queue_family_index)) {
++   case PANVK_QUEUE_FAMILY_COMPUTE:
+    case PANVK_QUEUE_FAMILY_GPU:
+       return panvk_per_arch(gpu_queue_check_status)(queue);
+    case PANVK_QUEUE_FAMILY_BIND:
+@@ -381,7 +383,8 @@ panvk_queue_create(struct panvk_device *dev,
+                    uint32_t queue_idx,
+                    struct vk_queue **out_queue)
+ {
+-   switch (create_info->queueFamilyIndex) {
++   switch (panvk_queue_family_kind(PAN_ARCH, create_info->queueFamilyIndex)) {
++   case PANVK_QUEUE_FAMILY_COMPUTE:
+    case PANVK_QUEUE_FAMILY_GPU:
+       return panvk_per_arch(create_gpu_queue)(
+          dev, create_info, queue_idx, out_queue);
+@@ -395,7 +398,8 @@ panvk_queue_create(struct panvk_device *dev,
+ static void
+ panvk_queue_destroy(struct vk_queue *queue)
+ {
+-   switch (queue->queue_family_index) {
++   switch (panvk_queue_family_kind(PAN_ARCH, queue->queue_family_index)) {
++   case PANVK_QUEUE_FAMILY_COMPUTE:
+    case PANVK_QUEUE_FAMILY_GPU:
+       panvk_per_arch(destroy_gpu_queue)(queue);
+       break;

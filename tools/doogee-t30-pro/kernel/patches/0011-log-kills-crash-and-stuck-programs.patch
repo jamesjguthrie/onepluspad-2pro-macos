@@ -158,6 +158,3 @@ index 58594cc..cb41e61 100644
 +	}
 +	vm_map_deallocate(map);
 +}
--- 
-2.53.0
-

@@ -43,6 +43,3 @@ index 47491e8..9eb7efc 100644
  				if (cs_native4k_holes == 2 && hash[0] == 0 && cs_native4k_all_zero(hash, hashtype->cs_size) &&
  				    cs_native4k_all_zero(data, PAGE_SIZE)) {
  					printf("cs_native4k: hole %02x%02x%02x%02x 0x%llx\n", blob->csb_cdhash[0], blob->csb_cdhash[1],
--- 
-2.53.0
-

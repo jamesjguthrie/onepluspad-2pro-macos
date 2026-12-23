@@ -1,0 +1,120 @@
+SPDX-License-Identifier: APSL-2.0
+
+arm64: the EL0 timebase fast-trap also scales by any num/den (24 MHz over a 13 MHz counter)
+
+The fast-trap took only 1:1 and 5:4 and sent every other scale to the full exception path. The T30 Pro's
+counter runs at 13 MHz: droidvm-timebase-hz=24000000 scales it by 24/13. Such a scale is now computed as
+timebase_from_counter() does it, counter / den * num + counter % den * num / den (two udiv), for
+mach_absolute_time and mach_continuous_time alike. num and den are at most 0xffff, so the remainder's
+product cannot overflow. arm64_fasttrap_classify() reports the new mode as ARM64_FASTTRAP_SCALE_ANY.
+
+diff --git a/osfmk/arm64/arm64_timebase_fasttrap_policy.h b/osfmk/arm64/arm64_timebase_fasttrap_policy.h
+index c5c3dae..826f1c0 100644
+--- a/osfmk/arm64/arm64_timebase_fasttrap_policy.h
++++ b/osfmk/arm64/arm64_timebase_fasttrap_policy.h
+@@ -42,6 +42,7 @@ typedef enum {
+ 	ARM64_FASTTRAP_FALLBACK = 0,
+ 	ARM64_FASTTRAP_SCALE_1TO1 = 1,
+ 	ARM64_FASTTRAP_SCALE_5TO4 = 2,
++	ARM64_FASTTRAP_SCALE_ANY = 3,
+ } arm64_fasttrap_mode_t;
+ 
+ static inline bool
+@@ -95,10 +96,13 @@ arm64_fasttrap_classify(uint64_t esr_el1, int32_t w16, bool allow_conttime,
+ 	if (scale_num == scale_den) {
+ 		return ARM64_FASTTRAP_SCALE_1TO1;
+ 	}
++	if (scale_den == 0u) {
++		return ARM64_FASTTRAP_FALLBACK;
++	}
+ 	if (scale_num == 5u && scale_den == 4u) {
+ 		return ARM64_FASTTRAP_SCALE_5TO4;
+ 	}
+-	return ARM64_FASTTRAP_FALLBACK;
++	return ARM64_FASTTRAP_SCALE_ANY;
+ }
+ 
+ /*
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index d15e91e..fdd7e11 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -1063,6 +1063,24 @@ el0_serror_vector_64_long:
+ 	b		fleh_dispatch64
+ 
+ #if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM && !HAS_MTE && !HAS_ARM_FEAT_SME && !SOP_DEBUG && !HAS_APPLE_GENERIC_TIMER
++	/*
++	 * x0 = x0 / den * num + x0 % den * num / den, as timebase_from_counter(); num and den are at most 0xffff
++	 * (pe_identify_machine.c), so the remainder's product cannot overflow. Uses x3 and x4, keeps x5 and x6.
++	 */
++.macro TIMEBASE_SCALE_ANY
++	stp		x5, x6, [sp, #-16]!
++	adrp	x5, EXT(ml_timebase_scale_num)@page
++	ldr		w5, [x5, EXT(ml_timebase_scale_num)@pageoff]
++	adrp	x6, EXT(ml_timebase_scale_den)@page
++	ldr		w6, [x6, EXT(ml_timebase_scale_den)@pageoff]
++	udiv	x3, x0, x6							// counter / den
++	msub	x4, x3, x6, x0						// counter % den
++	mul		x4, x4, x5
++	udiv	x4, x4, x6							// counter % den * num / den
++	madd	x0, x3, x5, x4
++	ldp		x5, x6, [sp], #16
++.endmacro
++
+ 	/*
+ 	 * Out-of-line EL0 timebase fast-trap handler.
+ 	 * Preserves x1..x30, SP_EL0, NEON, SPSR_EL1, ELR_EL1, and SCTLR_EL1;
+@@ -1117,18 +1135,25 @@ Lel0_fast_timebase_kdebug_ok:
+ 	ldr		w1, [x2, CPU_PENDING_AST]
+ 	cbnz	w1, Lel0_fast_timebase_fallback
+ 
+-	/* Accept 1:1 (num == den) or exact 5:4 (24 MHz over 19.2 MHz); else fallback. */
++	/*
++	 * 1:1 (num == den), exact 5:4 (24 MHz over 19.2 MHz) by shift-add, any other num/den by division as
++	 * timebase_from_counter() (T30 Pro: 24 MHz over its 13 MHz counter, 24/13).
++	 */
+ 	adrp	x1, EXT(ml_timebase_scale_num)@page
+ 	ldr		w3, [x1, EXT(ml_timebase_scale_num)@pageoff]
+ 	adrp	x1, EXT(ml_timebase_scale_den)@page
+ 	ldr		w4, [x1, EXT(ml_timebase_scale_den)@pageoff]
+ 	cmp		w3, w4
+ 	b.eq	Lel0_fast_timebase_scale_1to1
++	cbz		w4, Lel0_fast_timebase_fallback
+ 	cmp		w3, #5
+ 	ccmp	w4, #4, #0, eq
+-	b.ne	Lel0_fast_timebase_fallback
++	b.ne	Lel0_fast_timebase_scale_any
+ 	mov		w3, #1								// 5/4 scale mode
+ 	b		Lel0_fast_timebase_read
++Lel0_fast_timebase_scale_any:
++	mov		w3, #2								// num/den scale mode
++	b		Lel0_fast_timebase_read
+ Lel0_fast_timebase_scale_1to1:
+ 	mov		w3, #0								// 1/1 scale mode
+ 
+@@ -1146,7 +1171,12 @@ Lel0_fast_timebase_read:
+ 	cmp		x1, x4
+ 	b.ne	1b
+ 	cbz		w3, 2f
++	cmp		w3, #1
++	b.ne	3f
+ 	add		x0, x0, x0, lsr #2					// exact 5/4 for all uint64_t
++	b		2f
++3:
++	TIMEBASE_SCALE_ANY
+ 2:
+ 	add		x0, x0, x1
+ 	ldp		x3, x4, [sp, #16]
+@@ -1174,7 +1204,12 @@ Lel0_fast_conttime_read:
+ 	cmp		x6, x4
+ 	b.ne	1b
+ 	cbz		w3, 3f
++	cmp		w3, #1
++	b.ne	4f
+ 	add		x0, x0, x0, lsr #2
++	b		3f
++4:
++	TIMEBASE_SCALE_ANY
+ 3:
+ 	add		x0, x0, x1
+ 	add		x0, x0, x6

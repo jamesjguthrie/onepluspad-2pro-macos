@@ -1,0 +1,149 @@
+SPDX-License-Identifier: MIT
+
+panvk/jm: v9 VK_KHR_draw_indirect_count
+
+vkCmdDraw[Indexed]IndirectCount on v9 records maxDrawCount indirect draws
+(at most maxDrawIndirectCount, 65535), each with its index as gl_DrawID,
+as the multiDrawIndirect loop does. The v9 indirect draw helper now also
+takes the count buffer and the draw's index: a draw from the count on
+becomes a NULL job, like an empty one.
+
+diff --git a/src/panfrost/libpan/draw_helper.cl b/src/panfrost/libpan/draw_helper.cl
+index fb8c56f464c..4ab6ed401d8 100644
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -645,11 +645,15 @@ panlib_draw_indirect_v9(constant uint32_t *cmd, uint32_t index_size,
+                         global uint32_t *base_instance_sysval,
+                         global struct mali_attribute_packed *attribs,
+                         uint32_t attribs_moving,
+-                        constant uint32_t *attrib_info)
++                        constant uint32_t *attrib_info,
++                        constant uint32_t *draw_count, uint32_t draw_index)
+ {
++   /* vkCmdDraw*IndirectCount (draw_count not NULL): a draw from the count on
++    * is empty. */
++   const bool past_count = draw_count != NULL && draw_index >= *draw_count;
+    const bool indexed = index_size != 0;
+-   const uint32_t count = cmd[0];
+-   const uint32_t instance_count = cmd[1];
++   const uint32_t count = past_count ? 0 : cmd[0];
++   const uint32_t instance_count = past_count ? 0 : cmd[1];
+    const uint32_t first = cmd[2];
+    const int32_t vertex_offset = indexed ? (int32_t)cmd[3] : (int32_t)first;
+    const uint32_t first_instance = indexed ? cmd[4] : cmd[3];
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index c31bd466387..042d21e646e 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -2637,6 +2637,8 @@ v9_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+             .attribs = cmdbuf->state.gfx.vs.desc.driver_set.dev_addr,
+             .attribs_moving = moving_attribs,
+             .attrib_info = info.gpu,
++            .draw_count = draw->info.indirect.count_buffer_dev_addr,
++            .draw_index = draw->info.draw_id,
+          };
+ 
+          /* The helper writes the job: no prefetch of it before. */
+@@ -2833,6 +2835,80 @@ panvk_per_arch(CmdDrawMultiIndexedEXT)(VkCommandBuffer commandBuffer,
+ }
+ #endif
+ 
++#if PAN_ARCH == 9
++/* VK_KHR_draw_indirect_count: maxDrawCount indirect draws, each with its index
++ * as gl_DrawID; the helper turns the ones from the count on into NULL jobs.
++ * The count may not be above maxDrawIndirectCount, so no draw past that runs.
++ */
++static void
++v9_draw_indirect_count(struct panvk_cmd_buffer *cmdbuf, bool indexed,
++                       uint64_t cmd_addr, uint64_t count_addr,
++                       uint32_t max_draw_count, uint32_t stride)
++{
++   max_draw_count = MIN2(max_draw_count, UINT16_MAX);
++
++   for (uint32_t i = 0; i < max_draw_count; i++) {
++      struct panvk_draw_data draw = {
++         .info = {
++            .indirect.buffer_dev_addr = cmd_addr + (uint64_t)i * stride,
++            .indirect.count_buffer_dev_addr = count_addr,
++            .indirect.draw_count = 1,
++            .indirect.stride = stride,
++            .prim = panvk_get_client_prim(cmdbuf),
++            .draw_id = i,
++         },
++      };
++
++      if (indexed) {
++         const __typeof__(draw.info.index) index =
++            panvk_draw_info_index(cmdbuf, 0);
++
++         draw.info.index = index;
++      }
++
++      v9_cmd_draw(cmdbuf, &draw);
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer,
++                                     VkBuffer _buffer, VkDeviceSize offset,
++                                     VkBuffer countBuffer,
++                                     VkDeviceSize countBufferOffset,
++                                     uint32_t maxDrawCount, uint32_t stride)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
++   VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
++
++   v9_draw_indirect_count(cmdbuf, false, panvk_buffer_gpu_ptr(buffer, offset),
++                          panvk_buffer_gpu_ptr(count_buffer, countBufferOffset),
++                          maxDrawCount, stride);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
++                                            VkBuffer _buffer,
++                                            VkDeviceSize offset,
++                                            VkBuffer countBuffer,
++                                            VkDeviceSize countBufferOffset,
++                                            uint32_t maxDrawCount,
++                                            uint32_t stride)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
++   VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
++
++   /* As vkCmdDrawIndexedIndirect: no index buffer, no index to draw. */
++   if (cmdbuf->state.gfx.ib.size == 0)
++      return;
++
++   v9_draw_indirect_count(cmdbuf, true, panvk_buffer_gpu_ptr(buffer, offset),
++                          panvk_buffer_gpu_ptr(count_buffer, countBufferOffset),
++                          maxDrawCount, stride);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                                 VkDeviceSize offset, uint32_t drawCount,
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 242208747d2..a33d91edde9 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -61,7 +61,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .KHR_depth_clamp_zero_one = true,
+       .KHR_depth_stencil_resolve = true,
+       .KHR_device_group = true,
+-      .KHR_draw_indirect_count = PAN_ARCH >= 10,
++      .KHR_draw_indirect_count = PAN_ARCH >= 9,
+       .KHR_driver_properties = true,
+       .KHR_dynamic_rendering = true,
+       .KHR_dynamic_rendering_local_read = true,
+@@ -397,7 +397,7 @@ panvk_per_arch(get_physical_device_features)(
+ 
+       /* Vulkan 1.2 */
+       .samplerMirrorClampToEdge = true,
+-      .drawIndirectCount = PAN_ARCH >= 10,
++      .drawIndirectCount = PAN_ARCH >= 9,
+       .storageBuffer8BitAccess = true,
+       .uniformAndStorageBuffer8BitAccess = true,
+       .storagePushConstant8 = true,

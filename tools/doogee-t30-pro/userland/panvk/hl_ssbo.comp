@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#version 450
+/* 16 neighbouring words, loaded one by one through a byte offset as the translator does: may be merged */
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { uint v[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+layout(push_constant) uniform P { float one, zero, inf, ninf; uint base; };
+void main() {
+   uint t0 = v[(base + 0u) >> 2u]; uint t1 = v[(base + 4u) >> 2u]; uint t2 = v[(base + 8u) >> 2u]; uint t3 = v[(base + 12u) >> 2u]; uint t4 = v[(base + 16u) >> 2u]; uint t5 = v[(base + 20u) >> 2u]; uint t6 = v[(base + 24u) >> 2u]; uint t7 = v[(base + 28u) >> 2u]; uint t8 = v[(base + 32u) >> 2u]; uint t9 = v[(base + 36u) >> 2u]; uint t10 = v[(base + 40u) >> 2u]; uint t11 = v[(base + 44u) >> 2u]; uint t12 = v[(base + 48u) >> 2u]; uint t13 = v[(base + 52u) >> 2u]; uint t14 = v[(base + 56u) >> 2u]; uint t15 = v[(base + 60u) >> 2u];
+   uint z = (t0 ^ t1 ^ t2 ^ t3 ^ t4 ^ t5 ^ t6 ^ t7 ^ t8 ^ t9 ^ t10 ^ t11 ^ t12 ^ t13 ^ t14 ^ t15) & floatBitsToUint(zero);     /* 0, and keeps the loads together */
+   o[0] = t0 ^ 0x5a5a0000u ^ z; o[1] = t1 ^ 0x5a5a0000u ^ z; o[2] = t2 ^ 0x5a5a0000u ^ z; o[3] = t3 ^ 0x5a5a0000u ^ z; o[4] = t4 ^ 0x5a5a0000u ^ z; o[5] = t5 ^ 0x5a5a0000u ^ z; o[6] = t6 ^ 0x5a5a0000u ^ z; o[7] = t7 ^ 0x5a5a0000u ^ z; o[8] = t8 ^ 0x5a5a0000u ^ z; o[9] = t9 ^ 0x5a5a0000u ^ z; o[10] = t10 ^ 0x5a5a0000u ^ z; o[11] = t11 ^ 0x5a5a0000u ^ z; o[12] = t12 ^ 0x5a5a0000u ^ z; o[13] = t13 ^ 0x5a5a0000u ^ z; o[14] = t14 ^ 0x5a5a0000u ^ z; o[15] = t15 ^ 0x5a5a0000u ^ z;
+}

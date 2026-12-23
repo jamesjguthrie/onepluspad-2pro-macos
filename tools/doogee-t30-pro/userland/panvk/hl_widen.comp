@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#version 450
+/* every use of the two halves takes a 16-bit source: the compiler may fold the conversion into each instruction */
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer In { uint v[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { uint o[]; };
+layout(push_constant) uniform P { float one, zero, inf, ninf; uint base; };
+void main() {
+   uint i = gl_GlobalInvocationID.x;
+   precise vec2 h = unpackHalf2x16(v[i]);
+   precise float r0 = h.x * one, r1 = h.y + zero, r2 = min(h.x, inf), r3 = max(h.y, ninf), r5 = fma(h.x, one, h.y), r6 = -abs(h.y) * one;
+   uint c = (h.x < zero ? 1u : 0u) | (h.y >= one ? 2u : 0u) | (h.x == h.y ? 4u : 0u);
+   o[i * 8 + 0] = floatBitsToUint(r0); o[i * 8 + 1] = floatBitsToUint(r1); o[i * 8 + 2] = floatBitsToUint(r2); o[i * 8 + 3] = floatBitsToUint(r3);
+   o[i * 8 + 4] = c; o[i * 8 + 5] = floatBitsToUint(r5); o[i * 8 + 6] = floatBitsToUint(r6); o[i * 8 + 7] = floatBitsToUint(floor(h.x));
+}

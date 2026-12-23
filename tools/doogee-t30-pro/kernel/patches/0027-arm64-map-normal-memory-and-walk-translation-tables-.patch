@@ -64,6 +64,3 @@ index 8492d15..2572bc2 100644
  #define SH_INNER_MEMORY 0x3 /* Normal memory Inner shareable - Outer non shareable */
  
  #if HAS_MTE
--- 
-2.53.0
-

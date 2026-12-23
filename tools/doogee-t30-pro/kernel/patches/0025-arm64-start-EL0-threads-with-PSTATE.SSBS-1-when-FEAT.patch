@@ -60,6 +60,3 @@ index c615764..324c74b 100644
  
  	if (curth != thread) {
  		thread_unlock(thread);
--- 
-2.53.0
-

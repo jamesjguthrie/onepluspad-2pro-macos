@@ -1,0 +1,21 @@
+SPDX-License-Identifier: MIT
+
+panvk: shaderFloat16 on v9 too
+
+bcff33ff93b turned shaderFloat16 off before v10 for failures on Bifrost
+(G52, v7), when PanVK did not run on v9 yet. Valhall v9 has the same
+fp16 ALU as v10; offer it there and keep it off on v6/v7.
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index a33d91edde9..ecfaf5d2685 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -403,7 +403,7 @@ panvk_per_arch(get_physical_device_features)(
+       .storagePushConstant8 = true,
+       .shaderBufferInt64Atomics = PAN_ARCH >= 9,
+       .shaderSharedInt64Atomics = PAN_ARCH >= 9,
+-      .shaderFloat16 = PAN_ARCH >= 10,
++      .shaderFloat16 = PAN_ARCH >= 9,
+       .shaderInt8 = true,
+       /* In theory, update-after-bind is supported on bifrost, but the
+        * descriptor limits would be too low for the descriptorIndexing feature.

@@ -33,6 +33,3 @@ index e91548b..891abed 100644
  		DTRACE_VM2(vm_stats_bad_count,
  		    uint, *count,
  		    uint, HOST_VM_INFO64_COUNT);
--- 
-2.53.0
-

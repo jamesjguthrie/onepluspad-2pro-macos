@@ -161,6 +161,3 @@ index b30431b..c7c4c80 100644
  		case PMAP_REWRITE_DONE:
  			if (virt_arm64e_compat_log) {
  				printf("arm64e-compat: %s[%d] pc 0x%llx %08x -> %08x\n", proc_best_name(current_proc()),
--- 
-2.53.0
-

@@ -1,0 +1,86 @@
+SPDX-License-Identifier: MIT
+
+panfrost/kmod: no perf counter sessions on Darwin (no eventfd/timerfd; T30Mali has no perfcnt)
+
+pan_kmod_perf_create() returns NULL for a backend without perf_create, as
+pan_perf already expects of a failed session.
+
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 138a210b917..efddfe771fe 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -1019,6 +1019,10 @@ pan_kmod_timestamp_cycles_to_ns(const struct pan_kmod_dev *dev,
+ static inline struct pan_kmod_perf_session *
+ pan_kmod_perf_create(struct pan_kmod_dev *dev)
+ {
++   /* Not every backend has perf counter sessions (t30drm on Darwin). */
++   if (!dev->ops->perf_create)
++      return NULL;
++
+    return dev->ops->perf_create(dev);
+ }
+ 
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index a453f134557..2b3183056fd 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -9,8 +9,13 @@
+ #include <pthread.h>
+ #include <string.h>
+ #include <xf86drm.h>
++#ifndef __APPLE__
++/* Perf counter sessions; not on Darwin (no eventfd/timerfd, and T30Mali has
++ * no perfcnt interface). */
++#define PANFROST_KMOD_PERF 1
+ #include <sys/eventfd.h>
+ #include <sys/timerfd.h>
++#endif
+ 
+ #include "util/hash_table.h"
+ #include "util/macros.h"
+@@ -62,6 +67,7 @@ struct panfrost_kmod_bo {
+    uint64_t offset;
+ };
+ 
++#ifdef PANFROST_KMOD_PERF
+ enum panfrost_kmod_perf_session_state {
+    PANFROST_KMOD_PERF_SESSION_STOPPED,
+    PANFROST_KMOD_PERF_SESSION_STARTING,
+@@ -88,6 +94,7 @@ struct panfrost_kmod_perf_session {
+    struct pan_kmod_perf_consolidated_sample consolidated_sample;
+    struct pan_kmod_perf_dumped_sample dumped_sample;
+ };
++#endif /* PANFROST_KMOD_PERF */
+ 
+ /* Abstraction over the raw drm_panfrost_get_param ioctl for fetching
+  * information about devices.
+@@ -789,6 +796,7 @@ panfrost_kmod_bo_label(struct pan_kmod_dev *dev, struct pan_kmod_bo *bo, const c
+       mesa_loge("DRM_IOCTL_PANFROST_SET_LABEL_BO failed (err=%d)", errno);
+ }
+ 
++#ifdef PANFROST_KMOD_PERF
+ static uint32_t
+ panfrost_kmod_perf_hw_sample_size(struct pan_kmod_dev *dev)
+ {
+@@ -1103,6 +1111,7 @@ panfrost_kmod_perf_dump(struct pan_kmod_perf_session *session,
+                                      &panfrost_session->dumped_sample);
+    pthread_mutex_unlock(&panfrost_session->lock);
+ }
++#endif /* PANFROST_KMOD_PERF */
+ 
+ #ifdef __APPLE__
+ /* T30Mali counts the failed chains and MMU faults of each connection (one VM
+@@ -1137,11 +1146,13 @@ const struct pan_kmod_ops panfrost_kmod_ops = {
+ #endif
+    .query_timestamp = panfrost_kmod_query_timestamp,
+    .bo_set_label = panfrost_kmod_bo_label,
++#ifdef PANFROST_KMOD_PERF
+    .perf_create = panfrost_kmod_perf_create,
+    .perf_destroy = panfrost_kmod_perf_destroy,
+    .perf_enable = panfrost_kmod_perf_enable,
+    .perf_disable = panfrost_kmod_perf_disable,
+    .perf_dump = panfrost_kmod_perf_dump,
++#endif
+ };
+ 
+ 

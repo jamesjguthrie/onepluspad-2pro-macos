@@ -28,6 +28,3 @@ index 8318eaf..f77a22c 100644
  	/*
  	 * The parameter list of audit_syscall_exit() was augmented to
  	 * take the Darwin syscall number as the first parameter,
--- 
-2.53.0
-

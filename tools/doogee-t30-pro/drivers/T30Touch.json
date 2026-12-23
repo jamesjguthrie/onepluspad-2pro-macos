@@ -30,6 +30,10 @@
         {
           "DeviceUsagePage": 13,
           "DeviceUsage": 4
+        },
+        {
+          "DeviceUsagePage": 1,
+          "DeviceUsage": 2
         }
       ],
       "IOProbeScore": 200

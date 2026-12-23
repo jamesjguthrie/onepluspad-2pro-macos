@@ -127,6 +127,3 @@ index 7a009e4..3432096 100644
  
  	if (recordTime) {
  		clock_get_uptime(&endTime);
--- 
-2.53.0
-

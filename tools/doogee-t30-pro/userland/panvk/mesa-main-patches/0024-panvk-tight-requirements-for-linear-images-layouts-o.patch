@@ -1,0 +1,86 @@
+SPDX-License-Identifier: MIT
+
+panvk: tight requirements for linear images, layouts of memory planes 1 and 2
+
+A linear image needs 64 byte alignment and nothing past its last row; asking
+for 4096 of both kept images from being bound over the texels of a buffer.
+vkGetImageSubresourceLayout answered plane 0 for VK_IMAGE_ASPECT_MEMORY_PLANE_1
+and _2, the aspects a DRM format modifier image takes.
+
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 58256023af7..54c11567ef8 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -1071,6 +1071,25 @@ append_ms_to_ss_memory_reqs(VkMemoryRequirements2 *pMemoryRequirements,
+    assert(pMemoryRequirements->memoryRequirements.memoryTypeBits != 0);
+ }
+ 
++/* A linear image needs no more than its surfaces do: 64 bytes for textures,
++ * storage images and render targets, and nothing after its last row. Keep to
++ * that, so images can be bound over the texels of a buffer.
++ */
++static bool
++panvk_image_has_tight_reqs(const struct panvk_image *image)
++{
++   return image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR &&
++          !(image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR);
++}
++
++static uint64_t
++panvk_image_plane_tight_size(const struct panvk_image *image, unsigned plane)
++{
++   const struct pan_image_layout *layout = &image->planes[plane].plane.layout;
++   return MIN2(layout->data_size_B,
++               layout->array_stride_B * (uint64_t)image->vk.array_layers);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_GetImageMemoryRequirements2(VkDevice device,
+                                   const VkImageMemoryRequirementsInfo2 *pInfo,
+@@ -1087,16 +1106,29 @@ panvk_GetImageMemoryRequirements2(VkDevice device,
+    const uint64_t alignment =
+       image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR
+          ? panvk_image_get_sparse_binding_granularity(image)
+-         : 4096;
++         : (panvk_image_has_tight_reqs(image) ? 64 : 4096);
+    const VkImagePlaneMemoryRequirementsInfo *plane_info =
+       vk_find_struct_const(pInfo->pNext, IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO);
+    const bool disjoint = is_disjoint(image);
+    const VkImageAspectFlags aspects =
+       plane_info ? plane_info->planeAspect : image->vk.aspects;
+    uint8_t plane = panvk_plane_index(image, aspects);
+-   const uint64_t size_non_sparse =
++   uint64_t size_non_sparse =
+       disjoint ? image->planes[plane].plane.layout.data_size_B :
+       panvk_image_get_total_size(image);
++   if (panvk_image_has_tight_reqs(image)) {
++      if (disjoint) {
++         size_non_sparse = panvk_image_plane_tight_size(image, plane);
++      } else {
++         size_non_sparse = 0;
++         for (uint8_t p = 0; p < image->plane_count; p++) {
++            const uint64_t end =
++               image->planes[p].plane.layout.slices[0].offset_B +
++               panvk_image_plane_tight_size(image, p);
++            size_non_sparse = MAX2(size_non_sparse, end);
++         }
++      }
++   }
+    const uint64_t size =
+       image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR
+          ? align64(size_non_sparse, alignment)
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index cbf8f409b5a..cd8c1e78952 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -79,8 +79,10 @@ panvk_plane_index(const struct panvk_image *image,
+    default:
+       return 0;
+    case VK_IMAGE_ASPECT_PLANE_1_BIT:
++   case VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT:
+       return 1;
+    case VK_IMAGE_ASPECT_PLANE_2_BIT:
++   case VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT:
+       return 2;
+    case VK_IMAGE_ASPECT_STENCIL_BIT:
+       assert(image->plane_count > 0);

@@ -61,6 +61,60 @@
 // enter / returned / process signature accepted" scrolling over the desktop). It has no switch; it clears `fb` itself when it
 // hands over early in boot. At WindowServer's first frame we clear it the same way: boot_progress_active() is
 // `adrp xN, fb@PAGE; ldr xN, [xN, fb@PAGEOFF]; ...`, which gives fb's address. Nothing is written unless both instructions match.
+// T30: the bootloader's "Orange State" warning is a layer of the display overlay engine above our framebuffer (loader/loader.c
+// ovl_off turns it off first). Here each overlay's layers are logged and the same rule is applied again: with some layer of either
+// overlay showing the framebuffer (its address anywhere inside it: the bootloader scans out flipped, the address is the buffer's
+// last byte), every other layer that is on with an address in RAM is turned off.
+static void t30OverlayCheck(uint64_t framebuffer, uint64_t bytes)
+{
+    static const uint64_t bases[2] = {0x14005000ull, 0x14006000ull};
+    IOMemoryMap *maps[2] = {};
+    volatile uint32_t *regs[2] = {};
+    const auto inFb = [&](uint32_t a) { return a >= uint32_t(framebuffer) && uint64_t(a) < framebuffer + bytes; };
+    bool shows = false;
+    for (unsigned b = 0; b < 2; b++) {
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(bases[b], 0x1000, kIODirectionInOut);
+        maps[b] = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        OSSafeReleaseNULL(md);
+        if (!maps[b]) { erhai_log::logf("NativeGopDisplay: ", "overlay %#llx not mapped\n", bases[b]); continue; }
+        volatile uint32_t *r = regs[b] = reinterpret_cast<volatile uint32_t *>(maps[b]->getVirtualAddress());
+        const uint32_t src = r[0x2c / 4], ext = r[0x324 / 4];
+        erhai_log::logf("NativeGopDisplay: ", "overlay %#llx EN %#x SRC_CON %#x EXT_CON %#x ROI %#x\n", bases[b], r[0xc / 4], src, ext, r[0x20 / 4]);
+        for (unsigned n = 0; n < 4; n++) {
+            const uint32_t a = r[(0xf40 + 0x20 * n) / 4];
+            erhai_log::logf("NativeGopDisplay: ", "overlay %#llx L%u %s CON %#x SIZE %#x OFFSET %#x PITCH %#x ADDR %#x%s\n", bases[b], n, (src >> n & 1) ? "on " : "off",
+                   r[(0x30 + 0x20 * n) / 4], r[(0x38 + 0x20 * n) / 4], r[(0x3c + 0x20 * n) / 4], r[(0x44 + 0x20 * n) / 4], a,
+                   inFb(a) ? " (framebuffer)" : "");
+            if ((src >> n & 1) && inFb(a)) shows = true;
+        }
+        for (unsigned n = 0; n < 3; n++) {
+            const uint32_t a = r[(0xfb0 + 4 * n) / 4];
+            erhai_log::logf("NativeGopDisplay: ", "overlay %#llx E%u %s CON %#x ADDR %#x%s\n", bases[b], n, (ext >> n & 1) ? "on " : "off", r[(0x330 + 0x20 * n) / 4], a,
+                   inFb(a) ? " (framebuffer)" : "");
+            if ((ext >> n & 1) && inFb(a)) shows = true;
+        }
+    }
+    for (unsigned b = 0; b < 2 && shows; b++) {
+        volatile uint32_t *r = regs[b];
+        if (!r) continue;
+        const uint32_t src = r[0x2c / 4], ext = r[0x324 / 4];
+        uint32_t s = src, e = ext;
+        for (unsigned n = 0; n < 4; n++) {
+            const uint32_t a = r[(0xf40 + 0x20 * n) / 4];
+            if ((src >> n & 1) && !inFb(a) && a >= 0x40000000u) s &= ~(1u << n);
+        }
+        for (unsigned n = 0; n < 3; n++) {
+            const uint32_t a = r[(0xfb0 + 4 * n) / 4];
+            if ((ext >> n & 1) && !inFb(a) && a >= 0x40000000u) e &= ~(1u << n);
+        }
+        if (s != src) r[0x2c / 4] = s;
+        if (e != ext) r[0x324 / 4] = e;
+        if (s != src || e != ext)
+            erhai_log::logf("NativeGopDisplay: ", "overlay %#llx: other layers turned off (SRC_CON %#x -> %#x, EXT_CON %#x -> %#x)\n", bases[b], src, s, ext, e);
+    }
+    if (!shows) erhai_log::logf("NativeGopDisplay: ", "overlays: no layer shows the framebuffer; nothing turned off\n");
+    for (IOMemoryMap *m : maps) OSSafeReleaseNULL(m);
+}
 extern "C" __attribute__((weak)) int boot_progress_active(void);
 static void t30ReleaseScreenTrace()
 {
@@ -87,6 +141,7 @@ static void t30ReleaseScreenTrace()
 #include "GopShot.h"
 #include "GopShotDiagnostics.h"
 #include "CopyRows.h"
+#include "T30Rotate.h"
 #include "DisplayHold.h"
 #include "FrameTrace.h"                       // the frame timeline ring (machdep.erhai_trace_display_on, off by default)
 
@@ -409,6 +464,27 @@ private:
     bool overlayOf(IOSurface *, int32_t x, int32_t y, gopcompose::Overlay *);
     bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &, const Rect &onPanel, bool *copied);
     void auditDamage(const gopcompose::Plan &, const gopcompose::RowSource &base, bool cached, const Rect &cursorNow);
+    // T30 port: the flash watch (boot-arg native-gop-display-flash=1, default 0: nothing of it runs). After each new frame kFlashPoints
+    // points of the panel: a frame of nearly one colour (flat), one most of whose points changed (jump), and one unlike the frames on
+    // both sides of it, which are alike (blip) are logged with their fences; the surface of a flat or jumping one is read again
+    // 20, 40 and 80 ms later: a change means it was copied before the GPU had drawn it, none that it was drawn like that.
+    static constexpr unsigned kFlashCols = 40, kFlashRows = 25, kFlashPoints = kFlashCols * kFlashRows;
+    struct FlashFrame { uint64_t content; uint32_t fence, mean, flat, surface; };
+    uint32_t fFlashWatch = 0, fFlashLogs = 0, fFlashChanged = 0, fFlatRun = 0;
+    uint64_t fFlatSince = 0;
+    uint32_t *fFlashGrid = nullptr;   // three frames' points
+    uint64_t fFlashFrames = 0, fFlashFlat = 0, fFlashJumps = 0, fFlashBlips = 0, fFlashLate = 0;
+    FlashFrame fFlashLast[3] = {};
+    void watchFlash(const Job &job, const gopcompose::RowSource &base, bool cached);
+    // The display hardware's own error bits, looked at once a frame: the panel shows the overlay's background when its read engine
+    // runs dry. MT6789 (device tree; bits as in Linux's mtk_disp_rdma.c and MediaTek's mtk_dsi.c / mtk_disp_ovl.c): disp_rdma0
+    // INT_STATUS 0x4 bit 4 FIFO underflow, bit 3 frame ended early; dsi0 INTSTA 0xc bit 12 buffer underrun; disp_ovl0_2l INTSTA 0x8
+    // bit 2 frame underrun, bits 5-12 layer FIFOs. native-gop-display-flash=2 also acknowledges a bit that is set, as those drivers'
+    // interrupt handlers do (zero written to it), so that the next one is seen; =1 only reads.
+    volatile uint32_t *fHwRdma = nullptr, *fHwDsi = nullptr, *fHwOvl = nullptr;
+    uint32_t fHwLogs = 0;
+    uint64_t fHwRdmaErrors = 0, fHwDsiErrors = 0, fHwOvlErrors = 0, fFlashPanel = 0;
+    void watchDisplayHardware();
     void queueRefresh(const Job &);
     static void retainJob(const Job &);
     static void releaseJob(const Job &);
@@ -429,6 +505,15 @@ private:
     uint64_t fVideoPhys;
     IOMemoryMap *fScanoutMap;
     uint8_t *fScanout;
+    // T30 port, t30-rotate=90|270: the panel is portrait (1600x2560) in a landscape tablet. The driver then works on a landscape
+    // buffer in memory (fScanout = fShadow, fVideo its geometry) as if the panel were landscape, and each copy band is turned into
+    // the real framebuffer (fPortrait, fPanelW x fPanelH, fPanelRowBytes) at its end. 90: the picture's top on the panel's right edge.
+    IOBufferMemoryDescriptor *fShadow = nullptr;
+    uint8_t *fPortrait = nullptr;
+    uint64_t fPanelRowBytes = 0;
+    uint32_t fPanelW = 0, fPanelH = 0, fRotate = 0;
+    uint32_t fRotateTiled = 1;   // t30-rotate-tiled=0: the old pixel-at-a-time turn (T30Rotate.h: 16x16 tiles, 64-byte row runs)
+    void rotateRect(int32_t x0, int32_t x1, int32_t y0, int32_t y1);
     bool fShotEnabled, fShotRegistered, fShotDiagnostics;
     uint64_t fShotEpoch;   // odd during a copy-thread presentation, even when idle
     gopshot::BusyCounts fShotBusy;
@@ -962,6 +1047,7 @@ bool NativeGopDisplay::start(IOService *provider)
     if (fDamageFullS > 3600)
         fDamageFullS = 10;
     fAuditState = 0x9e3779b9u;
+    PE_parse_boot_argn("native-gop-display-flash", &fFlashWatch, sizeof(fFlashWatch));
     unsigned vbl = fDamageMode ? 2 : 1;
     PE_parse_boot_argn("native-gop-display-vbl", &vbl, sizeof(vbl));
     fVblDarkStop = vbl != 0;
@@ -1067,6 +1153,34 @@ bool NativeGopDisplay::start(IOService *provider)
     }
     fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
     GOPLOG("framebuffer mapped write-combined at %p (%lu bytes)\n", fScanout, fVideo.v_rowBytes * fVideo.v_height);
+    t30OverlayCheck(fVideoPhys, fVideo.v_rowBytes * fVideo.v_height);
+    uint32_t rotate = 0;
+    if (PE_parse_boot_argn("t30-rotate", &rotate, sizeof(rotate)) && (rotate == 90 || rotate == 270)) {
+        const uint64_t width = fVideo.v_height, height = fVideo.v_width, row = width * 4;
+        fShadow = IOBufferMemoryDescriptor::withCapacity(row * height, kIODirectionInOut);
+        if (fShadow) {
+            fShadow->setLength(row * height);
+            memset(fShadow->getBytesNoCopy(), 0, row * height);
+            fPortrait = fScanout;
+            fPanelRowBytes = fVideo.v_rowBytes;
+            fPanelW = uint32_t(fVideo.v_width);
+            fPanelH = uint32_t(fVideo.v_height);
+            fRotate = rotate;
+            PE_parse_boot_argn("t30-rotate-tiled", &fRotateTiled, sizeof(fRotateTiled));
+            fScanout = static_cast<uint8_t *>(fShadow->getBytesNoCopy());
+            fVideo.v_width = width;
+            fVideo.v_height = height;
+            fVideo.v_rowBytes = row;
+            const uint32_t mm = fWidthMM;
+            fWidthMM = fHeightMM;
+            fHeightMM = mm;
+            fFlipMode = false;
+            GOPLOG("t30-rotate=%u: macOS gets a %llux%llu display (%ux%u mm); each copy is turned onto the %ux%u panel (%s)\n", rotate,
+                   width, height, fWidthMM, fHeightMM, fPanelW, fPanelH, fRotateTiled ? "16x16 tiles" : "pixel by pixel");
+        } else {
+            GOPLOG("t30-rotate=%u: no memory for the landscape buffer; not rotated\n", rotate);
+        }
+    }
     // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
     // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
     // 2026-11-12), a graphics boot's is cleared to black; native-gop-display-fill=0xRRGGBB paints a colour, -bars=1 the colour bars.
@@ -1197,6 +1311,8 @@ void NativeGopDisplay::stop(IOService *provider)
     }
     OSSafeReleaseNULL(fScanoutMap);
     fScanout = nullptr;
+    fPortrait = nullptr;
+    OSSafeReleaseNULL(fShadow);
     OSSafeReleaseNULL(fGpu);
     OSSafeReleaseNULL(fGpuFenceSymbol);
     OSSafeReleaseNULL(fGpuHoldSymbol);
@@ -2820,10 +2936,17 @@ IOService *NativeGopDisplay::ensureGpu()
     nanoseconds_to_absolutetime(1000000000ull, &second);
     if (!__atomic_compare_exchange_n(&fGpuLookupNext, &next, now + second, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return nullptr;
-    OSDictionary *match = IOService::serviceMatching("Sm8750Gpu");
-    IOService *gpu = match ? IOService::copyMatchingService(match) : nullptr;
-    if (match)
-        match->release();
+    // T30: T30Mali answers the same fence calls (its callPlatformFunction), so it is looked for after upstream's Sm8750Gpu.
+    IOService *gpu = nullptr;
+    static const char *const kGpuClasses[] = {"Sm8750Gpu", "T30Mali"};
+    for (const char *cls : kGpuClasses) {
+        OSDictionary *match = IOService::serviceMatching(cls);
+        gpu = match ? IOService::copyMatchingService(match) : nullptr;
+        if (match)
+            match->release();
+        if (gpu)
+            break;
+    }
     if (!gpu)
         return nullptr;
     if (!__atomic_compare_exchange_n(&fGpu, &found, gpu, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -3469,6 +3592,12 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
         result->writeNs += ns;
         mark = now;
     }
+    if (fPortrait && !r.empty()) {   // t30-rotate: this band onto the portrait panel (bands are disjoint rows here, columns there)
+        rotateRect(r.x, static_cast<int32_t>(r.right()), r.y, static_cast<int32_t>(r.bottom()));
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - mark, &ns);
+        result->writeNs += ns;
+    }
     // Each worker drains its own WC stores before announcing completion to the copy thread.
     __asm__ volatile("dsb sy" ::: "memory");
     if (scaleRows) IOFree(scaleRows, scaleBytes);
@@ -3476,6 +3605,39 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
     IOFree(line, lineBytes);
     IOFree(scratch, scratchBytes);
     IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
+}
+
+// t30-rotate: the landscape rectangle x0..x1, y0..y1 of fScanout onto the panel. 90: panel (px, py) shows landscape (py, W-1-px)
+// with W the panel's width; 270: landscape (H-1-py, px). Panel rows are written in order (the framebuffer is write-combined);
+// the band's landscape rows stay in the data cache while their columns are read.
+void NativeGopDisplay::rotateRect(int32_t x0, int32_t x1, int32_t y0, int32_t y1)
+{
+    const uint64_t row = fVideo.v_rowBytes;
+    const int32_t W = int32_t(fPanelW), H = int32_t(fPanelH);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > H) x1 = H;
+    if (y1 > W) y1 = W;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    if (fRotate == 90 && fRotateTiled) {
+        t30rot::rotate90Tiled(fPortrait, fPanelRowBytes, fScanout, row, W, x0, x1, y0, y1);
+    } else if (fRotate == 90) {
+        for (int32_t py = x0; py < x1; py++) {
+            uint32_t *dst = reinterpret_cast<uint32_t *>(fPortrait + uint64_t(py) * fPanelRowBytes);
+            const uint8_t *src = fScanout + uint64_t(py) * 4;
+            for (int32_t y = y1 - 1; y >= y0; y--)
+                dst[W - 1 - y] = *reinterpret_cast<const uint32_t *>(src + uint64_t(y) * row);
+        }
+    } else {
+        for (int32_t x = x1 - 1; x >= x0; x--) {
+            const int32_t py = H - 1 - x;
+            uint32_t *dst = reinterpret_cast<uint32_t *>(fPortrait + uint64_t(py) * fPanelRowBytes);
+            const uint8_t *src = fScanout + uint64_t(x) * 4;
+            for (int32_t y = y0; y < y1; y++)
+                dst[y] = *reinterpret_cast<const uint32_t *>(src + uint64_t(y) * row);
+        }
+    }
 }
 
 void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
@@ -3666,6 +3828,8 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     }
     if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
         auditDamage(plan, baseRows, baseMap.cached, onPanel);
+    if (fFlashWatch && !refresh && !aborted && haveBase && !scaled && bandCount && job.kind == Job::kFull)
+        watchFlash(job, baseRows, baseMap.cached);
     if (aborted)   // no statistics, no thumbnail (it is taken again)
         return true;
     *copied = bandCount != 0;
@@ -3774,6 +3938,169 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
         fAuditBad = bad;
         fAuditCount = points.count;
     }
+}
+
+static uint32_t flashAway(uint32_t a, uint32_t b)   // the largest difference of a channel
+{
+    uint32_t most = 0;
+    for (unsigned s = 0; s < 24; s += 8) {
+        const uint32_t p = a >> s & 255, q = b >> s & 255, d = p > q ? p - q : q - p;
+        if (d > most)
+            most = d;
+    }
+    return most;
+}
+
+void NativeGopDisplay::watchDisplayHardware()
+{
+    if (fHwLogs >= 300)
+        return;
+    if (!fHwRdma) {
+        auto map = [](uint64_t at) -> volatile uint32_t * {
+            IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(at, 0x1000, kIODirectionInOut);
+            IOMemoryMap *m = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+            OSSafeReleaseNULL(md);
+            return m ? reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress()) : nullptr;   // kept for the boot
+        };
+        fHwOvl = map(0x14006000ull);
+        fHwDsi = map(0x14013000ull);
+        fHwRdma = map(0x14007000ull);
+        if (!fHwRdma || !fHwDsi || !fHwOvl) {
+            GOPLOG("flash watch: the display's registers are not mapped\n");
+            fHwLogs = 300;
+            return;
+        }
+        GOPLOG("flash watch: rdma0 INTEN %#x INTSTA %#x GLOBAL %#x FIFO %#x; dsi0 INTEN %#x INTSTA %#x; ovl0_2l INTEN %#x INTSTA %#x background "
+               "#%08x\n", fHwRdma[0], fHwRdma[1], fHwRdma[0x10 / 4], fHwRdma[0x40 / 4], fHwDsi[2], fHwDsi[3], fHwOvl[1], fHwOvl[2],
+               fHwOvl[0x28 / 4]);
+    }
+    const uint32_t rdma = fHwRdma[1], dsi = fHwDsi[3], ovl = fHwOvl[2];
+    const uint32_t rdmaBad = rdma & 0x18, dsiBad = dsi & 0x1000, ovlBad = ovl & 0x1fe4;
+    if (!rdmaBad && !dsiBad && !ovlBad)
+        return;
+    fHwRdmaErrors += rdmaBad != 0;
+    fHwDsiErrors += dsiBad != 0;
+    fHwOvlErrors += ovlBad != 0;
+    if (fFlashWatch == 2) {
+        if (rdmaBad) fHwRdma[1] = ~rdmaBad;
+        if (dsiBad) fHwDsi[3] = ~dsiBad;
+        if (ovlBad) fHwOvl[2] = ~ovlBad;
+    }
+    fHwLogs++;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    GOPLOG("flash watch: DISPLAY HARDWARE at %llu ms: rdma0 %#x%s, dsi0 %#x%s, ovl0_2l %#x%s; now %#x %#x %#x\n", ns / 1000000, rdma,
+           rdmaBad & 0x10 ? " (UNDERFLOW)" : rdmaBad ? " (ended early)" : "", dsi, dsiBad ? " (UNDERRUN)" : "", ovl, ovlBad ? " (UNDERRUN)" : "",
+           fHwRdma[1], fHwDsi[3], fHwOvl[2]);
+    setProperty("flash-watch-rdma-errors", fHwRdmaErrors, 64);
+    setProperty("flash-watch-dsi-errors", fHwDsiErrors, 64);
+    setProperty("flash-watch-ovl-errors", fHwOvlErrors, 64);
+}
+
+void NativeGopDisplay::watchFlash(const Job &job, const gopcompose::RowSource &base, bool cached)
+{
+    const uint32_t W = uint32_t(fVideo.v_width), H = uint32_t(fVideo.v_height);
+    if (base.width < W || base.height < H)
+        return;
+    if (!fFlashGrid && !(fFlashGrid = static_cast<uint32_t *>(IOMalloc(3 * kFlashPoints * sizeof(uint32_t))))) {
+        fFlashWatch = 0;
+        return;
+    }
+    const uint64_t n = fFlashFrames++;
+    uint32_t *const now = fFlashGrid + n % 3 * kFlashPoints;
+    const uint32_t *const one = fFlashGrid + (n + 2) % 3 * kFlashPoints, *const two = fFlashGrid + (n + 1) % 3 * kFlashPoints;
+    auto px = [&](unsigned i) { return (i % kFlashCols * 2 + 1) * W / (2 * kFlashCols); };
+    auto py = [&](unsigned i) { return (i / kFlashCols * 2 + 1) * H / (2 * kFlashRows); };
+    __asm__ volatile("dsb sy" ::: "memory");
+    watchDisplayHardware();
+    uint64_t red = 0, green = 0, blue = 0;
+    uint32_t onPanel = 0;   // points the turned copy on the panel shows differently
+    uint32_t changed = 0, back = 0, flat = 0, colour = 0;
+    for (unsigned i = 0; i < kFlashPoints; i++) {
+        const uint32_t p = now[i] = reinterpret_cast<const volatile uint32_t *>(fScanout + uint64_t(py(i)) * fVideo.v_rowBytes)[px(i)] & 0xffffff;
+        if (fPortrait && fRotate == 90) {   // T30Rotate.h: panel (px, py) = landscape (y = W-1-px, x = py)
+            const uint32_t at = reinterpret_cast<const volatile uint32_t *>(fPortrait + uint64_t(px(i)) * fPanelRowBytes)[fPanelW - 1 - py(i)] & 0xffffff;
+            onPanel += flashAway(at, p) > 8;
+        }
+        red += p >> 16; green += p >> 8 & 255; blue += p & 255;
+        changed += n >= 1 && flashAway(p, one[i]) > 24;
+        back += n >= 2 && flashAway(p, two[i]) > 24;
+    }
+    for (unsigned ref = 60; ref < kFlashPoints; ref += 111) {   // the most points near the colour of one of nine
+        uint32_t count = 0;
+        for (unsigned i = 0; i < kFlashPoints; i++)
+            count += flashAway(now[i], now[ref]) <= 10;
+        if (count > flat) {
+            flat = count;
+            colour = now[ref];
+        }
+    }
+    const uint32_t mean = uint32_t(red / kFlashPoints << 16 | green / kFlashPoints << 8 | blue / kFlashPoints);
+    const FlashFrame before = fFlashLast[(n + 2) % 3];
+    const FlashFrame here = {job.content, job.fenced ? job.fence : 0, mean, flat, uint32_t(reinterpret_cast<uintptr_t>(job.base) >> 6) & 0xfffff};
+    fFlashLast[n % 3] = here;
+    uint64_t ms = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ms);
+    ms /= 1000000;
+    const bool isFlat = flat >= 700, isJump = n >= 1 && changed >= 400;
+    const bool isBlip = n >= 2 && isJump && fFlashChanged >= 400 && back <= 150;
+    fFlashChanged = n >= 1 ? changed : 0;
+    if (onPanel >= 50 && fFlashPanel++ < 40)
+        GOPLOG("flash watch: PANEL frame %llu: %u of %u points on the panel are not what was composed\n", n, onPanel, kFlashPoints);
+    if (n == 0 || n % 512 == 0)
+        setProperty("flash-watch-frames", fFlashFrames, 64);
+    if (isFlat) {
+        if (!fFlatRun++)
+            fFlatSince = ms;
+    } else if (fFlatRun) {
+        if (fFlashLogs < 400) {
+            fFlashLogs++;
+            GOPLOG("flash watch: END of %u flat frames, %llu ms (at %llu ms); the last near #%06x\n", fFlatRun, ms - fFlatSince, ms, before.mean);
+        }
+        fFlatRun = 0;
+    }
+    if (!isFlat && !isJump)
+        return;
+    if (isFlat && fFlatRun > 1 && !isJump) {
+        fFlashFlat++;
+        setProperty("flash-watch-flat", fFlashFlat, 64);
+        return;
+    }
+    fFlashFlat += isFlat;
+    fFlashJumps += isJump;
+    fFlashBlips += isBlip;
+    uint32_t newest = 0, retired = 0;
+    gpuFence(&newest, &retired);
+    uint32_t late[3] = {};
+    const bool again = fFlashLogs < 200 && !(isFlat && before.flat >= 700);   // of a run of flat frames only the first
+    if (again) {
+        for (unsigned step = 0; step < 3; step++) {
+            IOSleep(step == 0 ? 20 : step == 1 ? 20 : 40);
+            for (unsigned i = 0; i < kFlashPoints; i++) {
+                const int32_t x = int32_t(px(i)), y = int32_t(py(i));
+                if (cached)
+                    invalidateForRead(base.bytes + uint64_t(y) * base.rowBytes + uint64_t(x) * gopcompose::bytesPerPixel(base.format),
+                                      gopcompose::bytesPerPixel(base.format));
+                const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
+                gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
+                late[step] += flashAway(fLine[x] & 0xffffff, now[i]) > 8;
+            }
+        }
+        fFlashLate += late[2] >= 100;
+    }
+    if (fFlashLogs < 400) {
+        fFlashLogs++;
+        GOPLOG("flash watch: %s%s%sframe %llu at %llu ms: content %llu surface %05x fence %u (newest %u, retired %u); %u of %u points near "
+               "#%06x, mean #%06x; %u changed since the frame before (mean #%06x, flat %u, surface %05x, fence %u), %u since the one "
+               "before that; read again after 20/40/80 ms: %u %u %u differ%s\n", isFlat ? "FLAT " : "", isBlip ? "BACK-FROM-BLIP " : "", isJump ? "JUMP " : "", n, ms,
+               here.content, here.surface, here.fence, newest, retired, flat, kFlashPoints, colour, mean, changed, before.mean, before.flat,
+               before.surface, before.fence, back, late[0], late[1], late[2], again ? "" : " (not read)");
+    }
+    setProperty("flash-watch-frames", fFlashFrames, 64);
+    setProperty("flash-watch-flat", fFlashFlat, 64);
+    setProperty("flash-watch-jumps", fFlashJumps, 64);
+    setProperty("flash-watch-blips", fFlashBlips, 64);
+    setProperty("flash-watch-late", fFlashLate, 64);
 }
 
 // One sampled row (every kSampleStep-th pixel of LINE, 0xAARRGGBB as written to the panel) into STATS, and into the thumbnail's cells.

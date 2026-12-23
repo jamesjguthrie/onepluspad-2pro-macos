@@ -156,6 +156,26 @@ static void read_tree(u64 f)
 			break;
 	}
 }
+/* A piece of free RAM below 4 GB that macOS does not get (t30-vdec-mem=, t30-vdec-size=: the video decoder's buffers). Held only if all of it
+ * is free; only then the 0 of t30-vdec-kept=0 becomes a 1, and without the 1 the driver does not touch the piece. */
+static int keep(u64 base, u64 size)
+{
+	if (!base || !size || (base | size) & (PAGE - 1) || base + size > 0x100000000UL || nheld == 96) return 0;
+	int inside = 0;
+	for (int i = 0; i < nram; i++) if (ram[i].base <= base && base + size <= ram[i].end) inside = 1;
+	for (int j = 0; j < nheld; j++) if (held[j].base < base + size && base < held[j].end) return 0;
+	if (inside) hold(base, size);
+	return inside;
+}
+static void mark(char *cmd, const char *text)		/* the character after the first `text` becomes a 1 */
+{
+	for (char *c = cmd; *c; c++) {
+		if (c != cmd && c[-1] != ' ') continue;
+		const char *s = text; char *q = c;
+		while (*s && *q == *s) { s++; q++; }
+		if (!*s && *q == '0') { *q = '1'; return; }
+	}
+}
 /* The largest free run above `floor` inside RAM. */
 static struct range largest(u64 floor)
 {
@@ -219,6 +239,40 @@ static u64 arg(const char *cmd, const char *name)
 	}
 	return 0;
 }
+/*
+ * The bootloader's "Orange State" warning is not in our framebuffer: it sits on its own layer of the display overlay engine,
+ * above ours, for as long as nothing turns that layer off. Overlays: disp_ovl0@14005000 and disp_ovl0_2l@14006000 (the
+ * tablet's device tree). Layers 0-3: enable bits 0-3 of SRC_CON (0x2c), address at 0xf40 + 0x20 n (Linux mtk_disp_ovl.c,
+ * DISP_REG_OVL_ADDR_MT8173); extended layers 0-2 (MediaTek's own driver): enable bits 0-2 of DATAPATH_EXT_CON (0x324), address
+ * at 0xfb0 + 4 n. The bootloader scans out flipped (CON 0x27ff): a layer's address is its buffer's last byte, so a layer shows
+ * our framebuffer when its address is anywhere inside it. As read on the tablet (metal8): ovl0_2l L0 at 0xfddcbfff = our
+ * framebuffer, ovl0 L1 at 0xfed6bfff = the frame after it, the warning, on top. A layer is turned off only if it is on, its
+ * address is in RAM outside our framebuffer, and some layer of either overlay shows our framebuffer (which proves the offsets).
+ */
+#define OVL_IN_FB(a)	((a) >= (u32)FB && (a) < (u32)FB + W * 4 * H)
+static int ovl_shows_fb(u64 base)
+{
+	u32 src = RD(base + 0x2c), ext = RD(base + 0x324);
+	for (int n = 0; n < 4; n++) if ((src >> n & 1) && OVL_IN_FB(RD(base + 0xf40 + 0x20 * n))) return 1;
+	for (int n = 0; n < 3; n++) if ((ext >> n & 1) && OVL_IN_FB(RD(base + 0xfb0 + 4 * n))) return 1;
+	return 0;
+}
+static int ovl_off(u64 base, char *note, int at)
+{
+	const u32 ram0 = 0x40000000U;
+	u32 src = RD(base + 0x2c), ext = RD(base + 0x324), s = src, e = ext;
+	for (int n = 0; n < 4; n++) {
+		u32 a = RD(base + 0xf40 + 0x20 * n);
+		if ((src >> n & 1) && !OVL_IN_FB(a) && a >= ram0) { s &= ~(1u << n); note[at++] = 'L'; note[at++] = '0' + n; note[at++] = ' '; }
+	}
+	for (int n = 0; n < 3; n++) {
+		u32 a = RD(base + 0xfb0 + 4 * n);
+		if ((ext >> n & 1) && !OVL_IN_FB(a) && a >= ram0) { e &= ~(1u << n); note[at++] = 'E'; note[at++] = '0' + n; note[at++] = ' '; }
+	}
+	if (s != src) RD(base + 0x2c) = s;
+	if (e != ext) RD(base + 0x324) = e;
+	return at;
+}
 static void discard(u64 a, u64 n)
 {
 	for (u64 e = a + n; a < e; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a));
@@ -242,6 +296,19 @@ void loader_main(u64 dtb, u64 el, u64 base)
 #endif
 	fill(0, 0, W, H, 0xff101020);
 	text(40, 40 + row++ * 38, "DOOGEE T30 PRO XNU LOADER", 0xff00ff00);
+	{
+		static char note[64];
+		const char *prefix = "ORANGE LAYER OFF: "; int at = 0;
+		while (prefix[at]) { note[at] = prefix[at]; at++; }
+		const int start = at;
+		if (ovl_shows_fb(0x14005000UL) || ovl_shows_fb(0x14006000UL)) {
+			at = ovl_off(0x14005000UL, note, at);
+			note[at++] = '/'; note[at++] = ' ';
+			at = ovl_off(0x14006000UL, note, at);
+		}
+		note[at] = 0;
+		text(40, 40 + row++ * 38, at > start + 2 ? note : "ORANGE LAYER: NONE FOUND", 0xffffffff);
+	}
 	if ((el >> 2 & 3) != 1) stop("NOT AT EL1");
 	const struct payload *p = (const struct payload *)_end;
 	if (p->magic != 0x4c50554e58303354UL) stop("NO PAYLOAD");
@@ -272,6 +339,8 @@ void loader_main(u64 dtb, u64 el, u64 base)
 	}
 	if (p->outside_slot) {		/* the console ring the kernel keeps (pstore-console=) is not free memory either */
 		hold(arg(p->cmdline, "pstore-console") & ~(PAGE - 1), UP(arg(p->cmdline, "pstore-console-size") + PAGE, PAGE));
+		u64 piece = arg(p->cmdline, "t30-vdec-mem"), bytes = arg(p->cmdline, "t30-vdec-size");
+		if (bytes) { int kept = keep(piece, bytes); if (kept) mark((char *)p->cmdline, "t30-vdec-kept="); line2(kept ? "KEPT FOR VIDEO" : "NOT FREE, NOT KEPT", piece, piece + bytes, 1, kept ? 0xff00ff00 : 0xffff4040); }
 		u64 runs, total = outside(m.base, adt + p->outside_slot, p->outside_pairs, &runs);
 		line2("OUTSIDE RUNS MEMORY", runs, total, 1, 0xff00ff00);
 	}

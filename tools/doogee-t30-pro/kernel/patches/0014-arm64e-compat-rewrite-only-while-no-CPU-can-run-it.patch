@@ -278,6 +278,3 @@ index 8b6f647..57815cb 100644
  #define PMAP_OPTIONS_FF_WIRED   0x10000
  #endif
  #define PMAP_OPTIONS_XNU_USER_DEBUG 0x20000
--- 
-2.53.0
-

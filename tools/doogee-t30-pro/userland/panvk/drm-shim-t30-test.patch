@@ -1,0 +1,31 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/src/drm-shim/device.c b/src/drm-shim/device.c
+index 2bb740220ab..125555e3c8f 100644
+--- a/src/drm-shim/device.c
++++ b/src/drm-shim/device.c
+@@ -275,6 +275,15 @@ drm_shim_ioctl_stub(int fd, unsigned long request, void *arg)
+    return 0;
+ }
+ 
++/* t30 test only (not committed): a sync-file fd for PanVK's JM queue */
++static int
++t30_test_syncobj_to_fd(int fd, unsigned long request, void *arg)
++{
++   struct drm_syncobj_handle *h = arg;
++   h->fd = dup(2);
++   return 0;
++}
++
+ ioctl_fn_t core_ioctls[] = {
+    [_IOC_NR(DRM_IOCTL_VERSION)] = drm_shim_ioctl_version,
+    [_IOC_NR(DRM_IOCTL_GET_UNIQUE)] = drm_shim_ioctl_get_unique,
+@@ -282,7 +291,7 @@ ioctl_fn_t core_ioctls[] = {
+    [_IOC_NR(DRM_IOCTL_GEM_CLOSE)] = drm_shim_ioctl_gem_close,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_CREATE)] = drm_shim_ioctl_syncobj_create,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_DESTROY)] = drm_shim_ioctl_stub,
+-   [_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)] = drm_shim_ioctl_stub,
++   [_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)] = t30_test_syncobj_to_fd,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)] = drm_shim_ioctl_stub,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)] = drm_shim_ioctl_stub,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_TRANSFER)] = drm_shim_ioctl_stub,

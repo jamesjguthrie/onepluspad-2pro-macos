@@ -20,6 +20,3 @@ index 9c69eeb..3be01e7 100644
  	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
  	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) goto done;
  	*envp = scratch + 0x500;
--- 
-2.53.0
-

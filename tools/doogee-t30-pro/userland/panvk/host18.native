@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[binaries]
+llvm-config = '/usr/lib/llvm-18/bin/llvm-config'

@@ -29,6 +29,3 @@ index ba68df4..319c00e 100644
  	/*
  	 * The default AMP scheduler policy is to run utility and by
  	 * threads on E-Cores only.  Run-time policy adjustment unlocks
--- 
-2.53.0
-

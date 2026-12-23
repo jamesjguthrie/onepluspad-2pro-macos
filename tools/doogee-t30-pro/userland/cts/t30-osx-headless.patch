@@ -1,0 +1,15 @@
+SPDX-License-Identifier: Apache-2.0
+
+--- a/framework/delibs/debase/deDefs.h
++++ b/framework/delibs/debase/deDefs.h
+@@ -101,7 +101,9 @@
+ #error Unknown operating system.
+ #endif
+ 
+-#if ((DE_OS == DE_OS_WIN32) || (DE_OS == DE_OS_UNIX)) && !defined(DEQP_SURFACELESS) && !defined(NULLWS)
++/* T30: deqp-vk for macOS built with the vulkan_headless target (the Linux platform code, Vulkan only), which takes a
++ * library type; set for the whole build by cts/darwin-toolchain.cmake. */
++#if ((DE_OS == DE_OS_WIN32) || (DE_OS == DE_OS_UNIX) || defined(T30_LNX_PLATFORM_ON_OSX)) && !defined(DEQP_SURFACELESS) && !defined(NULLWS)
+ #define DE_PLATFORM_USE_LIBRARY_TYPE 1
+ #else
+ #undef DE_PLATFORM_USE_LIBRARY_TYPE

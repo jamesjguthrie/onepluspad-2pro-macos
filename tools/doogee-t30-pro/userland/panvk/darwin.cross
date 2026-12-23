@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[binaries]
+# -mcpu=cortex-a55+pauth: the T30's ISA (A55/A76: Armv8.2 + FP16, DotProd, RCPC; no SHA3, LRCPC2 ...); clang's default here is apple-m1
+c = ['/usr/lib/llvm-21/bin/clang']
+cpp = ['/usr/lib/llvm-21/bin/clang++']
+objc = ['/usr/lib/llvm-21/bin/clang']
+ar = '/usr/lib/llvm-21/bin/llvm-ar'
+strip = '/opt/apple-toolchain/bin/aarch64-apple-darwin-strip'
+pkg-config = '/usr/bin/false'
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+[built-in options]
+c_args = ['-target', 'arm64e-apple-macos14.0', '-mcpu=cortex-a55+pauth', '-isysroot', '/sdk']
+c_link_args = ['-target', 'arm64e-apple-macos14.0', '-mcpu=cortex-a55+pauth', '-isysroot', '/sdk', '--ld-path=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld']
+cpp_args = ['-target', 'arm64e-apple-macos14.0', '-mcpu=cortex-a55+pauth', '-isysroot', '/sdk']
+cpp_link_args = ['-target', 'arm64e-apple-macos14.0', '-mcpu=cortex-a55+pauth', '-isysroot', '/sdk', '--ld-path=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld']
+objc_args = ['-target', 'arm64e-apple-macos14.0', '-mcpu=cortex-a55+pauth', '-isysroot', '/sdk']
+objc_link_args = ['-target', 'arm64e-apple-macos14.0', '-mcpu=cortex-a55+pauth', '-isysroot', '/sdk', '--ld-path=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld']

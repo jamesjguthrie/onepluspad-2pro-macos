@@ -1,0 +1,44 @@
+SPDX-License-Identifier: MIT
+
+Apple: CTR_EL0 is not readable from EL0 (as upstream Turnip); panvk: no stat of the t30drm render node
+
+(cherry picked from commit c149d97c50a206acb695889cbe7900b774ba268c)
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 33bcaa206f4..7dd767993ac 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -120,6 +120,13 @@ get_drm_device_ids(struct panvk_physical_device *device,
+ {
+    struct stat st;
+ 
++#ifdef __APPLE__
++   /* t30drm's render node is not a file on XNU: the DRM render major/minor it stands for */
++   (void)st;
++   device->drm.render_rdev = makedev(226, 128);
++   device->drm.primary_rdev = 0;
++   return VK_SUCCESS;
++#endif
+    if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
+       return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                        "failed to query render node stat");
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+index d56ab8a9ece..a2b18e20cc1 100644
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -29,9 +29,15 @@
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if defined(__APPLE__)
++   /* Darwin does not let EL0 read CTR_EL0 (SIGILL; as upstream's Turnip patch). The T30's Cortex-A55/A76 have 64-byte data cache
++    * lines: CWG = DminLine = 4 (16 words). Too small a line only costs extra maintenance operations. */
++   return (4u << 24) | (4u << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t
