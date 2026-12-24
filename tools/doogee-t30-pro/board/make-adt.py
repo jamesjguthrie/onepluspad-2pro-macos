@@ -38,6 +38,11 @@ if target == 'qemu':
 # XNU makes the hardware UUID from these two. Without it gethostuuid() waits for ever, and with it every lookup of a user or group
 # through opendirectoryd. A placeholder, the same for every tablet: a loader for daily use must put the tablet's own number here.
 config['payload'] = {'adt': {'chip_id': '6789'}}
+# KEYSTORE_ID: 32 random bytes in hex, made once per tablet and kept private: the key material of drivers/keystore. Another one makes what was
+# stored with it (user.kb, keychain items) unreadable.
+if os.environ.get('KEYSTORE_ID'):
+    if len(bytes.fromhex(os.environ['KEYSTORE_ID'])) != 32: raise SystemExit('KEYSTORE_ID: 64 hex digits')
+    config['adt']['chosen']['bytes']['t30-keystore-id'] = os.environ['KEYSTORE_ID']
 # FULL=1: the full macOS system disk of upstream's image/ (tools/build volumes): the kernel mounts the System volume found by
 # /chosen/root-matching (no rd=uuid), Preboot before launchd (owner-preboot-uuid), and boot-uuid is the System/Data volume group
 # (= the Data volume, the kernel's XNU_OWNER_DATA_VOLUME_UUID). FULL_SYSTEM / FULL_PREBOOT: the volumes' UUIDs from its disk.json.

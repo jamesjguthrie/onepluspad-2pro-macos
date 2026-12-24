@@ -888,6 +888,10 @@ Doogee T30 Pro port (tools/doogee-t30-pro, docs/doogee-t30-pro)
     copy from Droid-VM/macOS-DroidVM
     601924803eba35831bd1b67be7073251e9256655.
   - drivers/LogCursor.h comes from this repository's OnePlus code.
+  - drivers/keystore/KeyStoreStandIn.cpp (BSD-2-Clause-Patent): this
+    repository's drivers/common/platform/KeyStoreStandIn.cpp, adapted there
+    from UniXNU/AppleKeyStoreState (see above), with one change
+    (drivers/keystore/FROM-UPSTREAM).
   - userland/unzbm.c is built against the LZBITMAP decoder of the pinned
     linux-apfs-rw, which is not included here.
   - userland/panvk/mesa-main-patches, mesa-patches (MIT): changes to Mesa. The

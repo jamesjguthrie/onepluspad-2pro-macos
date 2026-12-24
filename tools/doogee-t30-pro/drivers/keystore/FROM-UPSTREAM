@@ -1,0 +1,6 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+KeyStoreStandIn.cpp: upstream drivers/common/platform/KeyStoreStandIn.cpp of onepluspad-2pro-macos f28ed30f (sha256 1c53bcad...), the software
+AppleKeyStore adapted there from UniXNU/AppleKeyStoreState (BSD-2-Clause-Patent). Its host tests stay in drivers/common/platform/tests and
+run against this copy with -DKEYSTORE_HOST_TEST (drivers/tests/keystore.sh).
+Change for the T30 port: the keys come from 32 random bytes in /chosen/t30-keystore-id (board/make-adt.py, KEYSTORE_ID), taken out of the
+registry at the start, not from /chosen/unique-chip-id, which is a placeholder on this port.

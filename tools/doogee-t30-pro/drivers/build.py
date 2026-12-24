@@ -28,6 +28,7 @@ descriptor = here / f'{name}.json'
 if name == 'SoftwareAES':      # upstream's software IOAESAccelerator: AppleImage4's start waits for one with no time limit, and until it
     crypto = Path('/project/drivers/common/crypto')      # starts, launchd's libignition waits in security.mac.img4.ignition_blob
     sources, includes, defines, descriptor = [crypto / 'NativeAES.cpp'], [include.parent, crypto], defines + ['NATIVE_AES_DARWIN26=1'], crypto / 'SoftwareAES.json'
+if name == 'T30KeyStore': sources = [here / 'keystore/KeyStoreStandIn.cpp']      # upstream's software AppleKeyStore with its own key material (keystore/FROM-UPSTREAM)
 D['_compile_objects'](name, [*sources, D['GLUE']], out / name, includes=includes, defines=defines)
 objects = [o.replace(str(work / 'out/k27'), '/k') for o in json.loads((out / name / 'objects.json').read_text())]
 (out / name / 'objects.json').write_text(json.dumps(objects))
