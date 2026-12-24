@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// vtcheck   plays an HEVC stream through VideoToolbox, as programs do, and says which decoder did it, how fast, and what the pictures are.
-//   vtcheck [-h | -s] [-f FPS] [-n PICTURES] [-p FILE.md5] [-c COUNT] [-d] [-y] STREAM...
+// vtcheck   plays an HEVC or (-4) H.264 stream through VideoToolbox, as programs do, and says which decoder did it, how fast, and what the pictures are.
+//   vtcheck [-4] [-h | -s] [-f FPS] [-n PICTURES] [-p FILE.md5] [-c COUNT] [-d] [-y] STREAM...
 //   -h only a hardware decoder, -s only a software one; -f: paced like a player; -p: MD5 of every picture in order of display, as t30dec writes them;
+//   -k: leave out the first COUNT units (start in the middle); -r: jump back to the first unit after COUNT of them, once;
 //   -c: COUNT sessions at the same time; -d: what the first picture is (format, attachments); -y: one picture after the other (not asynchronous)
 #include <VideoToolbox/VideoToolbox.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -54,9 +55,9 @@ struct Run {
 struct Piece { size_t from, to; int64_t pts; };
 int main(int argc, char **argv)
 {
-  int kind = 0, count = 1; double fps = 0; long most = -1; bool sync = false; const char *md5s = nullptr; std::vector<const char *> files;
-  for (int i = 1; i < argc; i++) { const std::string a = argv[i]; const bool more = i + 1 < argc; if (a == "-h") kind = 1; else if (a == "-s") kind = 2; else if (a == "-d") describeFirst = true; else if (a == "-y") sync = true; else if (a == "-f" && more) fps = atof(argv[++i]); else if (a == "-n" && more) most = atol(argv[++i]); else if (a == "-p" && more) md5s = argv[++i]; else if (a == "-c" && more) count = atoi(argv[++i]); else files.push_back(argv[i]); }
-  if (files.empty() || count < 1 || count > 8) { fprintf(stderr, "vtcheck [-h|-s] [-f FPS] [-n PICTURES] [-p FILE.md5] [-c COUNT] [-d] [-y] STREAM...\n"); return 2; }
+  int kind = 0, count = 1; size_t skip = 0, back = 0; bool avc = false; double fps = 0; long most = -1; bool sync = false; const char *md5s = nullptr; std::vector<const char *> files;
+  for (int i = 1; i < argc; i++) { const std::string a = argv[i]; const bool more = i + 1 < argc; if (a == "-4") avc = true; else if (a == "-k" && more) skip = size_t(atol(argv[++i])); else if (a == "-r" && more) back = size_t(atol(argv[++i])); else if (a == "-h") kind = 1; else if (a == "-s") kind = 2; else if (a == "-d") describeFirst = true; else if (a == "-y") sync = true; else if (a == "-f" && more) fps = atof(argv[++i]); else if (a == "-n" && more) most = atol(argv[++i]); else if (a == "-p" && more) md5s = argv[++i]; else if (a == "-c" && more) count = atoi(argv[++i]); else files.push_back(argv[i]); }
+  if (files.empty() || count < 1 || count > 8) { fprintf(stderr, "vtcheck [-4] [-h|-s] [-f FPS] [-n PICTURES] [-p FILE.md5] [-c COUNT] [-d] [-y] STREAM...\n"); return 2; }
 #ifdef T30VT_INSIDE
   CFMutableDictionaryRef how = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);      // as the bundle's Info.plist says it
   if (getenv("T30VT_RATING")) { const int32_t v = atoi(getenv("T30VT_RATING")); CFNumberRef n = CFNumberCreate(nullptr, kCFNumberSInt32Type, &v); CFDictionarySetValue(how, CFSTR("VTRating"), n); CFDictionarySetValue(how, CFSTR("VTIsHardwareAccelerated"), kCFBooleanTrue); CFRelease(n); }
@@ -68,16 +69,34 @@ int main(int argc, char **argv)
     // parameter sets up to the first picture, and each picture's place in the order of display
     auto pics = std::make_unique<t30hevc::Pictures>(); pics->clear(); auto pic = std::make_unique<t30hevc::Picture>(); std::vector<std::pair<const uint8_t *, size_t>> sets; std::vector<Piece> pieces; int64_t sequence = 0, order = 0; bool begun = false;
     auto nal = [&](size_t &p, size_t to, size_t &a, size_t &e) { while (p + 3 <= to && (d[p] || d[p + 1] || d[p + 2] != 1)) p++; if (p + 3 > to) return false; a = p + 3; p = a; while (p + 3 <= to && (d[p] || d[p + 1] || d[p + 2] != 1)) p++; if (p + 3 > to) p = to; e = p; while (e > a && !d[e - 1]) e--; return true; };
-    for (const auto &u : hevcUnits(d.data(), d.size())) {
-      bool have = false; for (size_t p = u.first, a, e; nal(p, u.second, a, e);) { if (e - a < 2) continue; const uint32_t t = d[a] >> 1 & 63; if (!begun && t >= 32 && t <= 34) { bool twice = false; for (auto &s : sets) if (s.second == e - a && !memcmp(s.first, &d[a], e - a)) twice = true; if (!twice) sets.push_back({ &d[a], e - a }); } if (pics->take(&d[a], uint32_t(e - a), *pic) == t30hevc::kOk) have = true; if (t < 32) begun = true; }
-      if (have) { pics->release(pic->slot); if (pic->fresh) sequence++; order = sequence * 1000000 + pic->poc; } else order++;
+    // kind of parameter set, or -1: HEVC VPS SPS PPS, H.264 SPS PPS
+    const auto setKind = [&](uint8_t first) { if (avc) { const int t = first & 31; return t == 7 || t == 8 ? t - 7 : -1; } const int t = first >> 1 & 63; return t >= 32 && t <= 34 ? t - 32 : -1; };
+    const auto isSlice = [&](uint8_t first) { return avc ? (first & 31) >= 1 && (first & 31) <= 5 : (first >> 1 & 63) < 32; };
+    auto pics4 = std::make_unique<t30h264::Headers>(); pics4->clear(); auto pic4 = std::make_unique<t30h264::Picture>(); size_t unitsSeen = 0;
+    for (const auto &u : avc ? h264Units(d.data(), d.size()) : hevcUnits(d.data(), d.size())) {
+      bool have = false, fresh = false; int32_t poc = 0;
+      for (size_t p = u.first, a, e; nal(p, u.second, a, e);) {
+        if (e - a < 2) continue;
+        if (!begun && setKind(d[a]) >= 0) { bool twice = false; for (auto &s : sets) if (s.second == e - a && !memcmp(s.first, &d[a], e - a)) twice = true; if (!twice) sets.push_back({ &d[a], e - a }); }
+        if (avc) {
+          if (pics4->feed(&d[a], uint32_t(e - a), *pic4) == t30h264::kOk) {
+            if (!pic4->secondField) fresh = pic4->newSequence;
+            have = true; poc = pic4->h.field() && !pic4->secondField ? pic4->poc[pic4->h.structure == t30h264::kBottom] : std::min(pic4->poc[0], pic4->poc[1]); if (pic4->h.resets()) { fresh = true; poc = 0; }
+            pics4->release(pic4->slot);
+          }
+        } else if (pics->take(&d[a], uint32_t(e - a), *pic) == t30hevc::kOk) { have = true; fresh = pic->fresh; poc = pic->poc; }
+        if (isSlice(d[a])) begun = true;
+      }
+      if (have) { if (!avc) pics->release(pic->slot); if (fresh) sequence++; order = sequence * 1000000 + poc; } else order++;
+      if (unitsSeen++ < skip) continue;
       pieces.push_back({ u.first, u.second, order }); if (most >= 0 && pieces.size() >= size_t(most)) break;
     }
+    if (back && back < pieces.size()) { std::vector<Piece> twice(pieces.begin(), pieces.begin() + long(back)); for (Piece q : pieces) { q.pts += 1000000000; twice.push_back(q); } pieces.swap(twice); }
     std::vector<const uint8_t *> sp; std::vector<size_t> sn; for (auto &s : sets) { sp.push_back(s.first); sn.push_back(s.second); }
-    CMVideoFormatDescriptionRef fd = nullptr; OSStatus e = sets.size() < 2 ? -1 : CMVideoFormatDescriptionCreateFromHEVCParameterSets(nullptr, sp.size(), sp.data(), sn.data(), 4, nullptr, &fd);
+    CMVideoFormatDescriptionRef fd = nullptr; OSStatus e = sets.size() < 2 ? -1 : avc ? CMVideoFormatDescriptionCreateFromH264ParameterSets(nullptr, sp.size(), sp.data(), sn.data(), 4, &fd) : CMVideoFormatDescriptionCreateFromHEVCParameterSets(nullptr, sp.size(), sp.data(), sn.data(), 4, nullptr, &fd);
     if (e) { printf("%s: no format description: %d\n", base, int(e)); wrong++; continue; }
 #ifdef T30VT_INSIDE
-    if (T30VT_INSIDE != 'hvc1' && kind != 2) { CMVideoFormatDescriptionRef g = nullptr; const CMVideoDimensions q = CMVideoFormatDescriptionGetDimensions(fd); e = CMVideoFormatDescriptionCreate(nullptr, T30VT_INSIDE, q.width, q.height, CMFormatDescriptionGetExtensions(fd), &g); CFRelease(fd); fd = g; if (e) { printf("%s: format %d\n", base, int(e)); wrong++; continue; } }
+    if (T30VT_INSIDE != 'hvc1' && T30VT_INSIDE != 'avc1' && kind != 2) { CMVideoFormatDescriptionRef g = nullptr; const CMVideoDimensions q = CMVideoFormatDescriptionGetDimensions(fd); e = CMVideoFormatDescriptionCreate(nullptr, T30VT_INSIDE, q.width, q.height, CMFormatDescriptionGetExtensions(fd), &g); CFRelease(fd); fd = g; if (e) { printf("%s: format %d\n", base, int(e)); wrong++; continue; } }
 #endif
     CFMutableDictionaryRef spec = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (kind == 1) CFDictionarySetValue(spec, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, kCFBooleanTrue); if (kind == 2) CFDictionarySetValue(spec, kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder, kCFBooleanFalse);
@@ -86,13 +105,15 @@ int main(int argc, char **argv)
       CFTypeRef v = nullptr; VTSessionCopyProperty(s, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, nullptr, &v); who += v && CFBooleanGetValue(CFBooleanRef(v)) ? " hardware" : " software"; if (v) CFRelease(v); if (fps) VTSessionSetProperty(s, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue); }
     CFRelease(spec); if (e) { printf("%s: no decoder: %d\n", base, int(e)); wrong++; } const double t1 = now(); std::vector<uint8_t> u; size_t k = 0;
     bool changed[3] = {};      // a set of this kind came later with other content: from then on none is left out, going back to the first one is a change too (DBLK_B_SONY_3)
-    if (!e) for (const Piece &p : pieces) {
-      u.clear(); for (size_t q = p.from, a, z; nal(q, p.to, a, z);) { const uint32_t t = d[a] >> 1 & 63; if (z - a < 2) continue; bool known = false; if (t >= 32 && t <= 34 && !changed[t - 32]) for (auto &s : sets) if (s.second == z - a && !memcmp(s.first, &d[a], z - a)) known = true; if (known) continue; if (t >= 32 && t <= 34) changed[t - 32] = true; const size_t l = z - a; for (int i = 3; i >= 0; i--) u.push_back(uint8_t(l >> 8 * i)); u.insert(u.end(), d.begin() + long(a), d.begin() + long(z)); }
+    size_t turn = 0; if (!e) for (const Piece &p : pieces) {
+      const bool jump = back && turn++ == back;
+      u.clear(); for (size_t q = p.from, a, z; nal(q, p.to, a, z);) { if (z - a < 2) continue; const int t = setKind(d[a]); bool known = false; if (t >= 0 && !changed[t]) for (auto &s : sets) if (s.second == z - a && !memcmp(s.first, &d[a], z - a)) known = true; if (known) continue; if (t >= 0) changed[t] = true; const size_t l = z - a; for (int i = 3; i >= 0; i--) u.push_back(uint8_t(l >> 8 * i)); u.insert(u.end(), d.begin() + long(a), d.begin() + long(z)); }
       if (u.empty()) continue;
       if (fps) { const double due = t1 + double(k) / fps, w = due - now(); if (w > 0) usleep(useconds_t(w * 1e6)); } k++;
       for (VTDecompressionSessionRef s : ses) {
         CMBlockBufferRef b = nullptr; CMSampleBufferRef sb = nullptr; CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, u.size(), nullptr, nullptr, 0, u.size(), kCMBlockBufferAssureMemoryNowFlag, &b); CMBlockBufferReplaceDataBytes(u.data(), b, 0, u.size());
         const size_t size = u.size(); CMSampleTimingInfo ti = { kCMTimeInvalid, CMTimeMake(p.pts, 30), kCMTimeInvalid }; CMSampleBufferCreateReady(nullptr, b, fd, 1, 1, &ti, 1, &size, &sb);
+        if (jump) CMSetAttachment(sb, kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding, kCFBooleanTrue, kCMAttachmentMode_ShouldPropagate);      // as a player does after a seek
         VTDecodeInfoFlags info = 0; const OSStatus r = VTDecompressionSessionDecodeFrame(s, sb, sync ? 0 : kVTDecodeFrame_EnableAsynchronousDecompression, nullptr, &info); if (r && e != r) { printf("%s: decode call: %d\n", base, int(r)); e = r; }
         CFRelease(sb); CFRelease(b); }
     }

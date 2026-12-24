@@ -44,5 +44,7 @@ a = sys.argv[1:]; limit = 30
 if a[:1] == ['-t']: limit = float(a[1]); a = a[2:]
 f = port()
 if a:
+    # The terminal keeps only 1 KB of typed text while a command runs. More than that blocks the port for good, Ctrl-C too: ask first whether the last command has ended.
+    if len(' '.join(a)) > 500 and command(f, ':', 5)[0] == 124: sys.exit('the tablet is still busy with an earlier command: nothing sent')
     code, out = command(f, ' '.join(a), limit); sys.stdout.buffer.write(out + (b'' if out.endswith(b'\n') or not out else b'\n')); sys.exit(code)
 terminal(f)

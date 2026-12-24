@@ -9,7 +9,7 @@
 //   sysctl kern.t30_vdec_test         the last result: -1 not run, 0 good, 1 values or picture differ, 2 a step failed (decoder off again),
 //                                     3 it stays on, 4 the memory does not hold the stream
 //   sysctl -b kern.t30_vdec_dump      (root) the luma, chroma and motion buffers as the decoder left them; after a clip all pictures, luma and chroma
-// Any HEVC stream: the user client T30VdecClient (T30VdecABI.h), over T30VdecStream.h. Up to eight at a time, each with its own share of the memory, not
+// Any HEVC or H.264 stream: the user client T30VdecClient (T30VdecABI.h), over T30VdecStream.h. Up to eight at a time, each with its own share of the memory, not
 // while a test runs. The decoder has power only while a client is open. userland/hevc/t30dec.cpp uses it, for root.
 // t30-vdec=3: also open to VideoToolbox's decoder service (the plug-in userland/t30vt): callers with Apple's entitlement com.apple.private.codec-registry,
 // which that service has and which only Apple can give. Its sandbox names no class of ours: getProperty below, as in T30Mali.cpp.
@@ -224,6 +224,27 @@ int dump(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 // MANUAL: a driver adds it after startup (as in T30Usb). Only root can write it.
 SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_vdec_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, testSwitch, "I", "video decoder test: 1 power only, 2 with the bit reader, 3 one picture, 4-6 whole clips");
+// H.264: forces single bits of the five mode registers (T30H264Hw.h, ModeLab; none of them holds an address). Root only.
+//   sysctl -w kern.t30_vdec_mode=1RBB   register R (0 to 4), bit BB: 1          =2RBB   0 (BB 99: all bits)          =0   none forced any more
+//   =3001 the number of a frame as the vendor writes it, wrong with the lower field first (T30H264Hw.h, frameOrder)          =3000 ours again
+t30h264::ModeLab lab; bool labSaid = false;
+void sayLab() { const uint32_t *f = lab.found; hardware.note("H.264 mode registers after a reset: mv+220 %#x, vld+ec %#x, vldtop+9c %#x, mc+768 %#x, mc+920 %#x", f[0], f[1], f[2], f[3], f[4]); labSaid = true; }
+int labSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int v = 0; for (uint32_t k = 0; k < t30h264::ModeLab::kCount; k++) v += __builtin_popcount(lab.ones[k] | lab.zeros[k]);
+  v += lab.plainOrder;
+  const int error = sysctl_handle_int(oidp, &v, 0, req);
+  if (error || !req->newptr) return error;
+  const uint32_t to = static_cast<uint32_t>(v) / 1000, k = static_cast<uint32_t>(v) / 100 % 10, bit = static_cast<uint32_t>(v) % 100;
+  if (v == 3000 || v == 3001) { IOLockLock(testLock); lab.plainOrder = v == 3001; IOLockUnlock(testLock); return 0; }
+  if (v && (v < 0 || to < 1 || to > 2 || k >= t30h264::ModeLab::kCount || (bit > 31 && bit != 99))) return EINVAL;
+  IOLockLock(testLock);
+  if (!v) { lab.plainOrder = false; for (uint32_t i = 0; i < t30h264::ModeLab::kCount; i++) lab.ones[i] = lab.zeros[i] = 0; }
+  else { const uint32_t mask = bit == 99 ? ~0u : 1u << bit; lab.ones[k] &= ~mask; lab.zeros[k] &= ~mask; (to == 1 ? lab.ones : lab.zeros)[k] |= mask; }
+  IOLockUnlock(testLock);
+  return 0;
+}
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_vdec_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, labSwitch, "I", "video decoder: forced bits of the H.264 mode registers, for experiments");
 SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_vdec_dump, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, dump, "S,t30vdec", "video decoder test: luma, chroma and motion buffers");
 
 bool offerTest(bool fake)      // at start: only the lock, the maps and the switches
@@ -244,6 +265,7 @@ bool offerTest(bool fake)      // at start: only the lock, the maps and the swit
   if (!testLock || !hardware.open(fake)) return false;
   sysctl_register_oid(&sysctl__kern_t30_vdec_test);
   sysctl_register_oid(&sysctl__kern_t30_vdec_dump);
+  sysctl_register_oid(&sysctl__kern_t30_vdec_mode);
   if (fake) {
     hardware.write(t30vdec::kSpm + 0x16c, t30vdec::kDisplay); hardware.write(t30vdec::kSpm + 0x170, t30vdec::kDisplay);
     hardware.write(t30vdec::kTop + 0xf0, t30vdec::kSlowSource << 8); hardware.write(t30vdec::kControl, 0x1112);
@@ -321,7 +343,8 @@ struct StreamMemory {      // a client's share as the CPU sees it: not cached, w
     __asm__ volatile("dsb sy" ::: "memory");
   }
 };
-using Stream = t30vdec::Stream<Hardware, StreamMemory>;
+using Stream = t30vdec::AnyStream<Hardware, StreamMemory>; using HevcStream = t30vdec::HevcStream<Hardware, StreamMemory>; using H264Stream = t30vdec::H264Stream<Hardware, StreamMemory>;
+static constexpr size_t kStreamSize = sizeof(H264Stream) > sizeof(HevcStream) ? sizeof(H264Stream) : sizeof(HevcStream);
 }
 
 class T30VdecClient : public IOUserClient {
@@ -340,7 +363,7 @@ private:
   void shut();      // with testLock
   StreamMemory memory;
   void *place = nullptr; Stream *stream = nullptr; uint8_t *unit = nullptr;
-  uint32_t unitBytes = 0, wanted = 0; t30vdec::Shares::Share share; bool cached = false;
+  uint32_t unitBytes = 0, wanted = 0, codec = kT30VdecHevc; t30vdec::Shares::Share share; bool cached = false;
 };
 
 static bool mayDecode(task_t task, void *securityID)
@@ -358,7 +381,8 @@ OSDefineMetaClassAndStructors(T30VdecClient, IOUserClient)
 // IOUserClientClass, without our checks (metal36 in the emulator: "nobody" got in). So no IOUserClientClass here, and the client checks again itself.
 IOReturn T30Vdec::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *, IOUserClient **handler)
 {
-  if (type > testBytes >> 20) return kIOReturnNoMemory;
+  if (type >> 16 >= kT30VdecCodecs) return kIOReturnUnsupported;
+  if ((type & 0xffff) > testBytes >> 20) return kIOReturnNoMemory;
   if (!offered) return kIOReturnNotReady;
   if (!mayDecode(owningTask, securityID)) return kIOReturnNotPrivileged;
   T30VdecClient *c = new T30VdecClient;
@@ -371,7 +395,7 @@ IOReturn T30Vdec::newUserClient(task_t owningTask, void *securityID, UInt32 type
 
 bool T30VdecClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
-  wanted = type << 20;      // newUserClient has checked it
+  wanted = (type & 0xffff) << 20; codec = type >> 16;      // newUserClient has checked them
   return mayDecode(owningTask, securityID) && IOUserClient::initWithTask(owningTask, securityID, type);
 }
 
@@ -381,8 +405,11 @@ bool T30VdecClient::start(IOService *provider)
   IOLockLock(testLock);
   bool good = testResult != 3 && shares.take(testBytes, wanted, share);
   if (good) {
-    place = IOMallocZero(sizeof(Stream));
-    if (place) { memory.from = share.from; stream = new (place) Stream(engine, memory, testAt + share.from, share.bytes); }
+    place = IOMallocZero(kStreamSize);
+    if (place) {
+      memory.from = share.from; const uint32_t at = testAt + share.from;
+      if (codec == kT30VdecH264) { H264Stream *s = new (place) H264Stream(engine, memory, at, share.bytes); s->experiment(&lab); stream = s; } else stream = new (place) HevcStream(engine, memory, at, share.bytes);
+    }
     if (stream) { unitBytes = stream->unitBytes(); unit = static_cast<uint8_t *>(IOMallocZero(unitBytes)); }
     good = unit && stream->open();
     if (!good) shut();
@@ -398,7 +425,7 @@ void T30VdecClient::shut()
   if (stream && !engine.count()) hardware.known = testResult != 3 && engine.proven;
   if (share.bytes) shares.give(share);
   share = {}; stream = nullptr;
-  if (place) { IOFree(place, sizeof(Stream)); place = nullptr; }
+  if (place) { IOFree(place, kStreamSize); place = nullptr; }
   if (unit) { IOFree(unit, unitBytes); unit = nullptr; }
 }
 
@@ -457,6 +484,7 @@ IOReturn T30VdecClient::decode(IOExternalMethodArguments *args)      // the unit
   }
   T30VdecAbiPicture &p = *static_cast<T30VdecAbiPicture *>(args->structureOutput);
   stream->decode(unit, bytes, p);
+  if (codec == kT30VdecH264 && !labSaid && p.status == kT30VdecPicture) sayLab();
   if (cached && p.status == kT30VdecPicture) { memory.renew(p.lumaAt, p.lumaBytes); memory.renew(p.chromaAt, p.chromaBytes); }
   return kIOReturnSuccess;
 }
@@ -470,7 +498,7 @@ IOReturn T30VdecClient::method(OSObject *target, void *, IOExternalMethodArgumen
   else switch (args->selector) {
   case kT30VdecInfo: c->stream->info(*static_cast<T30VdecAbiInfo *>(args->structureOutput)); break;
   case kT30VdecDecode: rc = args->structureOutput ? c->decode(args) : kIOReturnBadArgument; break;
-  case kT30VdecRelease: if (args->scalarInput[0] < t30hevc::kSlots) c->stream->release(static_cast<uint32_t>(args->scalarInput[0])); else rc = kIOReturnBadArgument; break;
+  case kT30VdecRelease: if (args->scalarInput[0] < t30h264::kSlots) c->stream->release(static_cast<uint32_t>(args->scalarInput[0])); else rc = kIOReturnBadArgument; break;
   case kT30VdecFlush: c->stream->flush(); break;
   default: rc = kIOReturnUnsupported;
   }

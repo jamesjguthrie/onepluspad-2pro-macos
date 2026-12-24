@@ -3,7 +3,7 @@
 
 An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet with a MediaTek Helio G99 (MT6789).
 
-> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's complete macOS from its own storage and logs in to the desktop, drawn by the GPU, with touch as a one-finger pointer, all eight CPUs, video decoding in hardware and charging. The desktop is still slow (about 10 to 12 frames a second with the animated wallpaper), and there is no network, sound or sleep. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
+> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's complete macOS from its own storage and logs in to the desktop, drawn by the GPU, with touch as a one-finger pointer, all eight CPUs, video decoding in hardware and charging. The desktop is still slow (about 15 to 19 frames a second with the animated wallpaper), and there is no network, sound or sleep. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
 
 **This is a fork of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)**, which runs macOS on the OnePlus Pad 2 Pro. That project did the groundwork this one stands on: the XNU patches for non-Apple hardware, the kernel build and the kernel collection linker. This fork branched off at its v0.10.3. Its own README is kept in [English](docs/oneplus-pad-2-pro/README.en.md) and [Chinese](docs/oneplus-pad-2-pro/README.md). **Never flash its images to a Doogee**, and please do not report Doogee problems to that project.
 
@@ -11,7 +11,7 @@ An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet wit
 
 ## Status
 
-As of 23 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
+As of 24 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 
 | What | In the emulator (QEMU) | On the tablet |
 | --- | --- | --- |
@@ -34,12 +34,12 @@ As of 23 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | GPU (Mali-G57 MC2) at 990 MHz: our kernel driver `T30Mali` | ❌ No GPU in QEMU | ✅ 12 of 12 self-tests; address spaces, buffers, job submission, fences, fault recovery, memory shared with the CPU |
 | Vulkan: Mesa's PanVK, extended for this GPU generation (Valhall v9) and for macOS | ❌ | ✅ Reports Vulkan 1.3 by Mesa's own rule. Not certified: the parts of the Khronos conformance tests run so far pass, except one timestamp test that fails only after certain others |
 | Metal: the OnePlus project's Metal-to-Vulkan translator on top of that, as the plugin `T30MaliMetal` | ❌ | ✅ Used by `WindowServer` and the apps |
-| **Video decoder: HEVC (H.265) in hardware**, 8 and 10 bits, up to 4096x2160, for every program through VideoToolbox | Driver starts; no decoder hardware in QEMU | ✅ See [Video decoding](#video-decoding) |
+| **Video decoder: HEVC (H.265) and H.264 in hardware**, 8 and 10 bits, up to 4096x2160, for every program through VideoToolbox | Driver starts; no decoder hardware in QEMU | ✅ See [Video decoding](#video-decoding) |
 | A built-in network interface `en0` (no hardware behind it yet), which `WindowServer` waits for | ✅ | Not tried |
 | Battery and charger (MT6375): readings, input and charge current from what the USB-C port offers, charge LED, fuel gauge, a battery for macOS | Made-up readings | ✅ Charges under macOS to 4.4 V and stops as Android does; LED red while charging, green when full |
 | Real-time clock (MT6366): the date survives a restart | Made-up time | ✅ |
 | CPU clocks: both core types at full speed (2.0 and 2.2 GHz) | ❌ | ✅ |
-| Desktop | ❌ | ✅ Works, slowly: 10 to 12 frames a second with the animated wallpaper playing (measured before the wallpaper used the hardware decoder) |
+| Desktop | ❌ | ✅ Works, slowly: 15 to 19 frames a second with the animated wallpaper playing, depending on the open windows |
 | Network, Bluetooth, sound, sleep, cameras | ❌ | ❌ |
 
 Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from a few starts.
@@ -48,18 +48,22 @@ Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the tw
 
 ### Video decoding
 
-The Helio G99 has a video decoder, and macOS has no driver for it. Ours, [`T30Vdec`](tools/doogee-t30-pro/drivers/T30Vdec.cpp), runs it with our own code: it reads the HEVC headers ([`T30Hevc.h`](tools/doogee-t30-pro/drivers/T30Hevc.h)), works out the decoder's registers ([`T30HevcHw.h`](tools/doogee-t30-pro/drivers/T30HevcHw.h)), and shares the decoder between up to eight programs. A plug-in for VideoToolbox ([`userland/t30vt`](tools/doogee-t30-pro/userland/t30vt/)) offers it to every program; macOS plays the animated wallpaper with it.
+The Helio G99 has a video decoder, and macOS has no driver for it. Ours, [`T30Vdec`](tools/doogee-t30-pro/drivers/T30Vdec.cpp), runs it with our own code: it reads the video's headers ([`T30Hevc.h`](tools/doogee-t30-pro/drivers/T30Hevc.h), [`T30H264.h`](tools/doogee-t30-pro/drivers/T30H264.h)), works out the decoder's registers ([`T30HevcHw.h`](tools/doogee-t30-pro/drivers/T30HevcHw.h), [`T30H264Hw.h`](tools/doogee-t30-pro/drivers/T30H264Hw.h)), and shares the decoder between up to eight programs. A plug-in for VideoToolbox ([`userland/t30vt`](tools/doogee-t30-pro/userland/t30vt/)) offers it to every program: macOS plays the animated wallpaper with it, and QuickLook and `avconvert` read MP4 files with it.
 
-Measured on the tablet with a 2848x1600, 10-bit video:
+Measured on the tablet with a 2848x1600, 10-bit HEVC video and the display off:
 
 | | Hardware | Apple's software decoder |
 | --- | --- | --- |
-| Fastest, pictures a second | 59 | 41 |
-| Processor time at 30 pictures a second (100 % = one core) | 41 % | 160 % |
+| Fastest, pictures a second | 69 | 59 |
+| Processor time at 30 pictures a second (100 % = one core) | 46 % | 160 % (measured a day earlier) |
 
-- **Correctness.** Test streams (HEVC's official conformance streams and our own) were compared picture by picture with ffmpeg. Straight from the decoder, 258 of 266 streams are identical, and the other 8, which ffmpeg shows differently, are right by the checksums inside the streams.
-- **Through VideoToolbox,** 264 of 270 streams played in hardware. The other six are outside the driver's limits, and macOS played them in software.
-- **Limits.** Only HEVC Main and Main 10. A stream that changes its picture size in the middle loses that part. H.264 comes next. About 40 % of a core still goes into turning the decoder's tiles into rows, which the GPU could do.
+Test streams (the official conformance streams of both formats and our own) were compared picture by picture with ffmpeg:
+
+- **H.264.** Through VideoToolbox, 229 of 247 streams played in hardware, and all of their 18,698 pictures are identical. Three more stop partway, at parts that the driver refuses. The other 15 went to Apple's software decoder, which could play one of them. Those 18 use 4:2:2 colour, slice groups or switching pictures, or are too small for the driver.
+- **HEVC.** Straight from the decoder, 258 of 266 streams are identical, and the other 8, which ffmpeg shows differently, are right by the checksums inside the streams. Through VideoToolbox, 264 of 270 streams played in hardware. The other six are outside the driver's limits, and macOS played them in software.
+- **Long runs.** 1.2 million H.264 pictures without a hang, and one stream of 67,000 pictures, all identical.
+- **A fault of the chip.** In interlaced H.264 whose lower field comes first, the decoder works out wrong distances between pictures. The driver gives it numbers that make up for that.
+- **Limits.** HEVC Main and Main 10. H.264 with 8 or 10 bits and 4:2:0 colour, also interlaced, without slice groups. A stream that changes its picture size in the middle loses that part. The driver polls the decoder instead of using its interrupt. Turning the decoder's tiles into rows still takes much of the processor time above; the GPU could do it.
 - **Left out of this repository:** recordings of the register steps that the vendor's library makes for three small clips, used only by the driver's self-tests 3 to 6. Stand-ins take their place, and the driver then refuses those tests.
 
 ## Milestones
@@ -85,7 +89,8 @@ Measured on the tablet with a 2848x1600, 10-bit video:
 | ✅ | **Desktop on the GPU**: the Mali-G57 kernel driver, PanVK, and Metal on top of Vulkan as the OnePlus project does for its Adreno | Yes |
 | ✅ | **Battery, charging, clock**: charger, fuel gauge, charge LED, real-time clock, full CPU and GPU speed | Yes |
 | ✅ | **HEVC video in hardware**, for every program through VideoToolbox | Yes |
-| ⬜ | **H.264 video in hardware** | Started |
+| ✅ | **H.264 video in hardware**, for every program through VideoToolbox | Yes |
+| ⬜ | **Key store**: macOS's key service in software, so that programs can ask whether the tablet is unlocked | Started |
 | ⬜ | **A smooth desktop**: frames shown by the display controller instead of copied by the CPU, cheaper GPU work per frame | |
 | ⬜ | **Remaining hardware**: display control, Wi-Fi, Bluetooth, sound and sleep | |
 
@@ -106,8 +111,9 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **Restart loop.** After a watchdog restart the tablet can restart every 25 seconds for about 13 minutes with a dark screen, then recover by itself. Orderly restarts go through PSCI and have not done this.
 - **A panic's text is saved once.** The driver writes the last 60 KiB of the console to the saved log at the panic, and the next start prints it to the live log. On the tablet only the first save happens before the watchdog restart, so the text may end before the backtrace.
 - **The memory test covers most, not all, of the RAM.** `t30-memtest` ([`rootdisk/tests/`](tools/doogee-t30-pro/rootdisk/tests/)) wires all free memory but about 540 MiB and checks it with eight patterns: 6656 MiB, 10 passes, no errors on the tablet. The memory already in use when it starts is not tested, and a fault would be reported by virtual address only.
-- **The desktop is slow.** With the animated wallpaper the GPU needs 60 to 80 ms for a frame, and the CPU another 20 ms to copy it to the screen. Transparency is switched off to help. The first minutes after an update are slower still, while shaders are compiled again.
-- **Typing is hard.** There is no keyboard yet, and macOS's on-screen keyboard has appeared only once on the login screen. The account logs in by itself for that reason.
+- **The desktop is slow.** With the animated wallpaper the GPU needs about 35 to 45 ms for a frame, and the CPU another 20 ms to copy it to the screen. Transparency is switched off to help. The first minutes after an update are slower still, while shaders are compiled again.
+- **Typing is slow.** There is no keyboard yet. macOS's on-screen keyboard comes up by itself since two of its settings were added ([`t30osk.c`](tools/doogee-t30-pro/userland/t30osk/t30osk.c) shows and hides it from the command line). Whether it always comes up on the lock screen is not known yet, so the account logs in by itself.
+- **Games may hang at their start.** The kernel has no `AppleKeyStore` service yet, so macOS cannot tell whether the tablet has been unlocked, and Game Center's `gamed` quits. Chess, for example, waited for it forever. Chess runs once that service is switched off.
 - **One Vulkan conformance test fails** (a multiview timestamp query), but only when the whole list runs before it; alone it passes. The full conformance suite has not been run.
 - **`en0` is a placeholder.** It has no hardware behind it and never has a link. It exists because macOS's time-sync service (and `WindowServer` behind it) waits for a built-in network interface. Its address is a locally administered one, the same on every tablet.
 - **`mobileactivationd` is stopped and retried every 10 seconds.** It needs Apple's activation identity, which only Apple hardware has. It is left that way on purpose: nothing here pretends to be an Apple device.

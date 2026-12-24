@@ -1,19 +1,20 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Build T30MaliMetal.bundle (the Metal plugin of T30Mali's AGXAccelerator) on the build host (nas, ~/doogee-macos).
-# usage: build.sh [PANVK_PAYLOAD_TAR]   (default build/panvk/pay-vkm10.tar: PanVK + libt30vkentry, already signed and trusted)
+# usage: build.sh PANVK_PAYLOAD_TAR   (e.g. build/panvk/pay-vkm23.tar: PanVK + libt30vkentry, already signed and trusted). No default: THIS copy of PanVK is
+# the one the desktop runs, so after every new PanVK the bundle has to be built again (metal17 to metal41 carried an old one unnoticed).
 #   -> build/t30metal/out/T30MaliMetal.bundle and build/t30metal/out/cdhash-files.txt (the Mach-O files the trust cache needs)
-# Upstream 0.13.0's recipe (tools/build-support/metal.py, graphics.py): NativeMetal's frontend + abort reporter (MIT, compiled from
-# up13/userland/metal/NativeMetal unchanged) and its Rust bridge over metal2vulkan (m2v-t30: the 46e7cc96 pin with upstream's
+# Upstream 0.14.1's recipe (tools/build-support/metal.py, graphics.py): NativeMetal's frontend + abort reporter (MIT, compiled from
+# up14/userland/metal/NativeMetal unchanged) and its Rust bridge over metal2vulkan (m2v-t30: the 46e7cc96 pin with upstream's
 # userland/metal/patches applied, as the probe uses), our plugin (T30MaliMetalPlugin.mm), linked as a bundle against a stub IOGPU.
 # Differences from upstream: -mcpu=cortex-a55+pauth everywhere (the T30's ISA; clang's arm64e default apple-m1 has SHA3/LRCPC2), PanVK
 # through libt30vkentry.dylib instead of Turnip, one ad-hoc signature (rcodesign) whose CDHashes go into the boot image's trust cache.
 set -eu
 cd ~/doogee-macos
-PAY=${1:-build/panvk/pay-vkm10.tar}
+PAY=${1:?PanVK payload}
 RUST=nightly-2026-09-05
 B=build/t30metal
-UP=up13/userland/metal
+UP=up14/userland/metal
 rm -rf $B/obj $B/out $B/stage
 mkdir -p $B/obj $B/out $B/stage $B/bridge/src $B/frameworks/IOGPU.framework
 ln -sfn ../../../../$UP/NativeMetal $B/bridge/src/NativeMetal
@@ -54,7 +55,7 @@ codegen-units = 1
 trim-paths = "all"
 EOF
 # In the panvk-host image (LLVM 21, Apple ld and rcodesign in /opt/apple-toolchain, the SDK at /sdk), with network for build-std.
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/w" -v "$PWD/inputs/MacOSX26.1.sdk:/sdk:ro" -w /w -e HOME=/w/$B \
+docker run --rm ${CPUS:+--cpus $CPUS} --user "$(id -u):$(id -g)" -v "$PWD:/w" -v "$PWD/inputs/MacOSX26.1.sdk:/sdk:ro" -w /w -e HOME=/w/$B \
   -e RUSTUP_HOME=/w/rust/rustup -e CARGO_HOME=/w/rust/cargo -e PATH=/w/rust/cargo/bin:/usr/lib/llvm-21/bin:/usr/local/bin:/usr/bin:/bin \
   panvk-host bash -euc '
 B='$B' RUST='$RUST' UP='$UP'
@@ -89,9 +90,10 @@ cp $B/bridge/target/arm64e-apple-darwin/release/libnative_metal_bridge.a $B/obj/
 # 3. the bundle (upstream graphics.py): plugin + frontend + reporter + bridge, the IOGPU stub for IOGPUMetalDevice
 O=$B/out/T30MaliMetal.bundle/Contents
 mkdir -p $O/MacOS
-$T/aarch64-apple-darwin-ld -arch arm64e -platform_version macos 14.0 26.1 -syslibroot /sdk -F $B/frameworks -bundle -dead_strip -S \
+$T/aarch64-apple-darwin-ld -arch arm64e -platform_version macos 14.0 26.1 -syslibroot /sdk -F $B/frameworks -F /sdk/System/Library/PrivateFrameworks -bundle -dead_strip -S \
   -o $O/MacOS/T30MaliMetal $B/obj/plugin.o $B/obj/frontend.o $B/obj/reporter.o $B/obj/libnative_metal_bridge.a \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework IOGPU \
+  -weak_framework FramePacing \
   -lobjc -lc++ -lSystem -liconv
 cp $B/stage/lib/libvulkan_panfrost.dylib $B/stage/lib/libt30vkentry.dylib $O/MacOS/
 python3 - "$O/Info.plist" <<EOF

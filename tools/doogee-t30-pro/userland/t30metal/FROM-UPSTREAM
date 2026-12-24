@@ -1,6 +1,6 @@
 SPDX-License-Identifier: BSD-2-Clause-Patent
-T30MaliMetal: the Metal plugin bundle for T30Mali's AGXAccelerator, after upstream 0.13.0 (onepluspad-2pro-macos, build host
-~/doogee-macos/up13). Facts and code taken, with their licences:
+T30MaliMetal: the Metal plugin bundle for T30Mali's AGXAccelerator, after upstream 0.13.0, compiled with the frontend of
+0.14.1 (onepluspad-2pro-macos f28ed30f, build host ~/doogee-macos/up14). Facts and code taken, with their licences:
 - T30MaliMetalPlugin.mm: upstream userland/metal/macOS-DroidVM/overlay/metal/NativeAdrenoMetalPlugin.mm (macOS-DroidVM 854aac22,
   BSD-2-Clause-Patent). Our changes: class T30MaliMetalDevice and log prefixes T30MaliMetal / "T30 Metal"; the Vulkan driver is
   libt30vkentry.dylib beside the plugin (PanVK behind it) instead of Turnip's libvulkan_freedreno.dylib; PAN_I_WANT_A_BROKEN_VULKAN_DRIVER

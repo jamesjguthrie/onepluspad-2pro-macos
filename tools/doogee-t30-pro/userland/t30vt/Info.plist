@@ -29,5 +29,20 @@
         <key>2</key><dict><key>VTMaxPlaybackLevel</key><integer>153</integer></dict>
       </dict>
     </dict>
+  </dict><dict>
+    <key>CMClassID</key><string>com.apple.videotoolbox.videodecoder</string>
+    <key>CMClassImplementationID</key><string>org.t30.videodecoder.avc</string>
+    <key>CMClassImplementationName</key><string>MT6789 H.264 decoder</string>
+    <key>CMClassImplementationVersion</key><integer>1</integer>
+    <key>CMFactoryFunction</key><string>T30VideoDecoder_CreateInstance</string>
+    <key>CMManufacturer</key><string>T30 port</string>
+    <key>CMCopyright</key><string>BSD-2-Clause-Patent</string>
+    <key>CMExecutableArchitectures</key><array><string>arm64</string><string>arm64e</string></array>
+    <key>CMMatchingInfo</key><dict>
+      <key>VTCodecType</key><string>avc1</string>
+      <key>VTIsHardwareAccelerated</key><true/>
+      <key>VTRating</key><integer>400</integer>
+      <key>VTSupportedProfileArray</key><array><integer>1</integer><integer>2</integer><integer>3</integer></array>
+    </dict>
   </dict></array>
 </dict></plist>

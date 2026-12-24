@@ -12,8 +12,8 @@ static void untile8(const uint8_t *from, uint32_t width, uint32_t height, uint32
   for (uint32_t y = 0; y < height; y++) for (uint32_t x = 0; x < width; x += 16)
     memcpy(&out[size_t(y) * width + x], from + (size_t(y / rows) * (stored / 16) + x / 16) * 16 * rows + (y % rows) * 16, std::min(16u, width - x));
 }
-// 10 bits: every 16 x 4 samples take 80 bytes: 16 with the low two bits, 64 with the high eight. What is unknown until the tablet has shown it:
-// how the low bits lie. mode 0: byte x holds column x, row r in bits 2r (MT2110T); 1: sample by sample along the rows, 4 a byte (MT2110R);
+// 10 bits: every 16 x 4 samples take 80 bytes: 16 with the low two bits, 64 with the high eight. Seen on the tablet,
+// how the low bits lie. mode 0: byte x holds column x, row r in bits 2r (MT2110T): HEVC; 1: sample by sample along the rows, 4 a byte (MT2110R): H.264;
 // 2 and 3: the same with the low bits behind the high ones.
 static void untile10(const uint8_t *from, uint32_t width, uint32_t height, uint32_t stored, uint32_t rows, int mode, std::vector<uint8_t> &out)
 {
