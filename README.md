@@ -3,7 +3,7 @@
 
 An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet with a MediaTek Helio G99 (MT6789).
 
-> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's complete macOS from its own storage and logs in to the desktop, drawn by the GPU, with touch as a one-finger pointer, all eight CPUs, video decoding in hardware and charging. Moving a window runs at about 45 to 55 frames a second, less with more windows open, and there is no network, sound or sleep. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
+> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's complete macOS from its own storage and logs in to the desktop, drawn by the GPU, with touch as a one-finger pointer, all eight CPUs, video decoding in hardware and charging. Moving a window runs at about 43 to 55 frames a second, less with more windows open, and there is no network, sound or sleep. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
 
 **This is a fork of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)**, which runs macOS on the OnePlus Pad 2 Pro. That project did the groundwork this one stands on: the XNU patches for non-Apple hardware, the kernel build and the kernel collection linker. This fork branched off at its v0.10.3. Its own README is kept in [English](docs/oneplus-pad-2-pro/README.en.md) and [Chinese](docs/oneplus-pad-2-pro/README.md). **Never flash its images to a Doogee**, and please do not report Doogee problems to that project.
 
@@ -57,9 +57,9 @@ A test program moves a window in a circle while the display driver counts the fr
 | 24 December | Start: the CPU turns and copies each frame (19 ms) | 27 |
 | 24 December | The GPU turns it (5 ms), into one of two buffers | 33 |
 | 25 December | The picture unit turns it; Core Animation starts a frame without waiting for the next refresh; the Metal driver is built with a profile of its own work | 36 to 37 |
-| 25 December | `WindowServer` hands over a frame before it is fully translated for the GPU, and the threads that share a GPU connection no longer wait for one lock | 46 to 55 |
+| 25 December | `WindowServer` hands over a frame before it is fully translated for the GPU, and the threads that share a GPU connection no longer wait for one lock | 43 to 55 |
 
-The open windows were not exactly the same each time, so the table shows the direction rather than the worth of each step. In one test scene the profile-guided build brought the driver's processor time for a frame from 8.0 to 4.3 ms.
+The open windows were not exactly the same each time, so the table shows the direction rather than the worth of each step. The last row is nine measurements in two sessions; the latest five, with one other window open, lie between 43 and 47. In one test scene the profile-guided build brought the driver's processor time for a frame from 8.0 to 4.3 ms.
 
 What costs most now is large windows that let the ones behind show through: with a system dialog open it was 31 to 34 frames a second. The programs behind these figures are in [`userland/`](tools/doogee-t30-pro/userland/): `t30move` moves the window, `t30wins` lists what is on the screen, `cabench` measures the Metal driver alone.
 
