@@ -906,6 +906,11 @@ Doogee T30 Pro port (tools/doogee-t30-pro, docs/doogee-t30-pro)
     CMBaseObjectSPI.h and VTVideoDecoderSPI.h, Copyright (C) 2020 Apple Inc.
   - drivers/T30VdecClip.h: one picture of ffmpeg's test pattern, encoded with
     x265 for this project.
+  - drivers/T30MaliTurn.h: machine code that Mesa's compiler (MIT) made from
+    userland/turn/turn.comp.
+  - MediaTek's published kernel sources for related chips were read for what
+    the registers of the picture unit mean (drivers/T30MdpUnit.h); no code was
+    copied from them.
   - HelioDarwin (https://github.com/squeeeezy/HelioDarwin, XNU on another
     MT6789 device) was read as a reference for the storage driver; no code
     was copied from it.

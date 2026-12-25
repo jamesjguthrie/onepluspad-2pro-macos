@@ -13,7 +13,9 @@ set -eu
 cd ~/doogee-macos
 PAY=${1:?PanVK payload}
 RUST=nightly-2026-09-05
-B=build/t30metal
+# A variant beside the normal build: B=build/t30metal-NAME (same depth) OPT=s|2|3 RF='more rustc flags' LX='more linker input' build.sh PAYLOAD
+B=${B:-build/t30metal}
+OPT=${OPT:-3}; case $OPT in s|z) OPT="\"$OPT\"";; esac
 UP=up14/userland/metal
 rm -rf $B/obj $B/out $B/stage
 mkdir -p $B/obj $B/out $B/stage $B/bridge/src $B/frameworks/IOGPU.framework
@@ -49,13 +51,15 @@ metal2vulkan-runtime = { path = "src/metal2vulkan/crates/metal2vulkan-runtime" }
 libc = "0.2"
 [profile.release]
 panic = "unwind"
+opt-level = OPTLEVEL
 debug = 1
 lto = "fat"
 codegen-units = 1
 trim-paths = "all"
 EOF
+sed -i "s/^opt-level = OPTLEVEL$/opt-level = $OPT/" $B/bridge/Cargo.toml
 # In the panvk-host image (LLVM 21, Apple ld and rcodesign in /opt/apple-toolchain, the SDK at /sdk), with network for build-std.
-docker run --rm ${CPUS:+--cpus $CPUS} --user "$(id -u):$(id -g)" -v "$PWD:/w" -v "$PWD/inputs/MacOSX26.1.sdk:/sdk:ro" -w /w -e HOME=/w/$B \
+docker run --rm ${CPUS:+--cpus $CPUS} --user "$(id -u):$(id -g)" -e RF="${RF:-}" -e LX="${LX:-}" -v "$PWD:/w" -v "$PWD/inputs/MacOSX26.1.sdk:/sdk:ro" -w /w -e HOME=/w/$B \
   -e RUSTUP_HOME=/w/rust/rustup -e CARGO_HOME=/w/rust/cargo -e PATH=/w/rust/cargo/bin:/usr/lib/llvm-21/bin:/usr/local/bin:/usr/bin:/bin \
   panvk-host bash -euc '
 B='$B' RUST='$RUST' UP='$UP'
@@ -80,7 +84,7 @@ s[\"llvm-target\"] = \"arm64e-apple-macosx\"; s[\"abi\"] = \"pauthtest\"; s[\"ll
 s[\"cpu\"] = \"cortex-a55\"; s[\"features\"] = \"+pauth\"
 s[\"metadata\"] = {\"description\": \"ARM64e Apple Darwin with clang arm64e pointer authentication\", \"host_tools\": True, \"std\": True, \"tier\": 3}
 json.dump(s, open(\"$B/bridge/arm64e-apple-darwin.json\", \"w\"), indent=2)"
-export NMB_RUNTIME_ID=upstream-rate-map-20261113 RUSTFLAGS=-Zpointer-authentication=-init-fini MACOSX_DEPLOYMENT_TARGET=14.0 SDKROOT=/sdk \
+export NMB_RUNTIME_ID=upstream-rate-map-20261113 RUSTFLAGS="-Zpointer-authentication=-init-fini $RF" MACOSX_DEPLOYMENT_TARGET=14.0 SDKROOT=/sdk \
   NMB_FIXTURE_AIR=/w/$B/obj/runtime_examples.air NMB_FC_AIR=/w/$B/obj/function_constant.air NMB_SCANOUT_AIR=/w/$B/obj/scanout_convert.air \
   CRATE_CC_NO_DEFAULTS=1 CC_arm64e_apple_darwin=clang CXX_arm64e_apple_darwin=clang++ AR_arm64e_apple_darwin=llvm-ar \
   CFLAGS_arm64e_apple_darwin="$CPU -O2" CXXFLAGS_arm64e_apple_darwin="-isysroot /sdk -mcpu=cortex-a55+pauth"
@@ -91,7 +95,7 @@ cp $B/bridge/target/arm64e-apple-darwin/release/libnative_metal_bridge.a $B/obj/
 O=$B/out/T30MaliMetal.bundle/Contents
 mkdir -p $O/MacOS
 $T/aarch64-apple-darwin-ld -arch arm64e -platform_version macos 14.0 26.1 -syslibroot /sdk -F $B/frameworks -F /sdk/System/Library/PrivateFrameworks -bundle -dead_strip -S \
-  -o $O/MacOS/T30MaliMetal $B/obj/plugin.o $B/obj/frontend.o $B/obj/reporter.o $B/obj/libnative_metal_bridge.a \
+  -o $O/MacOS/T30MaliMetal $B/obj/plugin.o $B/obj/frontend.o $B/obj/reporter.o $B/obj/libnative_metal_bridge.a $LX \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework IOGPU \
   -weak_framework FramePacing \
   -lobjc -lc++ -lSystem -liconv

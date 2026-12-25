@@ -3,15 +3,15 @@
 
 An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet with a MediaTek Helio G99 (MT6789).
 
-> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's complete macOS from its own storage and logs in to the desktop, drawn by the GPU, with touch as a one-finger pointer, all eight CPUs, video decoding in hardware and charging. The desktop is still slow (about 15 to 19 frames a second with the animated wallpaper), and there is no network, sound or sleep. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
+> **There is nothing to install, and nothing here is for daily use.** The tablet starts Apple's complete macOS from its own storage and logs in to the desktop, drawn by the GPU, with touch as a one-finger pointer, all eight CPUs, video decoding in hardware and charging. Moving a window runs at about 45 to 55 frames a second, less with more windows open, and there is no network, sound or sleep. Running it **replaces Android** in the tablet's data partition. Everything has been tried on one tablet only, and a wrong step can leave a tablet unable to start.
 
 **This is a fork of [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)**, which runs macOS on the OnePlus Pad 2 Pro. That project did the groundwork this one stands on: the XNU patches for non-Apple hardware, the kernel build and the kernel collection linker. This fork branched off at its v0.10.3. Its own README is kept in [English](docs/oneplus-pad-2-pro/README.en.md) and [Chinese](docs/oneplus-pad-2-pro/README.md). **Never flash its images to a Doogee**, and please do not report Doogee problems to that project.
 
-[Status](#status) · [Milestones](#milestones) · [Known issues](#known-issues) · [How it works](#how-it-works) · [Building](#building) · [Licensing](#licensing)
+[Status](#status) · [Desktop speed](#desktop-speed) · [Video decoding](#video-decoding) · [Milestones](#milestones) · [Known issues](#known-issues) · [How it works](#how-it-works) · [Building](#building) · [Licensing](#licensing)
 
 ## Status
 
-As of 24 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
+As of 25 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 
 | What | In the emulator (QEMU) | On the tablet |
 | --- | --- | --- |
@@ -30,8 +30,9 @@ As of 24 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | A panic's text is saved and printed at the next start | ✅ | ✅ |
 | Touch screen: our I2C driver, read by interrupt | Input device only, with made-up touches | ✅ As a pointer: one finger moves it, a tap clicks, a drag drags. The driver reads up to 10 fingers, but macOS does not take them as multi-touch yet |
 | macOS's full system volume (Apple's 27.3 system, Preboot and Data volumes) from `userdata` | ✅ | ✅ Logs in by itself to a local account; Finder, Dock and System Settings run; root command line over USB |
-| Display: the bootloader's framebuffer as a macOS display (the OnePlus project's `NativeGopDisplay`), turned to landscape | ✅ | ✅ Each frame is copied there by the CPU (about 20 ms) after the GPU has finished it |
-| GPU (Mali-G57 MC2) at 990 MHz: our kernel driver `T30Mali` | ❌ No GPU in QEMU | ✅ 12 of 12 self-tests; address spaces, buffers, job submission, fences, fault recovery, memory shared with the CPU |
+| Display: the bootloader's framebuffer as a macOS display (the OnePlus project's `NativeGopDisplay`), turned to landscape | ✅ | ✅ Two frame buffers, shown in turn |
+| Turning each frame for the portrait panel with the chip's picture unit (MediaTek calls it MDP): our driver `T30Mdp` | Against a model of the unit | ✅ 2560x1600 in 7.0 ms, right to the pixel, beside the GPU's own work; the GPU or the CPU does it if the unit cannot |
+| GPU (Mali-G57 MC2) at 990 MHz: our kernel driver `T30Mali` | ❌ No GPU in QEMU | ✅ 13 of 13 self-tests; address spaces, buffers, job submission, fences, fault recovery, memory shared with the CPU |
 | Vulkan: Mesa's PanVK, extended for this GPU generation (Valhall v9) and for macOS | ❌ | ✅ Reports Vulkan 1.3 by Mesa's own rule. Not certified: the parts of the Khronos conformance tests run so far pass, except one timestamp test that fails only after certain others |
 | Metal: the OnePlus project's Metal-to-Vulkan translator on top of that, as the plugin `T30MaliMetal` | ❌ | ✅ Used by `WindowServer` and the apps |
 | **Video decoder: HEVC (H.265) and H.264 in hardware**, 8 and 10 bits, up to 4096x2160, for every program through VideoToolbox | Driver starts; no decoder hardware in QEMU | ✅ See [Video decoding](#video-decoding) |
@@ -39,13 +40,28 @@ As of 24 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 | Battery and charger (MT6375): readings, input and charge current from what the USB-C port offers, charge LED, fuel gauge, a battery for macOS | Made-up readings | ✅ Charges under macOS to 4.4 V and stops as Android does; LED red while charging, green when full |
 | Real-time clock (MT6366): the date survives a restart | Made-up time | ✅ |
 | CPU clocks: both core types at full speed (2.0 and 2.2 GHz) | ❌ | ✅ |
-| Desktop | ❌ | ✅ Works, slowly: 15 to 19 frames a second with the animated wallpaper playing, depending on the open windows |
+| Desktop | ❌ | ✅ Works; see [Desktop speed](#desktop-speed) |
 | Key store: the OnePlus project's software `AppleKeyStore`, with key material of the tablet's own | ✅ Its host tests and 38 checks on each core type | ✅ The automatic login unlocks it, the lock screen locks it and the password unlocks it; Game Center's service runs |
 | Network, Bluetooth, sound, sleep, cameras | ❌ | ❌ |
 
 Emulator results are split between an emulated Cortex-A55 and Cortex-A76, the two core types in the Helio G99. Apple's programs run unmodified and code signature checks stay on. Most tablet results come from a few starts.
 
 **All the code behind these results is now in the repository**, under [`tools/doogee-t30-pro/`](tools/doogee-t30-pro/). It is the code as it runs here, not yet a build kit: see [Building](#building).
+
+### Desktop speed
+
+A test program moves a window in a circle while the display driver counts the frames it shows. The panel can show 60 a second.
+
+| | What changed | Frames a second |
+| --- | --- | --- |
+| 24 December | Start: the CPU turns and copies each frame (19 ms) | 27 |
+| 24 December | The GPU turns it (5 ms), into one of two buffers | 33 |
+| 25 December | The picture unit turns it; Core Animation starts a frame without waiting for the next refresh; the Metal driver is built with a profile of its own work | 36 to 37 |
+| 25 December | `WindowServer` hands over a frame before it is fully translated for the GPU, and the threads that share a GPU connection no longer wait for one lock | 46 to 55 |
+
+The open windows were not exactly the same each time, so the table shows the direction rather than the worth of each step. In one test scene the profile-guided build brought the driver's processor time for a frame from 8.0 to 4.3 ms.
+
+What costs most now is large windows that let the ones behind show through: with a system dialog open it was 31 to 34 frames a second. The programs behind these figures are in [`userland/`](tools/doogee-t30-pro/userland/): `t30move` moves the window, `t30wins` lists what is on the screen, `cabench` measures the Metal driver alone.
 
 ### Video decoding
 
@@ -92,7 +108,8 @@ Test streams (the official conformance streams of both formats and our own) were
 | ✅ | **HEVC video in hardware**, for every program through VideoToolbox | Yes |
 | ✅ | **H.264 video in hardware**, for every program through VideoToolbox | Yes |
 | ✅ | **Key store**: macOS's key service in software, so that programs can ask whether the tablet is unlocked | Yes |
-| ⬜ | **A smooth desktop**: frames shown by the display controller instead of copied by the CPU, cheaper GPU work per frame | |
+| ✅ | **Frames turned in hardware**: the chip's picture unit writes them into the panel's memory, instead of the CPU | Yes |
+| ⬜ | **A smooth desktop**: 60 frames a second, also with large see-through windows open | |
 | ⬜ | **Remaining hardware**: display control, Wi-Fi, Bluetooth, sound and sleep | |
 
 There are no dates: this is a spare-time experiment and any of the open steps may turn out not to work.
@@ -112,7 +129,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **Restart loop.** After a watchdog restart the tablet can restart every 25 seconds for about 13 minutes with a dark screen, then recover by itself. Orderly restarts go through PSCI and have not done this.
 - **A panic's text is saved once.** The driver writes the last 60 KiB of the console to the saved log at the panic, and the next start prints it to the live log. On the tablet only the first save happens before the watchdog restart, so the text may end before the backtrace.
 - **The memory test covers most, not all, of the RAM.** `t30-memtest` ([`rootdisk/tests/`](tools/doogee-t30-pro/rootdisk/tests/)) wires all free memory but about 540 MiB and checks it with eight patterns: 6656 MiB, 10 passes, no errors on the tablet. The memory already in use when it starts is not tested, and a fault would be reported by virtual address only.
-- **The desktop is slow.** With the animated wallpaper the GPU needs about 35 to 45 ms for a frame, and the CPU another 20 ms to copy it to the screen. Transparency is switched off to help. The first minutes after an update are slower still, while shaders are compiled again.
+- **The desktop is not smooth yet.** See [Desktop speed](#desktop-speed). Transparency is switched off to help. The first minutes after a start are slower, and slower still after an update of the Metal driver, while shaders are compiled again. The lock screen, with its animated wallpaper, showed 29 frames a second a few minutes after a start.
 - **Typing is slow.** There is no keyboard yet. macOS's on-screen keyboard comes up by itself since two of its settings were added, on the lock screen too ([`t30osk.c`](tools/doogee-t30-pro/userland/t30osk/t30osk.c) shows and hides it from the command line). The account logs in by itself.
 - **New accounts depend on the key store.** An account made while it runs may get a software SecureToken, and may then not be able to log in on an image without it. The account that logs in by itself is marked `;DisabledTags;SecureToken` to prevent that. Making accounts has not been tried on the tablet; in the emulator, setting a password takes too long to finish.
 - **One Vulkan conformance test fails** (a multiview timestamp query), but only when the whole list runs before it; alone it passes. The full conformance suite has not been run.
@@ -134,7 +151,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **Kernel.** XNU is built from Apple's source for ARMv8.2 without pointer authentication, with the OnePlus project's patches as of its 0.10.3 and 32 more ([`kernel/patches`](tools/doogee-t30-pro/kernel/patches/)), most of them our own and some taken from its later versions (each names its author). The last three, 0030 to 0032 (a faster clock read and a quieter log), are not in the tablet's current image yet.
 - **Kernel extensions.** Apple's binaries are rewritten one instruction for one on the developer's own computer, following [ProjectMalum](https://github.com/Cam396/ProjectMalum). SHA-3 instructions, which have no single replacement, are moved into small stubs ([`collection/`](tools/doogee-t30-pro/collection/)).
 - **Programs.** Apple's programs stay as they are. The kernel replaces or emulates pointer authentication and SHA-3 instructions as it reaches them, using the OnePlus project's `arm64e-compat`. The full system has Apple's complete shared cache; the scripts for the earlier, smaller test disks, which held only the pages in use, are still in [`userland/`](tools/doogee-t30-pro/userland/).
-- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk; `T30Touch` for the touch screen; `T30Gpu` for the GPU's power; `T30Mali` for the GPU's jobs; `T30Battery` for the charger, battery, charge LED and clock; `T30Cpufreq` for the CPU clocks; `T30Vdec` for the video decoder; `T30Net` for the placeholder `en0`. From the OnePlus project: the key store ([`drivers/keystore/`](tools/doogee-t30-pro/drivers/keystore/), with one change), `NativeGopDisplay` (display, kept in [`drivers/gop/`](tools/doogee-t30-pro/drivers/gop/)) and its software AES service.
+- **Our drivers** ([`drivers/`](tools/doogee-t30-pro/drivers/)): `T30Ufs` for the storage, written from the UFS standards and the tablet's own Linux module; `T30Usb` for the USB serial ports; `T30RamDisk` for a memory disk; `T30Touch` for the touch screen; `T30Gpu` for the GPU's power; `T30Mali` for the GPU's jobs; `T30Mdp` for the picture unit; `T30Battery` for the charger, battery, charge LED and clock; `T30Cpufreq` for the CPU clocks; `T30Vdec` for the video decoder; `T30Net` for the placeholder `en0`. From the OnePlus project: the key store ([`drivers/keystore/`](tools/doogee-t30-pro/drivers/keystore/), with one change), `NativeGopDisplay` (display, kept in [`drivers/gop/`](tools/doogee-t30-pro/drivers/gop/)) and its software AES service.
 - **Signed files that are in use.** The kernel's replacement of pointer-authentication instructions also shows in the file's pages, so a file whose signature macOS checks again while it is loaded looks modified. [`plain.py`](tools/doogee-t30-pro/userland/t30vt/plain.py) replaces them before signing; VideoToolbox plug-ins need that.
 - **Start-up.** A small loader takes the place of the Linux kernel in the tablet's own boot image, in `boot_a`. The system disk is in `userdata` ([`rootdisk/`](tools/doogee-t30-pro/rootdisk/)).
 - **What does not carry over.** The Snapdragon drivers in this repository are for the OnePlus. Power, display, Wi-Fi and sound need MediaTek drivers; touch has one ([`drivers/T30Touch.cpp`](tools/doogee-t30-pro/drivers/T30Touch.cpp)).

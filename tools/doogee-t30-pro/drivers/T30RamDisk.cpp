@@ -62,7 +62,11 @@ bool T30RamDisk::start(IOService *provider)
   if (protocol && ram && in && protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, ram) &&
       protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, in)) setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
   OSSafeReleaseNULL(protocol); OSSafeReleaseNULL(ram); OSSafeReleaseNULL(in);
-  IOLog("T30RamDisk: %llu MiB at %#llx\n", at[1] >> 20, at[0]);
+  // A disk without APFS and without a partition table is a test payload (a tar). diskarbitrationd would call it "not readable" and offer to
+  // initialize it at every login; it leaves alone what is marked like an image attached with "hdiutil attach -nomount".
+  const bool volumes = !memcmp(memory + 32, "NXSB", 4) || !memcmp(memory + 4096, "EFI PART", 8);
+  if (!volumes) setProperty("autodiskmount", kOSBooleanFalse);
+  IOLog("T30RamDisk: %llu MiB at %#llx, %s\n", at[1] >> 20, at[0], volumes ? "volumes" : "a payload, not for mounting");
   registerService();
   thread_t thread;
   if (kernel_thread_start(nameRoot, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

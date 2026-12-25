@@ -1,0 +1,60 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Turns a landscape picture (32 bits a pixel, linear) by 90 degrees onto the portrait panel: panel (px, py) = landscape (py, H - 1 - px).
+// One thread takes B x B pixels, one workgroup 16 x 16: whole 64-byte lines of both pictures. Width and height are multiples of 16.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#ifndef B
+#define B 4
+#endif
+#ifndef ORDER
+#define ORDER 0
+#endif
+layout(local_size_x = 16 / B, local_size_y = 16 / B) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly restrict buffer Src { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly restrict buffer Dst { uvec4 v[]; };
+layout(push_constant) uniform P {
+   Src src;          // first byte of the landscape picture
+   Dst dst;          // first byte of the panel's
+   uint srcRow, dstRow;      // bytes a row / 16
+   uint height;      // the landscape's = the panel's width
+   uint alpha;       // or'ed into every pixel
+} p;
+void main()
+{
+#if ORDER == 0
+   const uvec2 t = gl_GlobalInvocationID.xy;            // along the landscape's rows
+#elif ORDER == 1
+   const uvec2 t = gl_GlobalInvocationID.yx;            // along the panel's rows (the dispatch is turned too)
+#else
+   // squares of 4 x 4 workgroups (64 x 64 pixels), square after square: x counts 16 workgroups a square
+   const uint g = gl_WorkGroupID.x & 15u;
+   const uvec2 w = uvec2((gl_WorkGroupID.x >> 4) * 4u + (g & 3u), gl_WorkGroupID.y * 4u + (g >> 2));
+   const uvec2 t = w * (16u / B) + gl_LocalInvocationID.xy;
+#endif
+   const uvec2 s = t * B;
+   const uvec4 a = uvec4(p.alpha);
+#if B == 4
+   const uint at = s.y * p.srcRow + (s.x >> 2);
+   const uvec4 r0 = p.src.v[at], r1 = p.src.v[at + p.srcRow], r2 = p.src.v[at + 2u * p.srcRow], r3 = p.src.v[at + 3u * p.srcRow];
+   const uint to = s.x * p.dstRow + ((p.height - 4u - s.y) >> 2);
+   p.dst.v[to] = uvec4(r3.x, r2.x, r1.x, r0.x) | a;
+   p.dst.v[to + p.dstRow] = uvec4(r3.y, r2.y, r1.y, r0.y) | a;
+   p.dst.v[to + 2u * p.dstRow] = uvec4(r3.z, r2.z, r1.z, r0.z) | a;
+   p.dst.v[to + 3u * p.dstRow] = uvec4(r3.w, r2.w, r1.w, r0.w) | a;
+#else
+   uvec4 r[8], q[8];
+   for (uint i = 0u; i < 8u; i++) {
+      const uint at = (s.y + i) * p.srcRow + (s.x >> 2);
+      r[i] = p.src.v[at]; q[i] = p.src.v[at + 1u];
+   }
+   const uint right = (p.height - 4u - s.y) >> 2, left = right - 1u;
+   for (uint i = 0u; i < 4u; i++) {
+      const uint a0 = (s.x + i) * p.dstRow, a1 = (s.x + 4u + i) * p.dstRow;
+      p.dst.v[a0 + right] = uvec4(r[3][i], r[2][i], r[1][i], r[0][i]) | a;
+      p.dst.v[a0 + left] = uvec4(r[7][i], r[6][i], r[5][i], r[4][i]) | a;
+      p.dst.v[a1 + right] = uvec4(q[3][i], q[2][i], q[1][i], q[0][i]) | a;
+      p.dst.v[a1 + left] = uvec4(q[7][i], q[6][i], q[5][i], q[4][i]) | a;
+   }
+#endif
+}

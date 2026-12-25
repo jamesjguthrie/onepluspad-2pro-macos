@@ -36,3 +36,12 @@ Mesa's PanVK (Vulkan for Mali), Valhall v9 with the job manager, built for arm64
   `../m2vprobe/build.sh`). Clang's default CPU for arm64(e)-apple-macos is apple-m1, which emits SHA3 (EOR3/BCAX), LRCPC2
   (LDAPUR/STLUR with an offset) and more that the A55/A76 lack: deqp-vk died on BCAX (SIGILL); PanVK's STLURs and EOR3s trapped
   into the kernel's emulation on every use. `tools/isa-check.py` lists such instructions in a binary (0 for everything in vkm4).
+
+## Release build with a profile (since 2026-12-24, the one on the tablet)
+- `build-t30-rel.sh [rel|gen|pgo] [CROSS FILE]` makes the same PanVK without assertions and debug information (18.6 -> 13.2 MB). `gen` with
+  `darwin-gen.cross` (through `hk-gen.sh`) counts on the tablet which code runs; `pgo` with `darwin-pgo.cross` uses those counts.
+  `../t30metal/build.sh` does the same for the Metal translator (`RF="-Cprofile-generate=..."`, then `RF="-Cprofile-use=..."`).
+- The profiles themselves are not published: record your own with `../cabench`. clang 21 needs the profile runtime of LLVM 21.1.8 built for
+  arm64e, Rust's nightly-2026-09-05 that of LLVM 23.1.x.
+- `cabench` on the tablet, processor time for one frame, the same picture from every build: 8.0 ms before, 4.45 with the translator's profile,
+  4.25 with both.

@@ -842,6 +842,11 @@ void T30Battery::gaugeStart()
   if (a0 >= 0 && a3 >= 0 && a11 >= 0)
     note("GAUGE: as left: battery %u mV, NTC %u of %u mV", (a0 & 0x7fff) * 3u * 1800 / 32768, (a3 & 0xfff) * 2u * 1800 / 4096, (a11 & 0xfff) * 2u * 1800 / 4096);
   if (sw < 0 || (sw >> 8 & 0xff) != 0x66) { note("GAUGETEST: FAILED, not an MT6366 (SWCID %#x): no gauge", sw); gaugeLevel = 0; return; }
+  if (const int32_t on = pmicRead(0x14a0), now = pmicRead(0x149e), chosen = pmicRead(0x14aa); on >= 0 && now >= 0 && chosen >= 0) {      // VCORE (mt6358-regulator): only read; T30Mdp asks for it
+    const uint32_t mv = 500 + uint32_t(now & 0x7f) * 625 / 100;
+    note("CORE: %s, %u mV (state %#x, chosen %#x)", on & 1 ? "on" : "off?", mv, now, chosen);
+    if (on & 1) setProperty("core-millivolts", mv, 32);
+  }
   gaugeOk = true;
   clock(true);
   offerClock(this);

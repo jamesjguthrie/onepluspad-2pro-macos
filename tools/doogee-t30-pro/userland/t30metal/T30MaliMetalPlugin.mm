@@ -6,6 +6,7 @@
 // Adapted from upstream 0.13.0's userland/metal/macOS-DroidVM/overlay/metal/NativeAdrenoMetalPlugin.mm (macOS-DroidVM 854aac22,
 // BSD-2-Clause-Patent); see FROM-UPSTREAM for what changed. Reports go to stderr (the kernel's stderr-log=1).
 #import <Foundation/Foundation.h>
+#include <notify.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <atomic>
@@ -479,12 +480,10 @@ static id deviceForPort(io_service_t port)
 // read by IOMFBDisplay::can_update_): CoreAnimation then renders a frame ahead (a frame of presentation latency) instead of starting
 // each frame only after the last one's buffer came back, which it otherwise does whenever a frame took longer than a refresh. A window
 // drag of the heavy window went from 56-60 to 61-67 frames a second (kc253).
-__attribute__((constructor)) static void tripleBufferFromBootArgs() {
- char args[1024]={};size_t size=sizeof(args)-1;
- if(strcmp(getprogname(),"WindowServer") || sysctlbyname("kern.bootargs",args,&size,nullptr,0) || !strstr(args,"ca-triple-buffer=1"))return;
+static void setTripleBuffer(bool on) {
  auto setOption=reinterpret_cast<void(*)(unsigned,bool)>(dlsym(RTLD_DEFAULT,"CASetDebugOption"));
- if(setOption)setOption(198,true);
- fprintf(stderr,"T30MaliMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %s\n",setOption?"set":"not found");
+ if(setOption)setOption(198,on);
+ fprintf(stderr,"T30MaliMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %s\n",setOption?on?"on":"off":"not found");
 }
 
 // The kernel boot argument ca-free-wakeup=1: SkyLight starts each WindowServer update at -[CAWindowServerDisplay nextWakeupTime], which
@@ -502,11 +501,16 @@ static uint64_t hostTicks(double seconds) {
  static mach_timebase_info_data_t base;if(!base.denom)mach_timebase_info(&base);
  return (uint64_t)(seconds*1e9*base.denom/base.numer);
 }
-__attribute__((constructor)) static void freeWakeupFromBootArgs() {
- char args[1024]={};size_t size=sizeof(args)-1;
- if(strcmp(getprogname(),"WindowServer") || sysctlbyname("kern.bootargs",args,&size,nullptr,0) || !strstr(args,"ca-free-wakeup=1"))return;
- const char *hz=strstr(args,"droidvm-display-hz=");
- const double refresh=1.0/(hz && atoi(hz+19)>=30 && atoi(hz+19)<=240?atoi(hz+19):60);
+static std::atomic<bool> gFreeWakeup{false};
+static void setFreeWakeup(bool on) {
+ // The two methods are replaced at the first "on" and stay; off, they answer as QuartzCore's own.
+ static bool installed;
+ if(installed || !on) {
+  gFreeWakeup.store(on && installed,std::memory_order_relaxed);
+  fprintf(stderr,"T30MaliMetal: free wakeup %s\n",on?"on":"off");
+  return;
+ }
+ static const double refresh=1.0/60;
  Class display=objc_getClass("CAWindowServerDisplay");
  static SEL wakeSel=sel_registerName("nextWakeupTime"),beginSel=sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
  Method wake=display?class_getInstanceMethod(display,wakeSel):nullptr,begin=display?class_getInstanceMethod(display,beginSel):nullptr;
@@ -527,7 +531,7 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
   const double grid=wakeGrid(self,wakeSel);
   gLastAsk.store(mach_absolute_time(),std::memory_order_relaxed);
   const uint64_t began=gUpdateBegan.load(std::memory_order_relaxed);
-  if(grid<=0 || !began)return grid;
+  if(grid<=0 || !began || !gFreeWakeup.load(std::memory_order_relaxed))return grid;
   const double now=hostSeconds(mach_absolute_time()),start=hostSeconds(began);
   if(now-start>1.0)return grid;
   // SkyLight (WS::Updater::UpdateDisplays) adds its updater delay (0.5 ms) to the answer and updates at once only when the last update
@@ -540,5 +544,29 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
   if(now<due)return due<grid?due:grid;
   return now>ahead?now:ahead;
  }));
+ installed=true;
+ gFreeWakeup.store(true,std::memory_order_relaxed);
  fprintf(stderr,"T30MaliMetal: free wakeup on (%.2f ms)\n",refresh*1e3);
+}
+
+// Both switches in WindowServer: from the boot arguments, or, where the root-owned file /private/var/t30metal/pace exists, from it ("triple" and
+// "wakeup", each on when named). The file is read again at the notification org.t30.metal.pace (notifyutil -p), so they change while the desktop runs.
+static void applyPace() {
+ char text[1024]={};size_t size=sizeof(text)-1;
+ static int triple=0,wakeup=0;
+ bool wantTriple=false,wantWakeup=false;
+ if(FILE *file=fopen("/private/var/t30metal/pace","r")) {
+  text[fread(text,1,size,file)]=0;fclose(file);
+  wantTriple=strstr(text,"triple");wantWakeup=strstr(text,"wakeup");
+ } else if(!sysctlbyname("kern.bootargs",text,&size,nullptr,0)) {
+  wantTriple=strstr(text,"ca-triple-buffer=1");wantWakeup=strstr(text,"ca-free-wakeup=1");
+ }
+ if(wantTriple!=triple)setTripleBuffer(triple=wantTriple);
+ if(wantWakeup!=wakeup)setFreeWakeup(wakeup=wantWakeup);
+}
+__attribute__((constructor)) static void paceFromSettings() {
+ if(strcmp(getprogname(),"WindowServer"))return;
+ applyPace();
+ static int token;
+ notify_register_dispatch("org.t30.metal.pace",&token,dispatch_queue_create("org.t30.metal.pace",DISPATCH_QUEUE_SERIAL),^(int){applyPace();});
 }

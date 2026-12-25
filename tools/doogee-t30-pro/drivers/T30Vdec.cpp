@@ -250,7 +250,8 @@ SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_vdec_dump, CTLTYPE_OPAQUE | CTLFLAG_RD | 
 bool offerTest(bool fake)      // at start: only the lock, the maps and the switches
 {
   testAt = number("t30-vdec-mem", 0);
-  const uint32_t size = number("t30-vdec-size", 0);
+  constexpr uint32_t kPictureUnit = 0x4200000;      // the end of the piece is T30Mdp's when that is on (T30Mdp.cpp)
+  const uint32_t all = number("t30-vdec-size", 0), size = number("t30-mdp", 0) && all > kPictureUnit ? all - kPictureUnit : all;
   if (number("t30-vdec-kept", 0) != 1) { hardware.note("the loader did not keep %#x bytes at %#x: not touched", size, testAt); return false; }
   if (testAt < 0x40000000 || (testAt & 0xfffff) || size < Frame::kBytes || testAt + size < testAt || (size & 0xfffff)) { hardware.note("t30-vdec-mem=%#x, t30-vdec-size=%#x: not usable", testAt, size); return false; }
   testBytes = size;

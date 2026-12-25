@@ -26,7 +26,13 @@
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include "T30MaliABI.h"
+#include "T30MaliDisplay.h"
+#include "T30MaliHold.h"
+#include "T30MaliTurn.h"
+extern "C" int proc_selfpid(void);
 extern "C" void proc_selfname(char *buf, int size);
 extern "C" vm_offset_t phystokv(uint64_t pa);
 extern "C" boolean_t pmap_valid_address(uint64_t physical);
@@ -223,6 +229,36 @@ void freeTable(Table *t)
 }
 }  // namespace
 
+static T30MaliHold gHold;      // under the gate
+// kern.t30_hold: 1 (at the start, t30-hold) WindowServer's commits return before the frame's chains are here, 0 they wait as before; at
+// once, for the next frame. kern.t30_hold_counts: since the start or the last write.
+static int holdSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int v = int(gHold.on);
+  const int error = sysctl_handle_int(oidp, &v, 0, req);
+  if (error || !req->newptr) return error;
+  if (v < 0 || v > 1) return EINVAL;
+  gHold.on = uint32_t(v);
+  return 0;
+}
+static int holdCounts(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  char text[320] = {};
+  const T30MaliHold &h = gHold;
+  snprintf(text, sizeof(text), "%s; %llu holds taken, %llu ended, %llu abandoned, %llu left behind, %llu refused, %llu commits waited, %u open; the display "
+           "waited %llu times, %llu for an open hold (mean %llu us, most %llu us), %llu ran out", h.on ? "on" : "off", h.taken, h.ended, h.abandoned, h.orphaned,
+           h.refused, h.synced, h.holds.slotCount, h.waits, h.slept, h.slept ? h.waitNs / h.slept / 1000 : 0, h.maxNs / 1000, h.late);
+  const int error = sysctl_handle_string(oidp, text, sizeof(text), req);
+  if (error || !req->newptr) return error;
+  gHold.anew();
+  return 0;
+}
+// MANUAL: a driver adds them after startup (as in T30Usb). Only root can write them.
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, holdSwitch, "I", "display holds: 1 commits return before submission, 0 they wait");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_hold_counts, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, holdCounts, "A", "display holds: counts; a write starts them anew");
+// The plugin opens the accelerator once more for its holds, with this type
+constexpr uint32_t kHoldType = 0x4148, kHoldSelector = 17;
+
 class T30Mali;
 class AGXAccelerator;
 
@@ -266,6 +302,7 @@ public:
   bool grow(uint64_t at);
   static IOReturn backing(uint64_t bytes, IOBufferMemoryDescriptor **out);
   static IOReturn pages(task_t task, uint64_t address, uint64_t bytes, IOMemoryDescriptor **out, Span **spans, unsigned *count);
+  static IOReturn runs(IOMemoryDescriptor *m, uint64_t bytes, Span **spans, unsigned *count);
   static T30MaliBo *make() { T30MaliBo *b = new T30MaliBo; if (b && !b->init()) OSSafeReleaseNULL(b); return b; }
   void free() override;
 };
@@ -281,6 +318,7 @@ public:
   Entry *table = nullptr;
   unsigned count = 0, cap = 0;
   uint64_t done = 0, failed = 0;
+  int32_t pid = 0;      // whose connection (0: the driver's own), for the display holds
   static T30MaliContext *create(T30Mali *dev);
   void free() override;
   void close();
@@ -290,7 +328,7 @@ public:
   IOReturn boFree(uint64_t handle);
   IOReturn freeSlot(unsigned *index);
   void publish(unsigned index, T30MaliBo *bo, T30MaliAbiBoCreateReply *reply);
-  IOReturn submit(const T30MaliAbiSubmit *s, const uint64_t *handles, uint64_t *fence);
+  IOReturn submit(const T30MaliAbiSubmit *s, const uint64_t *handles, uint64_t *fence, bool urgent = false);
   IOReturn waitFence(uint64_t fence, uint64_t timeoutNs, int32_t *result);
   IOReturn waitBo(uint64_t handle, uint64_t timeoutNs, int32_t *result);
 };
@@ -315,6 +353,7 @@ public:
     T30MaliVm *vm;
     T30MaliBo **bos;
     uint64_t waits[T30MaliMaxWaitFences];
+    bool urgent;      // the display's: before every other queued chain of its slot
   };
   enum { Free = 0, Queued, Running, Done, Failed };
 
@@ -356,6 +395,13 @@ public:
   uint64_t counter(uint32_t lo);      // a 64-bit GPU counter (LO, HI = LO + 4) read high, low, high
   void contextClosed(T30MaliContext *ctx);
   void armTimer();
+  // the display's turn (T30MaliDisplay.h)
+  struct Turner;
+  Turner *turner = nullptr;
+  IOLock *turnLock = nullptr;
+  IOReturn turn(T30MaliTurnRequest *q);
+  bool turnReady();
+  IOReturn turnImport(IOMemoryDescriptor *mem, uint64_t bytes, T30MaliAbiBoCreateReply *reply);
   // Metal
   AGXAccelerator *accelerator = nullptr;
   void publishAccelerator();
@@ -374,6 +420,22 @@ public:
   T30Mali *dev = nullptr;
   T30MaliContext *ctx = nullptr;
   task_t owner = nullptr;      // whose pages BoImport takes; the client goes with its task
+  bool forHolds = false, askedHold = false, holdsClosed = false;      // opened as kHoldType: no context, only the display holds' call (T30MaliHold.h)
+  static IOReturn holdMethod(OSObject *target, void *reference, IOExternalMethodArguments *args);
+  // A call's work with the connection's context, under the gate. The kernel's own lock no longer keeps a close away from the calls (see
+  // start), and a wait lets go of the gate: so the context is looked up here and kept until the call is through. A closed one has no
+  // address space and no BOs left: every call on it fails, a wait still sees its chain finish.
+  template <typename F> IOReturn withContext(F f)
+  {
+    return dev->gated([&]() -> IOReturn {
+      T30MaliContext *x = ctx;
+      if (!x) return kIOReturnNotOpen;
+      x->retain();
+      const IOReturn rc = f(x);
+      x->release();
+      return rc;
+    });
+  }
   IOReturn sync(const void *in, uint32_t size);
   bool start(IOService *provider) override;
   IOReturn clientClose() override;
@@ -567,9 +629,18 @@ IOReturn T30MaliBo::pages(task_t task, uint64_t address, uint64_t bytes, IOMemor
   if (!m) return kIOReturnNoMemory;
   IOReturn rc = m->prepare();
   if (rc != kIOReturnSuccess) { m->release(); return rc; }
+  rc = m->getLength() == bytes ? runs(m, bytes, spans, count) : kIOReturnUnsupported;
+  if (rc != kIOReturnSuccess) { m->complete(); m->release(); return rc; }
+  *out = m;
+  return kIOReturnSuccess;
+}
+
+// The physical runs of m (prepared), whose pages are written back from the CPU's caches and dropped there.
+IOReturn T30MaliBo::runs(IOMemoryDescriptor *m, uint64_t bytes, Span **spans, unsigned *count)
+{
   Span *list = nullptr;
   unsigned n = 0;
-  rc = m->getLength() == bytes ? kIOReturnSuccess : kIOReturnUnsupported;
+  IOReturn rc = kIOReturnSuccess;
   for (unsigned pass = 0; pass < 2 && rc == kIOReturnSuccess; pass++) {      // count the runs, then list them
     unsigned i = 0;
     uint64_t end = 0;
@@ -587,9 +658,9 @@ IOReturn T30MaliBo::pages(task_t task, uint64_t address, uint64_t bytes, IOMemor
     list = static_cast<Span *>(IOMalloc(n * sizeof(Span)));
     if (!list) rc = kIOReturnNoMemory;
   }
-  if (rc != kIOReturnSuccess) { if (list) IOFree(list, n * sizeof(Span)); m->complete(); m->release(); return rc; }
+  if (rc != kIOReturnSuccess) { if (list) IOFree(list, n * sizeof(Span)); return rc; }
   maintain(list, n, 0, bytes, true);
-  *out = m; *spans = list; *count = n;
+  *spans = list; *count = n;
   return kIOReturnSuccess;
 }
 
@@ -810,7 +881,9 @@ void T30Mali::schedule()
         const uint64_t first = nextFence > kRing ? nextFence - kRing : 1;
         for (uint64_t f = first; f < nextFence; f++) {
           Job &j = ring[f % kRing];
-          if (j.fence == f && j.state == Queued && j.slot == s) { pick = &j; break; }
+          if (j.fence != f || j.state != Queued || j.slot != s) continue;
+          if (!pick || j.urgent) pick = &j;
+          if (j.urgent) break;
         }
         if (!pick) break;
         bool ready = true, dependencyFailed = false;
@@ -1062,7 +1135,7 @@ IOReturn T30MaliContext::boFree(uint64_t handle)
   return kIOReturnSuccess;
 }
 
-IOReturn T30MaliContext::submit(const T30MaliAbiSubmit *s, const uint64_t *handles, uint64_t *fence)
+IOReturn T30MaliContext::submit(const T30MaliAbiSubmit *s, const uint64_t *handles, uint64_t *fence, bool urgent)
 {
   if (!vm || s->reserved || (s->requirements & ~uint32_t(T30MaliSubmitFragment)) || s->bo_count > T30MaliMaxSubmitBos ||
       s->wait_count > T30MaliMaxWaitFences || !s->jc || (s->jc & 63))
@@ -1084,10 +1157,11 @@ IOReturn T30MaliContext::submit(const T30MaliAbiSubmit *s, const uint64_t *handl
   j = {};
   j.fence = f; j.jc = s->jc; j.slot = (s->requirements & T30MaliSubmitFragment) ? 0 : 1; j.state = T30Mali::Queued;
   absolutetime_to_nanoseconds(mach_absolute_time(), &j.submitted);
-  j.ctx = this; j.vm = vm; vm->retain(); j.bos = bos; j.boCount = s->bo_count; j.waitCount = s->wait_count;
+  j.ctx = this; j.vm = vm; vm->retain(); j.bos = bos; j.boCount = s->bo_count; j.waitCount = s->wait_count; j.urgent = urgent;
   memcpy(j.waits, s->wait_fences, sizeof(j.waits));
   dev->nextFence++;
   *fence = f;
+  gHold.submitted(pid, f);
   dev->schedule();
   return kIOReturnSuccess;
 }
@@ -1110,7 +1184,9 @@ uint64_t T30Mali::retiredFence()
 //   sm8750-gpu-fence-wait  p1 fence, p2 deadline (mach absolute, 0: none), p3 int32_t *status: kIOReturnSuccess when it and all
 //                          before it are done, kIOReturnNotResponding if it failed, kIOReturnTimeout at the deadline (and after
 //                          30 s with none: the job timeout is shorter, so a fence never waits that long), kIOReturnNotReady if unknown.
-// The display's hold and deadline calls are not offered: it falls back to the fences.
+//   native-adreno-display-hold  p1 null: p2 DisplayHoldSnapshot * of the holds open now; p1 1: wait until every hold up to the watermark
+//                          p2 has ended, at most p3 ms, p4 DisplayHoldWaitResult * (T30MaliHold.h)
+// The display's deadline call is not offered.
 IOReturn T30Mali::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4)
 {
   if (name && name->isEqualTo("native-adreno-fences") && gate && ring) {
@@ -1146,7 +1222,155 @@ IOReturn T30Mali::callPlatformFunction(const OSSymbol *name, bool waitForFunctio
     if (status) *status = st;
     return kIOReturnSuccess;
   }
+  if (name && name->isEqualTo("native-adreno-display-hold") && gate && ring) {
+    if (!p1) {
+      if (!p2) return kIOReturnBadArgument;
+      return gated([&]() -> IOReturn { *static_cast<DisplayHoldSnapshot *>(p2) = gHold.holds.snapshot(); return kIOReturnSuccess; });
+    }
+    const uint64_t watermark = uint64_t(uintptr_t(p2));
+    if (!p4 || !watermark) return kIOReturnBadArgument;
+    uint64_t until = 0;
+    nanoseconds_to_deadline(uint64_t(uint32_t(uintptr_t(p3))) * 1000000ull, &until);
+    return gated([&]() -> IOReturn {
+      const bool ok = gHold.wait(watermark, [&] {
+        AbsoluteTime at; at = until;
+        return gate->commandSleep(&gHold, at, THREAD_UNINT) != THREAD_TIMED_OUT;
+      }, [] { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }, static_cast<DisplayHoldWaitResult *>(p4));
+      return ok ? kIOReturnSuccess : kIOReturnTimeout;
+    });
+  }
+  if (name && name->isEqualTo(kT30MaliTurnFunction) && gate && ring) return turn(static_cast<T30MaliTurnRequest *>(p1));
   return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+}
+
+// ------------------------------------------------------------------------------------------------------- the display's turn
+// The CPU needs 19 ms to turn a frame by 90 degrees onto the panel's memory, the GPU 5. One compute job (T30MaliTurn.h) from a context
+// of the driver's own: the shader, a ring of job records, the frames' memory as imports and the panel's.
+struct T30Mali::Turner {
+  static constexpr unsigned kSources = 6, kPanels = 3 /* two and the self-test's */, kRecords = 8, kMaxFailures = 3;
+  T30MaliContext *ctx;
+  T30MaliAbiBoCreateReply code, jobs;
+  IOMemoryMap *jobMap;
+  struct Source { IOMemoryDescriptor *memory; uint64_t handle, va, used; } source[kSources];      // memory: compared only, the BO holds it
+  struct Panel { uint64_t pa, bytes, handle, va; } panel[kPanels];
+  uint64_t clock;
+  unsigned next, failures;
+  bool dead, ready;
+};
+
+bool T30Mali::turnReady()      // under turnLock
+{
+  if (!turner) turner = static_cast<Turner *>(IOMallocZero(sizeof(Turner)));
+  if (!turner || turner->dead) return false;
+  if (turner->ready) return true;
+  Turner &t = *turner;
+  t.dead = true;      // one attempt
+  IOMemoryMap *codeMap = nullptr;
+  const IOReturn rc = gated([&]() -> IOReturn {
+    t.ctx = T30MaliContext::create(this);
+    if (!t.ctx) return kIOReturnNoMemory;
+    IOReturn r = t.ctx->boCreate(4096, 0, &t.code);
+    if (r == kIOReturnSuccess) r = t.ctx->boCreate(4096, T30MaliBoNoExec, &t.jobs);
+    if (r != kIOReturnSuccess) return r;
+    codeMap = t.ctx->lookup(t.code.handle)->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    t.jobMap = t.ctx->lookup(t.jobs.handle)->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    return codeMap && t.jobMap ? kIOReturnSuccess : kIOReturnNoMemory;
+  });
+  if (rc == kIOReturnSuccess) {
+    volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(codeMap->getVirtualAddress());
+    for (unsigned i = 0; i < sizeof(t30turn::kShader) / 4; i++) w[i] = t30turn::kShader[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    t.dead = false; t.ready = true;
+  }
+  OSSafeReleaseNULL(codeMap);
+  note("turn: %s (rc %#x)", t.ready ? "ready, the GPU can turn the display's frames" : "NOT available", rc);
+  return t.ready;
+}
+
+// mem as a BO of the turn's context, which holds a reference and a prepare() of its own
+IOReturn T30Mali::turnImport(IOMemoryDescriptor *mem, uint64_t bytes, T30MaliAbiBoCreateReply *reply)
+{
+  mem->retain();
+  IOReturn rc = mem->prepare();
+  if (rc != kIOReturnSuccess) { mem->release(); return rc; }
+  Span *spans = nullptr;
+  unsigned n = 0;
+  rc = T30MaliBo::runs(mem, bytes, &spans, &n);
+  if (rc == kIOReturnSuccess) rc = gated([&]() -> IOReturn { return turner->ctx->boImport(bytes, mem, spans, n, reply); });
+  if (rc != kIOReturnSuccess) { if (spans) IOFree(spans, n * sizeof(Span)); mem->complete(); mem->release(); }
+  else note("turn: %llu bytes in %u physical runs from %#llx imported at %#llx", bytes, n, uint64_t(mem->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone)), reply->gpu_va);
+  return rc;
+}
+
+IOReturn T30Mali::turn(T30MaliTurnRequest *q)
+{
+  if (!q || q->size != sizeof(*q) || !q->memory || !turnLock) return kIOReturnBadArgument;
+  const uint64_t length = q->memory->getLength(), panelBytes = uint64_t(q->panelRowBytes) * q->width;
+  if (!length || (length & 4095) || length > kMaxBo || q->offset >= length || uint64_t(q->rowBytes) * q->height > length - q->offset ||
+      !panelBytes || (panelBytes & 4095) || (q->panel & 4095) || panelBytes > kMaxBo)
+    return kIOReturnUnsupported;
+  IOLockLock(turnLock);
+  if (!turnReady()) { IOLockUnlock(turnLock); return kIOReturnNotReady; }
+  Turner &t = *turner;
+  IOReturn rc = kIOReturnSuccess;
+  Turner::Source *src = nullptr, *oldest = &t.source[0];
+  for (Turner::Source &s : t.source) {
+    if (s.handle && s.memory == q->memory) { src = &s; break; }
+    if (s.used < oldest->used) oldest = &s;
+  }
+  if (!src) {
+    src = oldest;
+    if (src->handle) gated([&]() -> IOReturn { return t.ctx->boFree(src->handle); });
+    *src = {};
+    T30MaliAbiBoCreateReply r = {};
+    rc = turnImport(q->memory, length, &r);
+    if (rc == kIOReturnSuccess) *src = {q->memory, r.handle, r.gpu_va, 0};
+  }
+  Turner::Panel *panel = nullptr;
+  for (Turner::Panel &p : t.panel) if (p.handle && p.pa == q->panel && p.bytes == panelBytes) panel = &p;
+  for (Turner::Panel &p : t.panel) {
+    if (panel || rc != kIOReturnSuccess || p.handle) continue;
+    IODeviceMemory *m = IODeviceMemory::withRange(q->panel, panelBytes);
+    T30MaliAbiBoCreateReply r = {};
+    rc = m ? turnImport(m, panelBytes, &r) : kIOReturnNoMemory;
+    OSSafeReleaseNULL(m);
+    if (rc == kIOReturnSuccess) { p = {q->panel, panelBytes, r.handle, r.gpu_va}; panel = &p; }
+  }
+  if (rc == kIOReturnSuccess && !panel) rc = kIOReturnNoSpace;
+  if (rc == kIOReturnSuccess) {
+    src->used = ++t.clock;
+    const t30turn::Params p = {src->va + q->offset, panel->va, q->rowBytes, q->panelRowBytes, q->width, q->height};
+    if (!t30turn::fits(p)) { IOLockUnlock(turnLock); return kIOReturnUnsupported; }
+    const uint64_t at = uint64_t(t.next++ % Turner::kRecords) * t30turn::kRecordBytes;
+    volatile uint32_t *record = reinterpret_cast<volatile uint32_t *>(t.jobMap->getVirtualAddress() + at);
+    t30turn::build(record, t.jobs.gpu_va + at, t.code.gpu_va, p);
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint64_t handles[4] = {t.code.handle, t.jobs.handle, src->handle, panel->handle};
+    T30MaliAbiSubmit s = {};
+    s.jc = t.jobs.gpu_va + at; s.bo_count = 4;
+    uint64_t fence = 0;
+    int32_t result = 2;
+    const uint64_t began = mach_absolute_time();
+    // Busy: all kRing places hold chains that are not done (a heavy frame); one is free within a few ms
+    for (unsigned ms = 0;; ms++) {
+      rc = gated([&]() -> IOReturn { return t.ctx->submit(&s, handles, &fence, true); });
+      if (rc != kIOReturnBusy || ms >= 200) break;
+      IOSleep(1);
+    }
+    // no short limit: a job given up here would still write the panel later. The chain before it in its slot may take kTimeoutNs.
+    if (rc == kIOReturnSuccess) rc = gated([&]() -> IOReturn { return t.ctx->waitFence(fence, 2 * kTimeoutNs + 5000000000ull, &result); });
+    if (rc == kIOReturnSuccess && result) {
+      note("turn: chain %llu failed (%d), job status %#x, fault address %#x%08x", fence, result, record[0], record[3], record[2]);
+      rc = kIOReturnError;
+    }
+    absolutetime_to_nanoseconds(mach_absolute_time() - began, &q->ns);
+  }
+  if (rc == kIOReturnSuccess) t.failures = 0;
+  else if (rc == kIOReturnBusy) note("turn: no free place for 200 ms, this frame is left to the CPU");      // the GPU is busy, not broken
+  else if (++t.failures >= Turner::kMaxFailures) { t.dead = true; note("turn: %u failures in a row (last %#x), given up for this boot", t.failures, rc); }
+  else note("turn: failed, rc %#x", rc);
+  IOLockUnlock(turnLock);
+  return rc;
 }
 
 IOReturn T30MaliContext::waitFence(uint64_t fence, uint64_t timeoutNs, int32_t *result)
@@ -1194,6 +1418,7 @@ bool T30Mali::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   if (!armcpu_spi_attach) { note("the kernel has no armcpu_spi_attach: not started"); return false; }
   ring = static_cast<Job *>(IOMallocZero(kRing * sizeof(Job)));
+  turnLock = IOLockAlloc();
   if (!ring) return false;
   if (!regs.open(kMali, 0x4000)) { note("cannot map the GPU: not started"); return false; }
   T30MaliAbiParams &p = params;
@@ -1255,6 +1480,9 @@ bool T30Mali::start(IOService *provider)
   }
   gStats = number("t30-gpu-stats", 0) != 0;
   if (gStats) note("GPU stats every 10 s (t30-gpu-stats=1)");
+  gHold.on = number("t30-hold", 1) != 0;
+  sysctl_register_oid(&sysctl__kern_t30_hold);
+  sysctl_register_oid(&sysctl__kern_t30_hold_counts);
   registerService();
   if (number("t30-metal", 0)) publishAccelerator();
   if (number("t30-gpu", 0) >= 6 && number("t30-mali-test", 1)) selfTest();
@@ -1263,9 +1491,10 @@ bool T30Mali::start(IOService *provider)
 
 IOReturn T30Mali::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
 {
-  if (type != 0) return kIOReturnBadArgument;
+  if (type != 0 && type != kHoldType) return kIOReturnBadArgument;
   AGXDeviceUserClient *c = new AGXDeviceUserClient;
   if (!c || !c->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(c); return kIOReturnNoMemory; }
+  c->forHolds = type == kHoldType;
   if (!c->attach(this)) { c->release(); return kIOReturnError; }
   if (!c->start(this)) { c->detach(this); c->release(); return kIOReturnError; }
   c->owner = owningTask;
@@ -1294,7 +1523,11 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 {
   T30Mali *dev = OSDynamicCast(T30Mali, getProvider());
   static unsigned refused;
-  if (!dev || type != 0) {
+  // A hold keeps the panel's next picture back, so only WindowServer (its name and its account, _windowserver) may take them
+  char name[17] = {};
+  proc_selfname(name, sizeof(name));
+  const bool holds = type == kHoldType && !strcmp(name, "WindowServer") && kauth_cred_getuid(kauth_cred_get()) == 88;
+  if (!dev || (type != 0 && !holds)) {
     if (__atomic_fetch_add(&refused, 1u, __ATOMIC_RELAXED) < 20) {
       char who[32] = {};
       proc_selfname(who, sizeof(who));
@@ -1325,13 +1558,26 @@ bool AGXDeviceUserClient::start(IOService *provider)
   if (!IOUserClient::start(provider)) return false;
   dev = OSDynamicCast(T30Mali, provider);
   if (!dev) return false;
-  dev->gated([&]() -> IOReturn { ctx = T30MaliContext::create(dev); return kIOReturnSuccess; });
+  if (forHolds) return true;
+  // The kernel's default is one lock for the connection: every call holds it for reading, every mapping and unmapping of memory needs it
+  // for writing. The plugin's thread that waits for the GPU sits in WaitFence nearly all the time, so each new buffer's mapping waited
+  // until the GPU was done, and with the mapping queued every other call did too (metal49, WindowServer: 8.3 ms for a mapping, up to
+  // 24 ms, ten a second). All state here is under the gate already, and the calls keep their context themselves (withContext): no lock.
+  if (!number("t30-mali-lock", 0)) {
+    // kIOUserClientDefaultLockingKey, ...SetPropertiesKey, ...SingleThreadExternalMethodKey (the SDK's IOKitKeys.h does not have them)
+    setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
+  }
+  const int32_t pid = proc_selfpid();
+  dev->gated([&]() -> IOReturn { ctx = T30MaliContext::create(dev); if (ctx) ctx->pid = pid; return kIOReturnSuccess; });
   return ctx;
 }
 
 IOReturn AGXDeviceUserClient::clientClose()
 {
-  if (dev && ctx) dev->gated([&]() -> IOReturn { ctx->close(); OSSafeReleaseNULL(ctx); return kIOReturnSuccess; });
+  if (dev && forHolds) dev->gated([&]() -> IOReturn { holdsClosed = true; if (gHold.close(this)) dev->gate->commandWakeup(&gHold); return kIOReturnSuccess; });
+  if (dev) dev->gated([&]() -> IOReturn { if (ctx) ctx->close(); OSSafeReleaseNULL(ctx); return kIOReturnSuccess; });
   if (!isInactive()) terminate();
   return kIOReturnSuccess;
 }
@@ -1363,8 +1609,27 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
     {&method, 0, 0, 0, sizeof(T30MaliAbiTimestamp)},
     {&method, 0, sizeof(T30MaliAbiBoImport), 0, sizeof(T30MaliAbiBoCreateReply)},
     {&method, 0, kIOUCVariableStructureSize, 0, 0}};
+  static const IOExternalMethodDispatch hold = {&holdMethod, 0, sizeof(NativeAdrenoAbiDisplayHold), 0, sizeof(NativeAdrenoAbiDisplayHoldReply)};
+  if (forHolds)
+    return selector == kHoldSelector ? IOUserClient::externalMethod(selector, args, const_cast<IOExternalMethodDispatch *>(&hold), this, nullptr) : kIOReturnUnsupported;
   if (selector >= T30MaliMethodCount) return kIOReturnUnsupported;
   return IOUserClient::externalMethod(selector, args, const_cast<IOExternalMethodDispatch *>(&table[selector]), this, nullptr);
+}
+
+IOReturn AGXDeviceUserClient::holdMethod(OSObject *target, void *, IOExternalMethodArguments *args)
+{
+  AGXDeviceUserClient *c = static_cast<AGXDeviceUserClient *>(target);
+  const NativeAdrenoAbiDisplayHold *in = static_cast<const NativeAdrenoAbiDisplayHold *>(args->structureInput);
+  NativeAdrenoAbiDisplayHoldReply *out = static_cast<NativeAdrenoAbiDisplayHoldReply *>(args->structureOutput);
+  if (!in || !out) return kIOReturnBadArgument;
+  const int32_t pid = proc_selfpid();
+  return c->dev->gated([&]() -> IOReturn {
+    if (c->holdsClosed) return kIOReturnNotOpen;      // nobody would give back what it takes now
+    bool wake = false;
+    out->ticket = gHold.call(c, pid, &c->askedHold, in->ticket, in->op, &wake);
+    if (wake) c->dev->gate->commandWakeup(&gHold);
+    return kIOReturnSuccess;
+  });
 }
 
 // BoSync: the BOs are looked up and held under the gate, the caches worked on outside it (a surface takes milliseconds), and the BOs
@@ -1422,9 +1687,7 @@ IOReturn AGXDeviceUserClient::method(OSObject *target, void *, IOExternalMethodA
       const IOReturn made = T30MaliBo::backing((r->bytes + kBoAlign - 1) & ~(kBoAlign - 1), &mem);
       if (made != kIOReturnSuccess) return made;
     }
-    const IOReturn rc = d->gated([&]() -> IOReturn {
-      return c->ctx ? c->ctx->boCreate(r->bytes, r->flags, static_cast<T30MaliAbiBoCreateReply *>(out), mem) : kIOReturnNotOpen;
-    });
+    const IOReturn rc = c->withContext([&](T30MaliContext *x) -> IOReturn { return x->boCreate(r->bytes, r->flags, static_cast<T30MaliAbiBoCreateReply *>(out), mem); });
     if (mem) { mem->complete(); mem->release(); }
     return rc;
   }
@@ -1435,18 +1698,16 @@ IOReturn AGXDeviceUserClient::method(OSObject *target, void *, IOExternalMethodA
     unsigned count = 0;
     IOReturn rc = T30MaliBo::pages(c->owner, r->address, r->bytes, &mem, &spans, &count);      // wired before the gate is taken
     if (rc != kIOReturnSuccess) return rc;
-    rc = d->gated([&]() -> IOReturn {
-      return c->ctx ? c->ctx->boImport(r->bytes, mem, spans, count, static_cast<T30MaliAbiBoCreateReply *>(out)) : kIOReturnNotOpen;
-    });
+    rc = c->withContext([&](T30MaliContext *x) -> IOReturn { return x->boImport(r->bytes, mem, spans, count, static_cast<T30MaliAbiBoCreateReply *>(out)); });
     if (rc != kIOReturnSuccess) { IOFree(spans, count * sizeof(Span)); mem->complete(); mem->release(); }
     return rc;
   }
   case T30MaliMethodBoSync: return c->sync(in, args->structureInputDescriptor ? 0 : args->structureInputSize);
   case T30MaliMethodBoFree:
-    return d->gated([&]() -> IOReturn { return c->ctx->boFree(static_cast<const T30MaliAbiBo *>(in)->handle); });
+    return c->withContext([&](T30MaliContext *x) -> IOReturn { return x->boFree(static_cast<const T30MaliAbiBo *>(in)->handle); });
   case T30MaliMethodBoCpuMap:
-    return d->gated([&]() -> IOReturn {
-      T30MaliBo *bo = c->ctx->lookup(static_cast<const T30MaliAbiBo *>(in)->handle);
+    return c->withContext([&](T30MaliContext *x) -> IOReturn {
+      T30MaliBo *bo = x->lookup(static_cast<const T30MaliAbiBo *>(in)->handle);
       if (!bo || !bo->mem || bo->spans) return kIOReturnBadArgument;      // no CPU view of a heap; an import has its owner's
       T30MaliAbiBoCpuMapReply *r = static_cast<T30MaliAbiBoCpuMapReply *>(out);
       r->token = uint32_t(static_cast<const T30MaliAbiBo *>(in)->handle); r->reserved = 0; r->bytes = bo->bytes;
@@ -1469,8 +1730,8 @@ IOReturn AGXDeviceUserClient::method(OSObject *target, void *, IOExternalMethodA
     const T30MaliAbiSubmit *s = reinterpret_cast<const T30MaliAbiSubmit *>(buf);
     if (rc == kIOReturnSuccess && size != sizeof(T30MaliAbiSubmit) + 8ull * s->bo_count) rc = kIOReturnBadArgument;
     if (rc == kIOReturnSuccess)
-      rc = d->gated([&]() -> IOReturn {
-        return c->ctx->submit(s, reinterpret_cast<const uint64_t *>(buf + sizeof(T30MaliAbiSubmit)), &static_cast<T30MaliAbiSubmitReply *>(out)->fence);
+      rc = c->withContext([&](T30MaliContext *x) -> IOReturn {
+        return x->submit(s, reinterpret_cast<const uint64_t *>(buf + sizeof(T30MaliAbiSubmit)), &static_cast<T30MaliAbiSubmitReply *>(out)->fence);
       });
     IOFree(buf, size);
     return rc;
@@ -1480,15 +1741,15 @@ IOReturn AGXDeviceUserClient::method(OSObject *target, void *, IOExternalMethodA
     const T30MaliAbiWait *w = static_cast<const T30MaliAbiWait *>(in);
     T30MaliAbiWaitReply *r = static_cast<T30MaliAbiWaitReply *>(out);
     r->reserved = 0;
-    return d->gated([&]() -> IOReturn {
-      return args->selector == T30MaliMethodWaitFence ? c->ctx->waitFence(w->what, w->timeout_ns, &r->result)
-                                                      : c->ctx->waitBo(w->what, w->timeout_ns, &r->result);
+    return c->withContext([&](T30MaliContext *x) -> IOReturn {
+      return args->selector == T30MaliMethodWaitFence ? x->waitFence(w->what, w->timeout_ns, &r->result)
+                                                      : x->waitBo(w->what, w->timeout_ns, &r->result);
     });
   }
   case T30MaliMethodGetStatus:
-    return d->gated([&]() -> IOReturn {
+    return c->withContext([&](T30MaliContext *x) -> IOReturn {
       T30MaliAbiStatus *st = static_cast<T30MaliAbiStatus *>(out);
-      st->faults = c->ctx->vm ? c->ctx->vm->faults : 0; st->resets = d->resets; st->jobs_done = c->ctx->done; st->jobs_failed = c->ctx->failed;
+      st->faults = x->vm ? x->vm->faults : 0; st->resets = d->resets; st->jobs_done = x->done; st->jobs_failed = x->failed;
       return kIOReturnSuccess;
     });
   case T30MaliMethodGetTimestamp: {
@@ -1797,6 +2058,41 @@ void T30Mali::selfTest()
       note("selftest 11 (imported pages): %s; rc %#x result %d, %u of %u words wrong, %u physical runs, %llu imports left", t11 ? "PASSED" : "FAILED",
            rc, result, wrong, kWords, n, gImports - liveBefore);
       OSSafeReleaseNULL(own);
+    }
+    // 12. the display's turn on a picture of 128 x 64: every pixel of the panel must be the right one of the picture, twice in a row
+    //     (the second time everything is imported already)
+    tests++;
+    {
+      constexpr uint32_t W = 128, H = 64, kBytes = W * H * 4;
+      // the picture as an IOSurface's memory is: cacheable, in pages from anywhere; the panel's: one piece, not cached
+      IOBufferMemoryDescriptor *from = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut), kBytes, 4096);
+      IOBufferMemoryDescriptor *to = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) |
+          IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache), kBytes, kPaMask);
+      if (from && from->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(from);
+      if (to && to->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(to);
+      if (to) cleanInvalidate(to->getBytesNoCopy(), kBytes);
+      unsigned wrong = 0;
+      uint64_t ns = 0;
+      rc = from && to ? kIOReturnSuccess : kIOReturnNoMemory;
+      for (uint32_t round = 0; round < 2 && rc == kIOReturnSuccess; round++) {
+        volatile uint32_t *a = static_cast<volatile uint32_t *>(from->getBytesNoCopy()), *b = static_cast<volatile uint32_t *>(to->getBytesNoCopy());
+        for (uint32_t i = 0; i < W * H; i++) { a[i] = (round + 1) << 16 | i; b[i] = 0; }
+        cleanInvalidate(from->getBytesNoCopy(), kBytes);
+        __asm__ volatile("dsb sy" ::: "memory");
+        T30MaliTurnRequest q = {};
+        q.size = sizeof(q); q.rowBytes = W * 4; q.memory = from; q.width = W; q.height = H;
+        q.panel = to->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone); q.panelRowBytes = H * 4;
+        rc = turn(&q);
+        ns = q.ns;
+        for (uint32_t y = 0; y < W; y++) for (uint32_t x = 0; x < H; x++) wrong += b[y * H + x] != (0xff000000u | (round + 1) << 16 | ((H - 1 - x) * W + y));
+      }
+      const bool t12 = rc == kIOReturnSuccess && !wrong;
+      passed += t12;
+      if (!t12) { IOLockLock(turnLock); if (turner) turner->dead = true; IOLockUnlock(turnLock); }      // the display's frames stay with the CPU
+      note("selftest 12 (the display's turn): %s; rc %#x, %u pixels wrong, %llu us", t12 ? "PASSED" : "FAILED", rc, wrong, ns / 1000);
+      if (from) from->complete();
+      if (to) to->complete();
+      OSSafeReleaseNULL(from); OSSafeReleaseNULL(to);      // the turn's imports keep them
     }
   }
   OSSafeReleaseNULL(jm); OSSafeReleaseNULL(dm);
