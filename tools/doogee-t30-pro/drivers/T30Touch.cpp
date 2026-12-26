@@ -9,6 +9,7 @@
 // External interrupts: Linux's mtk-eint.c (sens set = level, pol clear = low, dom_en routes the pin to the application CPUs).
 //   t30-touch-fake=1 (QEMU, no such hardware) no registers at all: start the HID device and send a made-up stroke, to test that path
 //   t30-touch-fake=2 the same stroke every 20 s for 10 minutes (for hidd and hidutil in userland)
+//   t30-touch-fake=3 25 strokes without a pause, 2,525 changes: every one must reach macOS, also after the log has stopped
 //   t30-touch-hid=1  also an HID touch screen (T30TouchHID, an IOHIDDevice): a multi-touch digitizer report for each change, which Apple's
 //                    IOHIDEventDriver turns into digitizer events (personality in T30Touch.json, under IOHIDFamily, which holds that class: nothing of Apple's matches a touch screen)
 //   t30-touch-hid=2  instead an absolute pointer (generic desktop mouse, X/Y 0..32767 over the desktop, button 1): the first finger moves
@@ -205,6 +206,11 @@ private:
   void pretend();
   void tree(IOService *at, int depth);
   void sendHID(const uint8_t *b, unsigned count);
+  void take(const uint8_t *b, unsigned count);
+  static constexpr unsigned kBlock = 61, kLogLines = 2000;      // registers 0x02.. : status, then 6 bytes per point; changes told in the log
+  uint8_t last[kBlock] = {};
+  unsigned reads = 0, lines = 0, wereDown = 0;
+  uint64_t since = 0;
   uint32_t pending = 0, irqs = 0, strays = 0;
   static void interrupt(void *self);
   bool attachInterrupt();
@@ -345,7 +351,7 @@ void T30Touch::watch()      // logs each change of the points; woken by the inte
 {
   irqOn = number("t30-touch", 0) >= 3 && attachInterrupt();
   if (number("t30-touch-hid", 0)) startHID();
-  uint8_t last[61]; memset(last, 0xee, sizeof(last)); unsigned reads = 0, errors = 0, lines = 0, lows = 0, told = 0, down = 0; uint64_t since = microseconds(), shown = since;
+  unsigned errors = 0, lows = 0, told = 0; since = microseconds(); uint64_t shown = since;
   note("TOUCHTEST: watching (%s); touch the screen", irqOn ? "interrupt" : "polling");
   for (;;) {
     if (irqOn) {
@@ -365,34 +371,43 @@ void T30Touch::watch()      // logs each change of the points; woken by the inte
     }
     if (irqOn ? !woken : gpio.read(0x200) >> 9 & 1) continue;      // nothing new
     lows++;
-    uint8_t b[61] = {};      // registers 0x02.. : status, then 6 bytes per point
+    uint8_t b[kBlock] = {};
     int rc = readRegister(0x02, b, 13);
     const unsigned count = b[0] & 0xf;
     if (!rc && count > 2 && count <= 10) for (unsigned at = 13; at < 1 + 6 * count && !rc; at += 16) rc = readRegister(static_cast<uint8_t>(0x02 + at), b + at, at + 16 > 61 ? 61 - at : 16);
     reads++;
     if (rc) { if (errors++ < 20) note("touch read failed: %d", rc); continue; }
-    if (!memcmp(b, last, sizeof(b))) continue;
-    memcpy(last, b, sizeof(b));
-    if (lines++ > 2000) continue;      // enough for one test
-    if (number("t30-touch-raw", 0)) {      // the bytes from register 0, to find the layout
-      uint8_t r[16] = {}; const int rr = readRegister(0x00, r, 16);
-      IOLog("T30TOUCH| raw %d: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x | from 2: %02x %02x %02x %02x %02x %02x %02x\n", rr, r[0], r[1], r[2], r[3], r[4], r[5],
-            r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
-    }
-    char line[240]; int n = snprintf(line, sizeof(line), "%u point%s:", count, count == 1 ? "" : "s");
-    const unsigned slots = count ? count : down;      // with 0 points the slots still say which fingers went up
-    for (unsigned i = 0; i < slots && i < 10 && n < 200; i++) {
-      const uint8_t *p = b + 1 + 6 * i;
-      if ((p[2] >> 4) > 9) break;
-      static const char *const event[] = {"down", "up", "move", "none"};
-      const unsigned x = (p[0] & 0xf) << 8 | p[1], y = (p[2] & 0xf) << 8 | p[3];
-      n += snprintf(line + n, sizeof(line) - n, " [%u %s %u,%u w%u a%u]", p[2] >> 4, event[p[0] >> 6], x < kWidth ? kWidth - 1 - x : 0, y < kHeight ? kHeight - 1 - y : 0,
-                    p[4], p[5] >> 4);
-    }
-    down = count;
-    if (hid) sendHID(b, count);
-    IOLog("T30TOUCH| %s (read %u, %llu ms)\n", line, reads, (microseconds() - since) / 1000);
+    take(b, count);
   }
+}
+
+// One reading of the chip. Each change goes to macOS; only the log ends after kLogLines (a limit in front of sendHID() lost the "up" of a
+// drag and froze the pointer, 2026-12-26).
+void T30Touch::take(const uint8_t *b, unsigned count)
+{
+  if (!memcmp(b, last, sizeof(last))) return;
+  memcpy(last, b, sizeof(last));
+  if (hid) sendHID(b, count);
+  if (lines >= kLogLines) return;
+  lines++;
+  if (number("t30-touch-raw", 0)) {      // the bytes from register 0, to find the layout
+    uint8_t r[16] = {}; const int rr = readRegister(0x00, r, 16);
+    IOLog("T30TOUCH| raw %d: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x | from 2: %02x %02x %02x %02x %02x %02x %02x\n", rr, r[0], r[1], r[2], r[3], r[4], r[5],
+          r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+  }
+  char line[240]; int n = snprintf(line, sizeof(line), "%u point%s:", count, count == 1 ? "" : "s");
+  const unsigned slots = count ? count : wereDown;      // with 0 points the slots still say which fingers went up
+  for (unsigned i = 0; i < slots && i < 10 && n < 200; i++) {
+    const uint8_t *p = b + 1 + 6 * i;
+    if ((p[2] >> 4) > 9) break;
+    static const char *const event[] = {"down", "up", "move", "none"};
+    const unsigned x = (p[0] & 0xf) << 8 | p[1], y = (p[2] & 0xf) << 8 | p[3];
+    n += snprintf(line + n, sizeof(line) - n, " [%u %s %u,%u w%u a%u]", p[2] >> 4, event[p[0] >> 6], x < kWidth ? kWidth - 1 - x : 0, y < kHeight ? kHeight - 1 - y : 0,
+                  p[4], p[5] >> 4);
+  }
+  wereDown = count;
+  IOLog("T30TOUCH| %s (read %u, %llu ms)\n", line, reads, (microseconds() - since) / 1000);
+  if (lines == kLogLines) note("%u changes told, the log stops here; the touches go on", lines);
 }
 
 void T30Touch::startHID()
@@ -468,17 +483,18 @@ void T30Touch::pretend()
   startHID();
   if (!hid) { note("TOUCHTEST: FAILED, no HID device"); return; }
   IOSleep(3000); note("HID: below the device:"); tree(hid, 1);
-  uint8_t b[61];
-  const unsigned strokes = number("t30-touch-fake", 0) >= 2 ? 30 : 1;
-  for (unsigned stroke = 0; stroke < strokes; stroke++, IOSleep(stroke < strokes ? 20000 : 0))
+  uint8_t b[kBlock]; since = microseconds();
+  const unsigned mode = number("t30-touch-fake", 0), strokes = mode >= 3 ? 25 : mode == 2 ? 30 : 1;
+  for (unsigned stroke = 0; stroke < strokes; stroke++, IOSleep(mode == 2 && stroke < strokes ? 20000 : 0))
   for (unsigned step = 0; step <= 100; step++) {      // one finger from 100,200 down to 1100,2200 in the controller's coordinates, then up
     memset(b, 0xff, sizeof(b));
     const unsigned x = kWidth - 1 - (100 + step * 10), y = kHeight - 1 - (200 + step * 20), event = step == 0 ? 0 : step == 100 ? 1 : 2;
     b[0] = step == 100 ? 0 : 1; b[1] = static_cast<uint8_t>(event << 6 | x >> 8); b[2] = x & 0xff; b[3] = static_cast<uint8_t>(0 << 4 | y >> 8); b[4] = y & 0xff;
-    sendHID(b, b[0]);
+    reads++; take(b, b[0]);
     IOSleep(10);
   }
-  note("TOUCHTEST: PASSED, %u HID reports sent in %u strokes", reports, strokes);
+  const bool whole = reports == strokes * 101 && !contacts[0].on;
+  note("TOUCHTEST: %s, %u of %u HID reports sent in %u strokes, the finger is %s", whole ? "PASSED" : "FAILED", reports, strokes * 101, strokes, contacts[0].on ? "still down" : "up");
   IOSleep(2000); note("HID: below the device afterwards:"); tree(hid, 1);
 }
 

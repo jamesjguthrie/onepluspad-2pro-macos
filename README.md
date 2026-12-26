@@ -11,7 +11,7 @@ An experiment to run macOS directly on the Doogee T30 Pro, an Android tablet wit
 
 ## Status
 
-As of 25 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
+As of 26 December 2026, with macOS 27.3 (build 26C5035r) and XNU 12377.121.6:
 
 | What | In the emulator (QEMU) | On the tablet |
 | --- | --- | --- |
@@ -58,10 +58,13 @@ A test program moves a window in a circle while the display driver counts the fr
 | 24 December | The GPU turns it (5 ms), into one of two buffers | 33 |
 | 25 December | The picture unit turns it; Core Animation starts a frame without waiting for the next refresh; the Metal driver is built with a profile of its own work | 36 to 37 |
 | 25 December | `WindowServer` hands over a frame before it is fully translated for the GPU, and the threads that share a GPU connection no longer wait for one lock | 43 to 55 |
+| 26 December | The Metal driver copies only the parts of a texture that changed, for the blur behind the Dock | 50 to 57 |
 
-The open windows were not exactly the same each time, so the table shows the direction rather than the worth of each step. The last row is nine measurements in two sessions; the latest five, with one other window open, lie between 43 and 47. In one test scene the profile-guided build brought the driver's processor time for a frame from 8.0 to 4.3 ms.
+The open windows were not exactly the same each time, so the table shows the direction rather than the worth of each step. The row before the last is nine measurements in two sessions; the latest five of them, with one other window open, lie between 43 and 47. The last row, also with one other window open, is seven measurements in one session: 50 to 52 ten minutes after a start and 56 to 57 after twenty, so part of the difference is the tablet settling down. In one test scene the profile-guided build brought the driver's processor time for a frame from 8.0 to 4.3 ms.
 
-What costs most now is large windows that let the ones behind show through: with a system dialog open it was 31 to 34 frames a second. The programs behind these figures are in [`userland/`](tools/doogee-t30-pro/userland/): `t30move` moves the window, `t30wins` lists what is on the screen, `cabench` measures the Metal driver alone.
+The last step was also measured by itself, with a small window held at the Dock's edge: 46.6 frames a second before, 50 to 52 after, with 2.2 to 2.5 instead of 5.3 ms of vertex and compute work a frame.
+
+What costs most now is large windows that let the ones behind show through: with a system dialog open it was 31 to 34 frames a second (25 December), with a notification on the screen 41 (26 December). The programs behind these figures are in [`userland/`](tools/doogee-t30-pro/userland/): `t30move` moves the window or holds it in chosen places, `t30wins` lists what is on the screen, `cabench` measures the Metal driver alone.
 
 ### Video decoding
 
@@ -129,7 +132,7 @@ There are no dates: this is a spare-time experiment and any of the open steps ma
 - **Restart loop.** After a watchdog restart the tablet can restart every 25 seconds for about 13 minutes with a dark screen, then recover by itself. Orderly restarts go through PSCI and have not done this.
 - **A panic's text is saved once.** The driver writes the last 60 KiB of the console to the saved log at the panic, and the next start prints it to the live log. On the tablet only the first save happens before the watchdog restart, so the text may end before the backtrace.
 - **The memory test covers most, not all, of the RAM.** `t30-memtest` ([`rootdisk/tests/`](tools/doogee-t30-pro/rootdisk/tests/)) wires all free memory but about 540 MiB and checks it with eight patterns: 6656 MiB, 10 passes, no errors on the tablet. The memory already in use when it starts is not tested, and a fault would be reported by virtual address only.
-- **The desktop is not smooth yet.** See [Desktop speed](#desktop-speed). Transparency is switched off to help. The first minutes after a start are slower, and slower still after an update of the Metal driver, while shaders are compiled again. The lock screen, with its animated wallpaper, showed 29 frames a second a few minutes after a start.
+- **The desktop is not smooth yet.** See [Desktop speed](#desktop-speed). Transparency is switched off on this tablet; with the current driver that makes no clear difference (56 to 57 frames a second either way). The first minutes after a start are slower, and slower still after an update of the Metal driver, while shaders are compiled again. The lock screen, with its animated wallpaper, showed 29 frames a second a few minutes after a start.
 - **Typing is slow.** There is no keyboard yet. macOS's on-screen keyboard comes up by itself since two of its settings were added, on the lock screen too ([`t30osk.c`](tools/doogee-t30-pro/userland/t30osk/t30osk.c) shows and hides it from the command line). The account logs in by itself.
 - **New accounts depend on the key store.** An account made while it runs may get a software SecureToken, and may then not be able to log in on an image without it. The account that logs in by itself is marked `;DisabledTags;SecureToken` to prevent that. Making accounts has not been tried on the tablet; in the emulator, setting a password takes too long to finish.
 - **One Vulkan conformance test fails** (a multiview timestamp query), but only when the whole list runs before it; alone it passes. The full conformance suite has not been run.
@@ -175,7 +178,7 @@ This section is a summary, not legal advice. The SPDX identifier in each file de
 | Code taken from Linux and VoodooInput (OnePlus drivers and tools) | [GPL-2.0-only](LICENSES/GPL-2.0-only.txt) |
 | Some of the tools that make APFS disk images | [GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt) |
 | Mesa and Turnip patches, PanVK's among them; for the Doogee, part of `collection/armv82.py` (from ProjectMalum) and one CPU driver patch from Droid-VM | [MIT](LICENSES/MIT.txt) |
-| The Doogee's patch to metal2vulkan | [GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt) or [LGPL-3.0-or-later](LICENSES/LGPL-3.0-or-later.txt) |
+| The Doogee's patches to metal2vulkan | [GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt) or [LGPL-3.0-or-later](LICENSES/LGPL-3.0-or-later.txt) |
 | The Doogee's patch to the Vulkan conformance tests | [Apache-2.0](LICENSES/Apache-2.0.txt) |
 | The Doogee's VideoToolbox plug-in declarations, from WebKit | BSD-2-Clause, text in the file |
 | Smaller third-party parts (network headers, a font and others) | APSL-1.1, OFL-1.1, MIT and BSD, see [NOTICE](NOTICE) |

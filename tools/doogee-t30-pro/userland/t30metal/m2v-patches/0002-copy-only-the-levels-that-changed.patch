@@ -1,0 +1,1348 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
+shadow: copy in only the levels of an image that were written since its last copy
+
+For metal2vulkan 46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71 with this repository's userland/metal/patches (the 28 of
+0.13.0's series) and 0001 on top; apply with git apply. What it does:
+- a draw that samples a texture its own pass renders another level of reads a copy of the texture. Every write of the
+  texture made the next such draw copy all its levels again, though the write named the one it changed. A chain of passes
+  that renders each level from the one before it (the blur behind the Dock's glass: 7 levels, 6 passes) copied 42 levels
+  a frame; it copies 12 now: all 7 before the first pass, one before each of the other five;
+- it holds for textures in memory of their own. One in a heap, one over a buffer's bytes, and a write that names no
+  levels copy everything as before, and so does the first copy of the next command buffer;
+- tests: two of the planner, and commands drawn from a fixed seed, whose texels are compared with a model's.
+
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 16d22d7..43f2765 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -2990,6 +2990,12 @@ impl EncoderCore {
+         !self.shadows.is_empty()
+     }
+ 
++    /// Whether the command buffer's earlier encoders left it a shadowed texture's image this one
++    /// has not met, which a command's writes may leave stale (`shadow::ShadowCarry`).
++    pub(super) fn carries_shadows(&self) -> bool {
++        self.shadows.carries()
++    }
++
+     /// Note a recorded command that used the shadowed textures `shadows` and had `uses`, and
+     /// whose writes `within` change the bytes of a texture inside a rectangle of its texels alone
+     /// (`shadow::Within`).
+@@ -4080,6 +4086,7 @@ impl EncoderCore {
+                 .shadow_attachments(attachment_shadows.len(), first);
+         }
+         // What the encoder leaves the command buffer's later encoders (`shadow::ShadowCarry`).
++        shadows.wrote_in(&uses);
+         state.shadows_carried(shadows.ended());
+         // What its first uses of copies taken at use decided, for an encoding of it again and
+         // for a part of it that runs nothing to give back (`shadow::Takes`).
+diff --git a/crates/metal2vulkan-runtime/src/pass_runs.rs b/crates/metal2vulkan-runtime/src/pass_runs.rs
+index e2d9484..73a9605 100644
+--- a/crates/metal2vulkan-runtime/src/pass_runs.rs
++++ b/crates/metal2vulkan-runtime/src/pass_runs.rs
+@@ -202,6 +202,7 @@ impl RunMerge {
+                     step: Step::Keep(Arc::clone(merge)),
+                     kept: false,
+                     area: None,
++                    stale_levels: None,
+                     cause: None,
+                     moves: None,
+                     later: None,
+diff --git a/crates/metal2vulkan-runtime/src/render/inline_splits.rs b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+index 627caa3..4b65a8b 100644
+--- a/crates/metal2vulkan-runtime/src/render/inline_splits.rs
++++ b/crates/metal2vulkan-runtime/src/render/inline_splits.rs
+@@ -36,8 +36,8 @@
+ //!   reach taken as far as the pass has gone ([`RenderLowering::plan_one`]): the next copy
+ //!   takes the texels inside them alone. Where the end would find them unbounded by its time, it
+ //!   copies more, never fewer. Where neither the instance's draws nor any command of the encoder
+-//!   before them used a shadowed texture, nothing is planned: there is nothing to copy, as the
+-//!   end finds where no instance used one.
++//!   before them used a shadowed texture, and the command buffer carries none, nothing is planned:
++//!   there is nothing to copy, as the end finds where no instance used one.
+ //! - **The kept draws' room** is one the device keeps from an earlier such instance whose pass
+ //!   ended ([`SpareKept`]): each draw's recording is written over one left there, so an instance
+ //!   of no more draws than an earlier one's allocates nothing for them.
+@@ -684,8 +684,10 @@ impl RenderLowering {
+         };
+         // No copy, and no use to note, where neither its draws nor any command of the encoder
+         // before them used a shadowed texture (the pass's attachments are none: the module docs),
+-        // as the pass's end plans nothing where no instance did.
+-        if instance.shadows.is_empty() && !self.core.used_shadows() {
++        // as the pass's end plans nothing where no instance did; nor does the command buffer carry
++        // one, which a later instance may use after this one's writes of its truth.
++        let used = self.core.used_shadows() || self.core.carries_shadows();
++        if instance.shadows.is_empty() && !used {
+             return Ok(Vec::new());
+         }
+         let alone = at.is_none()
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index 0ae61e1..0270dd8 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -41,7 +41,11 @@
+ //!   (`WorkCounts::bounded_shadow_copies`): every other texel holds the bytes still. A command
+ //!   that reads only inside a rectangle and writes none takes those of them inside it, and the
+ //!   rest stay to copy in before the next command that reads them. Any other write of the bytes
+-//!   leaves it to copy in as above; it holds no writes of its own, nor a keep.
++//!   leaves it to copy in as above; it holds no writes of its own, nor a keep. An image's shadow of
++//!   several levels, whose truth lies in memory of its own, takes a copy in of the levels alone
++//!   that uses naming them wrote since ([`ShadowCopies::levels_written`]), counted among those
++//!   copies: a chain of passes that each render one level from the level before it (a blur's
++//!   pyramid) copies one level before each pass, not all of them.
+ //! - **Copy back** what a command wrote through the texture before the next command that touches
+ //!   the bytes some other way, and at the end of the encoder (orchestrator, 2026-10-04: at the
+ //!   end of the encoder that writes through the texture, not of the command buffer). A copy moves
+@@ -289,7 +293,7 @@ use super::texture::heap_tiled::{HeapTiledCopies, SampleMoves};
+ use super::texture::heap_two_planes::{HeapPlaneCopies, TwoPlaneHeapLayout};
+ use super::texture::surface_pairs::PairsConversion;
+ use super::texture::Texture;
+-use super::tracker::{Access, Barrier, Use, UseRange};
++use super::tracker::{Access, Barrier, EncoderUses, Use, UseRange};
+ use super::values::StorageMode;
+ use super::view_plan::{reinterpretation_refused, ViewRecord};
+ use super::ycbcr::{YCbCrConversion, YCbCrWriteBack};
+@@ -692,6 +696,10 @@ pub(super) enum ShadowSource {
+         /// The buffer the copies go through where Vulkan copies no texels between the two
+         /// images' formats (an alpha format and another, `image_plan::copies_between`).
+         through: Option<ImageThrough>,
++        /// The image lies in memory of its own under a key of its own, which no other process
++        /// opens: a use of the key that names levels touches those alone. `false` for any other,
++        /// as one in a heap's memory, whose key the heap's other resources share.
++        own: bool,
+     },
+     /// A surface's two planes in a buffer's bytes, which the shadow holds the texels Metal reads
+     /// of (`ycbcr.rs`), or a 4:2:2 texture's pairs there (`texture/surface_pairs.rs`): its copy
+@@ -1307,6 +1315,62 @@ impl ShadowCopies {
+         (used.key == key || Some(used.key) == self.alias()) && used.range.overlaps(&range)
+     }
+ 
++    /// The levels of the truth that `uses` write, level `l` as bit `l`, where the shadow is copied
++    /// level by level from a tracked image of several, in memory of its own, and each of those uses
++    /// names the levels it writes: every other level's texels are what they were. `None` for any
++    /// other shadow, and where a use may write any of them.
++    fn levels_written(&self, uses: &[Use<ResourceKey>]) -> Option<u32> {
++        let ShadowSource::Image {
++            regions,
++            through: None,
++            own: true,
++            ..
++        } = &self.source
++        else {
++            return None;
++        };
++        let level = |region: &vk::ImageCopy| region.src_subresource.mip_level;
++        let several = (regions.windows(2)).any(|pair| level(&pair[0]) != level(&pair[1]));
++        if !several || !self.tracked || self.levels.is_some() {
++            return None;
++        }
++        (uses.iter())
++            .filter(|used| !used.write.is_empty() && self.meets(used))
++            .try_fold(0, |written, used| match &used.range {
++                UseRange::Image { levels, .. } => (levels.clone())
++                    .try_fold(written, |written, level| {
++                        Some(written | 1u32.checked_shl(level)?)
++                    }),
++                UseRange::Bytes(_) => None,
++            })
++    }
++
++    /// The levels of the truth that a command an encoder recorded so far wrote, by its `uses`, as
++    /// [`levels_written`](Self::levels_written) answers for a command's own: 0 for a shadow no use
++    /// leaves stale in some levels alone.
++    fn levels_written_in(&self, uses: &EncoderUses<ResourceKey>) -> u32 {
++        let (key, range) = self.truth();
++        let (ShadowSource::Image { regions, .. }, Some(_)) = (&self.source, self.levels_written(&[]))
++        else {
++            return 0;
++        };
++        let read = Access::new(
++            vk::PipelineStageFlags2::COPY,
++            vk::AccessFlags2::TRANSFER_READ,
++        );
++        let mut written = 0;
++        for level in regions.iter().map(|region| region.src_subresource.mip_level) {
++            let mut range = range.clone();
++            if let UseRange::Image { levels, .. } = &mut range {
++                *levels = level..level + 1;
++            }
++            if uses.written(&[Use::reads(key, true, range, read)]) {
++                written |= 1u32.checked_shl(level).unwrap_or(0);
++            }
++        }
++        written
++    }
++
+     /// Why a command writing the truth both through this shadow and another way is refused: no
+     /// merge serves an image's shadow (`Unsupported`), nor a rotated texture's, whose texels lie
+     /// turned in its bytes (`NotImplemented(RotatedTexture)`); `None` for a shadow a merge serves.
+@@ -1795,6 +1859,9 @@ pub(super) struct ShadowCopy<M = Arc<ShadowMerge>> {
+     /// nowhere else ([`ShadowUse::area`]), or a copy in of them alone, where the command reads
+     /// and writes no other texel of it ([`ShadowUse::loads`]); `None` for every texel.
+     pub(super) area: Option<[u32; 4]>,
++    /// A copy in of these levels of an image's shadow alone, level `l` as bit `l`, which writes
++    /// changed since its last ([`Entry::stale_levels`]); `None` for every level.
++    pub(super) stale_levels: Option<u32>,
+     /// Why a copy in is made, as `WorkCounts` counts its texels; `None` for every other step.
+     pub(super) cause: Option<CopyCause>,
+     /// A heap's multisample texture's moves between its image and Metal's tiles that its record
+@@ -1829,7 +1896,8 @@ pub(super) enum CopyCause {
+     /// (`WorkCounts::shadow_texels_recopied_after_changes`).
+     Changed(Lost),
+     /// A copy in of the texels writes [`Within`] a rectangle changed since the image's copy in,
+-    /// [`ShadowCopy::area`] the rectangle bounding them (the module's rules,
++    /// [`ShadowCopy::area`] the rectangle bounding them, or of the levels writes changed since,
++    /// [`ShadowCopy::stale_levels`] (the module's rules,
+     /// `WorkCounts::shadow_texels_bounded_copied_in`).
+     Bounded,
+ }
+@@ -1897,7 +1965,10 @@ impl<M> ShadowCopy<M> {
+                     (Some(area), true, Some(region)) => image_part_of(region, area)
+                         .as_ref()
+                         .map_or(0, image_copy_texels),
+-                    _ => regions.iter().map(image_copy_texels).sum(),
++                    _ => (regions.iter())
++                        .filter(|region| self.moves_level(region))
++                        .map(image_copy_texels)
++                        .sum(),
+                 }
+             }
+             (Step::Into, _) => self.texels_in(),
+@@ -1905,6 +1976,13 @@ impl<M> ShadowCopy<M> {
+         }
+     }
+ 
++    /// Whether a copy in of an image's shadow moves `region`, one level's
++    /// ([`stale_levels`](Self::stale_levels)).
++    fn moves_level(&self, region: &vk::ImageCopy) -> bool {
++        let level = region.src_subresource.mip_level;
++        (self.stale_levels).is_none_or(|levels| levels.checked_shr(level).unwrap_or(0) & 1 == 1)
++    }
++
+     /// The texels a copy back of a 2D texture's image over a buffer's bytes moves (its every
+     /// region's, or its one region's inside [`area`](Self::area)): 0 for every other copy.
+     pub(super) fn texels_back(&self) -> u64 {
+@@ -2770,8 +2848,8 @@ impl ShadowCopy {
+                     }
+                     return true;
+                 }
+-                // A copy in cut to a rectangle moves its texels alone; a copy back moves every
+-                // texel (`ShadowCopies::cuts_back`).
++                // A copy in cut to a rectangle moves its texels alone, one cut to levels those; a
++                // copy back moves every texel (`ShadowCopies::cuts_back`).
+                 let regions: Vec<vk::ImageCopy> = if into_shadow {
+                     match (self.area, c.cuts(), one_image_copy(regions)) {
+                         (Some(area), true, Some(region)) => match image_part_of(region, area) {
+@@ -2779,7 +2857,10 @@ impl ShadowCopy {
+                             // The command reads no texel.
+                             None => return false,
+                         },
+-                        _ => regions.clone(),
++                        _ => (regions.iter())
++                            .filter(|region| self.moves_level(region))
++                            .copied()
++                            .collect(),
+                     }
+                 } else {
+                     regions
+@@ -3440,6 +3521,11 @@ struct Entry<M> {
+     /// reads only inside a rectangle and writes none, the rest left here. `None` where none
+     /// changed.
+     stale: Option<[u32; 4]>,
++    /// When [`Standing::Current`], the levels of its truth, an image's of several, that writes
++    /// changed since the image's copy in, level `l` as bit `l`, where every such write named them
++    /// ([`ShadowCopies::levels_written`]): the next command that uses the texture copies those in
++    /// first. 0 where none changed.
++    stale_levels: u32,
+     /// The number of the take of the copy at use of a texture whose shadow is one
+     /// ([`ShadowCopies::levels`]) the encoder's use took by the mark ([`LevelsCopy::take`]):
+     /// given back where what it recorded is left out ([`ShadowSync::forget`]). `None` where it
+@@ -3467,6 +3553,16 @@ impl<M> Entry<M> {
+         }
+     }
+ 
++    /// Note the writes of the truth among `uses`, which hold one: the image is stale in the levels
++    /// they name, where they leave the others and it holds no write of its own, or no longer
++    /// current.
++    fn written(&mut self, uses: &[Use<ResourceKey>]) {
++        match self.copies.levels_written(uses).filter(|_| !self.dirty) {
++            Some(levels) if self.standing == Standing::Current => self.stale_levels |= levels,
++            _ => self.lose(Lost::Written),
++        }
++    }
++
+     /// Note a change of the bytes of `texels`' texels inside `area` (`[x0, y0, x1, y1)`), or
+     /// anywhere where `area` is `None`, for `lost`: the image is stale there, or no longer
+     /// current.
+@@ -3842,25 +3938,56 @@ impl<M> ShadowSync<M> {
+     }
+ 
+     /// Whether [`before`](Self::before) and [`after`](Self::after) read anything of a command that
+-    /// uses the shadowed textures `shadows`: it uses one, or the encoder met one. Else neither
+-    /// reads its uses, nor its writes `within`, and both do nothing.
++    /// uses the shadowed textures `shadows`: it uses one, the encoder met one, or its command buffer
++    /// carries one. Else neither reads its uses, nor its writes `within`, and both do nothing.
+     pub(super) fn reads_uses(&self, shadows: &[ShadowUse]) -> bool {
+-        !shadows.is_empty() || !self.entries.is_empty()
++        !shadows.is_empty() || !self.entries.is_empty() || self.carries()
++    }
++
++    /// Whether the command buffer carries a texture's image that the encoder has not met.
++    pub(super) fn carries(&self) -> bool {
++        !self.carry.entries.is_empty()
++    }
++
++    /// Note, as the encoder ends, the levels its `uses` wrote of each image it met or its command
++    /// buffer carries that is copied level by level ([`ShadowCopies::levels_written`]): every write
++    /// it recorded, those of a pass's draws that used no shadowed texture among them, which only a
++    /// pass that plans copies hands to [`after`](Self::after). A level written before its last copy
++    /// in is copied once more.
++    pub(super) fn wrote_in(&mut self, uses: &EncoderUses<ResourceKey>) {
++        for entry in (self.entries.iter_mut()).filter(|e| e.standing == Standing::Current) {
++            entry.stale_levels |= entry.copies.levels_written_in(uses);
++        }
++        for carried in &mut self.carry.entries {
++            carried.stale_levels |= carried.copies.levels_written_in(uses);
++        }
+     }
+ 
+     /// Note a recorded command with `uses`, whatever it touched: a write of a carried texture's
+     /// truth another way leaves its image stale, so the texture is no longer carried and copies
+-    /// in at its next use. The encoder's own textures are [`after`](Self::after)'s, which holds
++    /// in at its next use, or is carried stale in the levels the write names, where it leaves the
++    /// others ([`ShadowCopies::levels_written`]).
++    /// The encoder's own textures are [`after`](Self::after)'s, which holds
+     /// where each stands; this covers the commands of an encoder that meets none of them, whose
+     /// writes nothing else here would see.
+     pub(super) fn wrote(&mut self, uses: &[Use<ResourceKey>]) {
+         if self.carry.entries.is_empty() {
+             return;
+         }
+-        let writes = |carried: &Carried| {
+-            (uses.iter()).any(|used| !used.write.is_empty() && carried.copies.meets(used))
+-        };
+-        self.carry.drop_where(writes);
++        self.carry.drop_where(|carried| {
++            let writes =
++                |used: &Use<ResourceKey>| !used.write.is_empty() && carried.copies.meets(used);
++            if !uses.iter().any(writes) {
++                return false;
++            }
++            match carried.copies.levels_written(uses) {
++                Some(levels) => {
++                    carried.stale_levels |= levels;
++                    false
++                }
++                None => true,
++            }
++        });
+     }
+ 
+     /// What the encoder leaves its command buffer's later encoders: every texture whose image
+@@ -3883,6 +4010,7 @@ impl<M> ShadowSync<M> {
+                 copies: Arc::clone(&entry.copies),
+                 held: entry.held,
+                 stale: entry.stale,
++                stale_levels: entry.stale_levels,
+             });
+         }
+         self.entries.clear();
+@@ -3969,9 +4097,10 @@ pub(super) struct CarryTally {
+ /// ([`ShadowCarry`]).
+ struct Carried {
+     copies: Arc<ShadowCopies>,
+-    /// [`Entry::held`] and [`Entry::stale`] as it left them.
++    /// [`Entry::held`], [`Entry::stale`] and [`Entry::stale_levels`] as it left them.
+     held: Option<[u32; 4]>,
+     stale: Option<[u32; 4]>,
++    stale_levels: u32,
+ }
+ 
+ impl ShadowCarry {
+@@ -3984,15 +4113,15 @@ impl ShadowCarry {
+     /// Carry no further the images of `copies` (`texture/faces.rs`: a texture's turn to its other
+     /// face moves its truth).
+     pub(super) fn drop_copies(&mut self, copies: &[Arc<ShadowCopies>]) {
+-        let named = |carried: &Carried| {
++        let named = |carried: &mut Carried| {
+             (copies.iter()).any(|copies| copies.shadow_key == carried.copies.shadow_key)
+         };
+         self.drop_where(named);
+     }
+ 
+     /// Carry no further the images `drops` picks (`shadow_standing::Missed::Dropped`).
+-    fn drop_where(&mut self, drops: impl Fn(&Carried) -> bool) {
+-        self.entries.retain(|carried| {
++    fn drop_where(&mut self, mut drops: impl FnMut(&mut Carried) -> bool) {
++        self.entries.retain_mut(|carried| {
+             let dropped = drops(carried);
+             if dropped {
+                 carried.copies.standing.missed(Missed::Dropped);
+@@ -4005,13 +4134,18 @@ impl ShadowCarry {
+     /// those it carries holding every texel of the truth, each with the rectangle bounding the
+     /// texels writes within it changed since (`None` where none did, [`Entry::stale`]), which
+     /// the next copy in that the standing serves moves alone; each other one noted as held in
+-    /// part; else none, each noted as met by an end that records no standing
++    /// part, or as no longer holding it where levels are stale; else none,
++    /// each noted as met by an end that records no standing
+     /// (`shadow_standing::Missed`).
+     pub(super) fn standing_at_end(&self, ends: bool) -> Vec<(Arc<ShadowCopies>, Option<[u32; 4]>)> {
+         let mut held = Vec::new();
+         for carried in &self.entries {
+             let whole = carried.copies.covers(carried.held);
+             match (ends, whole) {
++                // No standing names levels: the next command buffer's first copy takes them all.
++                (true, _) if carried.stale_levels != 0 => {
++                    carried.copies.standing.missed(Missed::NotCurrent);
++                }
+                 (true, true) => held.push((Arc::clone(&carried.copies), carried.stale)),
+                 (true, false) => carried.copies.standing.missed(Missed::Partial),
+                 (false, _) => carried.copies.standing.missed(Missed::End),
+@@ -4024,7 +4158,8 @@ impl ShadowCarry {
+     /// stale (`dirty_pages.rs`: what a command buffer's end leaves a later one's copy in).
+     pub(super) fn held_whole(&self) -> Vec<Arc<ShadowCopies>> {
+         (self.entries.iter())
+-            .filter(|carried| carried.stale.is_none() && carried.copies.covers(carried.held))
++            .filter(|carried| carried.stale.is_none() && carried.stale_levels == 0)
++            .filter(|carried| carried.copies.covers(carried.held))
+             .map(|carried| Arc::clone(&carried.copies))
+             .collect()
+     }
+@@ -4084,6 +4219,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+             two_ways: false,
+             scratch: None,
+             stale: None,
++            stale_levels: 0,
+             carried: false,
+             run: false,
+             took: None,
+@@ -4105,6 +4241,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                 let carried = (self.carry.entries.iter())
+                     .position(|carried| carried.copies.shadow_key == copies.shadow_key)
+                     .map(|at| self.carry.entries.swap_remove(at));
++                let stale_levels = carried.as_ref().map_or(0, |carried| carried.stale_levels);
+                 let (standing, held, stale) = match &carried {
+                     Some(carried) => (Standing::Current, carried.held, carried.stale),
+                     None => (Standing::Unread, None, None),
+@@ -4131,6 +4268,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                     two_ways: false,
+                     scratch: None,
+                     stale,
++                    stale_levels,
+                     carried: carried.is_some(),
+                     run: false,
+                     took: number,
+@@ -4185,6 +4323,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+             step,
+             kept: false,
+             area,
++            stale_levels: None,
+             cause: None,
+             moves: None,
+             later: None,
+@@ -4210,8 +4349,9 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+     pub(super) fn go_on(&mut self, copies: &Arc<ShadowCopies>, merge: M) -> bool {
+         let key = copies.shadow_key;
+         let met = self.entries.iter().any(|e| e.copies.shadow_key == key);
++        let current = |carried: &Carried| carried.stale.is_none() && carried.stale_levels == 0;
+         let carried = (self.carry.entries.iter())
+-            .any(|carried| carried.copies.shadow_key == key && carried.stale.is_none());
++            .any(|carried| carried.copies.shadow_key == key && current(carried));
+         if met || !carried {
+             return false;
+         }
+@@ -4379,6 +4519,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                     step: Step::Into,
+                     kept: false,
+                     area: None,
++                    stale_levels: None,
+                     cause: None,
+                     moves: None,
+                     later: None,
+@@ -4470,6 +4611,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                         step: Step::Into,
+                         kept: shadow.kept,
+                         area: needs,
++                        stale_levels: None,
+                         cause: Some(cause),
+                         moves: None,
+                         later: None,
+@@ -4479,6 +4621,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                 entry.standing = Standing::Current;
+                 entry.held = needs;
+                 entry.stale = None;
++                entry.stale_levels = 0;
+             }
+             // The texels writes within a rectangle changed since the copy in: those alone. A
+             // command that reads only the texels inside a rectangle and writes none takes those of
+@@ -4501,6 +4644,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                         step: Step::Into,
+                         kept: shadow.kept,
+                         area: Some(area),
++                        stale_levels: None,
+                         cause: Some(CopyCause::Bounded),
+                         moves: None,
+                         later: None,
+@@ -4508,6 +4652,21 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                     });
+                 }
+             }
++            // The levels writes changed since the copy in: those alone.
++            let stale_levels = std::mem::take(&mut entry.stale_levels);
++            if stale_levels != 0 && !overwrites {
++                copies.push(ShadowCopy {
++                    copies: Arc::clone(&shadow.copies),
++                    step: Step::Into,
++                    kept: shadow.kept,
++                    area: None,
++                    stale_levels: Some(stale_levels),
++                    cause: Some(CopyCause::Bounded),
++                    moves: None,
++                    later: None,
++                    clear: None,
++                });
++            }
+             // The command writes every texel before it reads any.
+             if overwrites {
+                 entry.held = None;
+@@ -4520,6 +4679,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                     step: Step::Into,
+                     kept: shadow.kept,
+                     area: needs,
++                    stale_levels: None,
+                     cause: Some(CopyCause::First),
+                     moves: None,
+                     later: None,
+@@ -4560,6 +4720,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                 step: Step::Keep(scratch),
+                 kept: false,
+                 area: None,
++                stale_levels: None,
+                 cause: None,
+                 moves: None,
+                 later: None,
+@@ -4575,6 +4736,7 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+                 step: Step::Keep(merge),
+                 kept: false,
+                 area: None,
++                stale_levels: None,
+                 cause: None,
+                 moves: None,
+                 later: None,
+@@ -4587,21 +4749,26 @@ impl<M: Clone + KeptArea> ShadowSync<M> {
+     /// Note a recorded command that used `shadows` and had `uses`, and the writes `within`
+     /// (whose uses are not among `uses`): a write through a texture leaves its image to copy
+     /// back; a write of the bytes another way leaves the images over them stale, there alone
+-    /// where it is one of `within` and the image's texels are laid out as its texture's (the
+-    /// module's rules).
++    /// where it is one of `within` and the image's texels are laid out as its texture's, or in the
++    /// levels it names where it leaves the others (the module's rules).
+     pub(super) fn after(
+         &mut self,
+         shadows: &[ShadowUse],
+         uses: &[Use<ResourceKey>],
+         within: &[Within<'_>],
+     ) {
++        // A pass's instances are planned one after another before the pass is recorded: a later
++        // one may meet a texture the command buffer carries, whose truth this one writes.
++        self.wrote(uses);
++        for part in within {
++            self.wrote(part.uses);
++        }
+         for entry in &mut self.entries {
+             // A texture's own uses are its image's, never its bytes'.
+             let copies = Arc::clone(&entry.copies);
+             let writes = |used: &Use<ResourceKey>| !used.write.is_empty() && copies.meets(used);
+             if uses.iter().any(writes) {
+-                entry.lose(Lost::Written);
+-                continue;
++                entry.written(uses);
+             }
+             for part in within.iter().filter(|part| part.uses.iter().any(writes)) {
+                 match &part.texels {
+diff --git b/crates/metal2vulkan-runtime/src/tests/attached_level_copies.rs b/crates/metal2vulkan-runtime/src/tests/attached_level_copies.rs
+new file mode 100644
+index 0000000..ae9e76a
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/attached_level_copies.rs
+@@ -0,0 +1,483 @@
++//! What a draw reads through the copy of a texture of several levels that its own pass renders at
++//! one of them (`texture/attached_reads.rs`), where the levels it reads are known only as it runs:
++//! the copy takes in again only the levels written since it last did (`shadow.rs`, **Copy in what
++//! changed**), and every read must still read what the commands before it left.
++//!
++//! The texture is a 32 x 32 `RGBA8Unorm` of six levels. A read is `alv_implicit` of the owned
++//! fixture `validation/fixtures/public/engine/alv_levels.ll` over a viewport the size of level `j`
++//! from the target's corner: its derivatives give level `j` exactly, and pixel `(x, y)` reads that
++//! level's texel `(x, y)`, so a read of level `j` into level `k` writes the corner both hold with
++//! `j`'s texels. Its sampler names no level, so the slot reads through the copy.
++//!
++//! - **A chain** of passes that each render one level from the one before (a blur's pyramid)
++//!   copies every level before its first pass and one level before each later one.
++//! - **Mixed commands**, drawn from a fixed seed: fills, clears, reads of any level into any
++//!   other or into itself, several in a pass with a barrier between them or not, through the
++//!   texture or a view of its later levels, over encoders and command buffers, held against the
++//!   texels a model of them holds. The texture is private, or shared, or written by the passes'
++//!   fragment functions too (`tob_write` of `tob_renders.ll`, into a level the pass does not
++//!   render), or placed in a heap, whose key other resources share: there every copy takes every
++//!   level.
++//!
++//! Device tests: compiled only under the validation crate's GPU safety cfgs (`m2v_gpu`,
++//! `m2v_cpu_icd`), on the kind of device the cfg selects.
++
++use super::blit_holds::{device, Scratch, WAIT};
++use super::encoder_holds::{bytes_of, library};
++use crate::{
++    BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, Device, HazardTrackingMode,
++    HeapDescriptor, HeapType, LoadAction, Origin, PipelineOptions, RenderPassDescriptor,
++    RenderPipelineState, ResourceOptions, SamplerState, Size, StoreAction, Texture,
++    TextureDescriptor, Viewport, WorkCounts,
++};
++use metal2vulkan::bind::SamplerDescriptor;
++use metal2vulkan::metal::{
++    BarrierScope, PixelFormat, PrimitiveType, RenderStages, SamplerMipFilter, TextureType,
++    TextureUsage,
++};
++use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource};
++
++/// The texture's level-0 side, and its levels.
++const SIDE: u64 = 32;
++const LEVELS: u64 = 6;
++
++/// A level's texels, row by row.
++type Texels = Vec<[u8; 4]>;
++
++/// The side of level `level`.
++fn side(level: u64) -> u64 {
++    (SIDE >> level).max(1)
++}
++
++/// Every level's texels in the read-back buffer: each level's first byte.
++fn offset(level: u64) -> u64 {
++    (0..level).map(|level| side(level) * side(level) * 4).sum()
++}
++
++/// A fixed sequence of numbers (xorshift64).
++struct Numbers(u64);
++
++impl Numbers {
++    fn below(&mut self, end: u64) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        (self.0 >> 16) % end
++    }
++
++    fn texel(&mut self) -> [u8; 4] {
++        std::array::from_fn(|_| self.below(256) as u8)
++    }
++}
++
++/// One draw of a pass: the level it reads, whether through the view of the texture's levels from
++/// 1 on, and whether a barrier over the render targets and textures goes before it; or, where it
++/// `writes`, the level its function writes the corner of ([`corner`]).
++#[derive(Clone, Copy, Debug)]
++struct Read {
++    level: u64,
++    view: bool,
++    barrier: bool,
++    writes: bool,
++}
++
++/// The side of the corner a draw that writes `level` in a pass over `target` covers: 4 texels at
++/// most, where `tob_write`'s texels are no tie between two bytes.
++fn corner(target: u64, level: u64) -> u64 {
++    side(target).min(side(level)).min(4)
++}
++
++/// What `tob_write` writes at `(x, y)` of its level, and what it returns.
++fn written(x: u64, y: u64) -> [u8; 4] {
++    [0.125 * x as f32, 0.125 * y as f32, 0.75, 1.0].map(|c| (c * 255.0).round() as u8)
++}
++const RETURNED: [u8; 4] = [0, 0, 0, 255];
++
++struct Tools {
++    queue: CommandQueue,
++    state: RenderPipelineState,
++    write: RenderPipelineState,
++    sampler: SamplerState,
++    back: Buffer,
++}
++
++impl Tools {
++    fn new(device: &Device) -> Tools {
++        let state = |fixture: &str, vertex: &str, fragment: &str| {
++            let library = library(device, fixture);
++            let function = |name: &str| {
++                let function = library.new_function_with_name(name).unwrap();
++                StageSource::Function(function.function_descriptor())
++            };
++            let mut descriptor = RenderPipelineDescriptor::new(function(vertex));
++            descriptor.fragment = Some(function(fragment));
++            descriptor.color_attachments[0] =
++                Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++            device
++                .new_render_pipeline_state(&descriptor, &PipelineOptions::default())
++                .unwrap()
++        };
++        let mut sampler = SamplerDescriptor::new();
++        sampler.mip_filter = SamplerMipFilter::Nearest;
++        Tools {
++            queue: device.new_command_queue().unwrap(),
++            state: state("engine/alv_levels.ll", "alv_rect", "alv_implicit"),
++            write: state("engine/tob_renders.ll", "tob_rect", "tob_write"),
++            sampler: device.new_sampler_state(&sampler).unwrap(),
++            back: device
++                .new_buffer(offset(LEVELS), ResourceOptions::shared())
++                .unwrap(),
++        }
++    }
++
++    /// Fill `level` of `texture` with `texels`.
++    fn fill(&self, commands: &CommandBuffer, (texture, level): (&Texture, u64), texels: &Texels) {
++        let bytes: Vec<u8> = texels.iter().flatten().copied().collect();
++        let source = (self.queue.device())
++            .new_buffer_with_bytes(&bytes, ResourceOptions::shared())
++            .unwrap();
++        let side = side(level);
++        let mut blit = commands.blit_command_encoder().unwrap();
++        blit.copy_from_buffer_to_texture(
++            &source,
++            0,
++            side * 4,
++            side * side * 4,
++            Size::new(side, side, 1),
++            texture,
++            0,
++            level,
++            Origin::new(0, 0, 0),
++            BlitOption::None,
++        )
++        .unwrap();
++        blit.end_encoding().unwrap();
++    }
++
++    /// A pass over `level` of `texture`, cleared to `clear` or loaded, drawing `reads`.
++    fn pass(
++        &self,
++        commands: &CommandBuffer,
++        (texture, view, level): (&Texture, &Texture, u64),
++        clear: Option<[u8; 4]>,
++        reads: &[Read],
++    ) {
++        let mut pass = RenderPassDescriptor::new();
++        let color = &mut pass.color_attachments[0];
++        color.texture = Some(texture.clone());
++        color.level = level;
++        color.load_action = LoadAction::Load;
++        if let Some(clear) = clear {
++            let [r, g, b, a] = clear.map(|byte| f64::from(byte) / 255.0);
++            color.load_action = LoadAction::Clear;
++            color.clear_color = ClearColor::new(r, g, b, a);
++        }
++        color.store_action = StoreAction::Store;
++        let mut encoder = commands.render_command_encoder(&pass).unwrap();
++        for read in reads {
++            if read.barrier {
++                let fragment = RenderStages::FRAGMENT;
++                let scope = BarrierScope::RENDER_TARGETS | BarrierScope::TEXTURES;
++                encoder.memory_barrier_with_scope(scope, fragment, fragment);
++            }
++            let side = match read.writes {
++                true => corner(level, read.level) as f64,
++                false => side(read.level) as f64,
++            };
++            let viewport = Viewport {
++                origin_x: 0.0,
++                origin_y: 0.0,
++                width: side,
++                height: side,
++                znear: 0.0,
++                zfar: 1.0,
++            };
++            encoder.set_viewport(viewport).unwrap();
++            if read.writes {
++                let one = texture
++                    .new_texture_view_with_levels_slices(
++                        PixelFormat::RGBA8Unorm,
++                        TextureType::Type2D,
++                        read.level..read.level + 1,
++                        0..1,
++                    )
++                    .unwrap();
++                let corners = bytes_of(&[-1.0f32, -1.0, 1.0, 1.0], f32::to_le_bytes);
++                encoder.set_render_pipeline_state(&self.write).unwrap();
++                encoder.set_vertex_bytes(&corners, 0).unwrap();
++                encoder.set_fragment_texture(Some(&one), 0).unwrap();
++                (encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)).unwrap();
++                continue;
++            }
++            encoder.set_render_pipeline_state(&self.state).unwrap();
++            let source = if read.view { view } else { texture };
++            encoder.set_fragment_texture(Some(source), 0).unwrap();
++            (encoder.set_fragment_sampler_state(Some(&self.sampler), 0)).unwrap();
++            (encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)).unwrap();
++        }
++        encoder.end_encoding().unwrap();
++    }
++
++    /// Commit `commands` after a copy of every level of `texture` out, and hold the levels against
++    /// `model`.
++    fn check(&self, commands: &CommandBuffer, texture: &Texture, model: &[Texels], case: &str) {
++        let mut blit = commands.blit_command_encoder().unwrap();
++        for level in 0..LEVELS {
++            let side = side(level);
++            blit.copy_from_texture_to_buffer(
++                texture,
++                0,
++                level,
++                Origin::new(0, 0, 0),
++                Size::new(side, side, 1),
++                &self.back,
++                offset(level),
++                side * 4,
++                side * side * 4,
++                BlitOption::None,
++            )
++            .unwrap();
++        }
++        blit.end_encoding().unwrap();
++        commands.commit().unwrap();
++        commands.wait_until_completed_for(WAIT).unwrap();
++        assert_eq!(commands.error(), None, "{case}");
++        let bytes = self.back.contents().unwrap().as_ptr();
++        // SAFETY: the read-back buffer's bytes, which no command writes now.
++        let bytes = unsafe { std::slice::from_raw_parts(bytes, offset(LEVELS) as usize) };
++        for level in 0..LEVELS {
++            let held = &bytes[offset(level) as usize..offset(level + 1) as usize];
++            let texels = held.as_chunks::<4>().0;
++            let wrong = (texels.iter().zip(&model[level as usize]))
++                .position(|(held, expected)| held != expected);
++            assert_eq!(
++                wrong.map(|at| (at, texels[at], model[level as usize][at])),
++                None,
++                "{case}: level {level} holds what the commands left"
++            );
++        }
++    }
++}
++
++/// The texture's descriptor, in `options`.
++fn descriptor(options: ResourceOptions) -> TextureDescriptor {
++    let mut descriptor = TextureDescriptor::texture_2d(PixelFormat::RGBA8Unorm, SIDE, SIDE, true);
++    descriptor.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++    descriptor.resource_options = options;
++    assert_eq!(descriptor.mipmap_level_count, LEVELS);
++    descriptor
++}
++
++/// What `reads` leave of `level` in `model`: each writes the corner its level and the target hold
++/// with its level's texels, those from before the pass, or from before the last barrier.
++fn drawn(model: &mut [Texels], level: u64, reads: &[Read]) {
++    let target = side(level);
++    for read in reads {
++        let from = side(read.level);
++        if read.writes {
++            for y in 0..corner(level, read.level) {
++                for x in 0..corner(level, read.level) {
++                    model[read.level as usize][(y * from + x) as usize] = written(x, y);
++                    model[level as usize][(y * target + x) as usize] = RETURNED;
++                }
++            }
++            continue;
++        }
++        for y in 0..target.min(from) {
++            for x in 0..target.min(from) {
++                let texel = model[read.level as usize][(y * from + x) as usize];
++                model[level as usize][(y * target + x) as usize] = texel;
++            }
++        }
++    }
++}
++
++/// `field` of the counts since `before`.
++fn since(device: &Device, before: &WorkCounts, field: fn(&WorkCounts) -> u64) -> u64 {
++    field(&device.work_counts()) - field(before)
++}
++
++#[test]
++fn a_chain_of_levels_each_drawn_from_the_one_before_copies_one_level_a_pass() {
++    let scratch = Scratch::new("attached-level-copies-chain");
++    let device = device(&scratch.0);
++    let tools = Tools::new(&device);
++    let texture = device
++        .new_texture(&descriptor(ResourceOptions::private()))
++        .unwrap();
++    let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
++    let level = |level: u64, numbers: &mut Numbers| -> Texels {
++        (0..side(level) * side(level))
++            .map(|_| numbers.texel())
++            .collect()
++    };
++    let mut model: Vec<Texels> = (0..LEVELS).map(|l| level(l, &mut numbers)).collect();
++    let commands = tools.queue.command_buffer().unwrap();
++    for (l, texels) in model.iter().enumerate() {
++        tools.fill(&commands, (&texture, l as u64), texels);
++    }
++    tools.check(&commands, &texture, &model, "the fills");
++    for frame in 0..3 {
++        // Level 0 anew, then every other level from the one before it.
++        let commands = tools.queue.command_buffer().unwrap();
++        model[0] = level(0, &mut numbers);
++        tools.fill(&commands, (&texture, 0), &model[0]);
++        let before = device.work_counts();
++        for target in 1..LEVELS {
++            let read = Read {
++                level: target - 1,
++                view: false,
++                barrier: false,
++                writes: false,
++            };
++            tools.pass(&commands, (&texture, &texture, target), None, &[read]);
++            drawn(&mut model, target, &[read]);
++        }
++        let texels = |levels: std::ops::Range<u64>| -> u64 {
++            levels.map(|level| side(level) * side(level)).sum()
++        };
++        let copied = since(&device, &before, |c| c.shadow_texels_copied_in_images);
++        let bounded = since(&device, &before, |c| c.bounded_shadow_copies);
++        let through = since(&device, &before, |c| c.attachment_reads_through_copies);
++        tools.check(&commands, &texture, &model, &format!("frame {frame}"));
++        assert_eq!(through, LEVELS - 1, "every read reads the copy");
++        assert_eq!(bounded, LEVELS - 2, "the copies of what changed");
++        assert_eq!(
++            copied,
++            texels(0..LEVELS) + texels(1..LEVELS - 1),
++            "every level once, then each level as it was drawn"
++        );
++    }
++}
++
++/// `rounds` sequences of commands drawn from `seed` over a texture of `make`'s, each held against
++/// the model: how many copies took in what changed alone. The passes' functions write it too where
++/// it has the usage.
++fn mixed(name: &str, seed: u64, rounds: u64, make: impl Fn(&Device) -> Texture) -> u64 {
++    let scratch = Scratch::new(name);
++    let device = device(&scratch.0);
++    let tools = Tools::new(&device);
++    let mut numbers = Numbers(seed);
++    let before = device.work_counts();
++    let texture = make(&device);
++    let writes = texture.usage().contains(TextureUsage::SHADER_WRITE);
++    let view = texture
++        .new_texture_view_with_levels_slices(
++            PixelFormat::RGBA8Unorm,
++            TextureType::Type2D,
++            1..LEVELS,
++            0..1,
++        )
++        .unwrap();
++    let mut model: Vec<Texels> = Vec::new();
++    for round in 0..rounds {
++        let mut commands = tools.queue.command_buffer().unwrap();
++        let mut said = Vec::new();
++        for l in 0..LEVELS {
++            if round == 0 {
++                let texels = (0..side(l) * side(l)).map(|_| numbers.texel()).collect();
++                tools.fill(&commands, (&texture, l), &texels);
++                model.push(texels);
++            }
++        }
++        for _ in 0..16 {
++            let target = numbers.below(LEVELS);
++            match numbers.below(10) {
++                0 => {
++                    let side = side(target);
++                    let texels = (0..side * side).map(|_| numbers.texel()).collect();
++                    tools.fill(&commands, (&texture, target), &texels);
++                    model[target as usize] = texels;
++                    said.push(format!("fill {target}"));
++                }
++                1 => {
++                    let texel = numbers.texel();
++                    tools.pass(&commands, (&texture, &view, target), Some(texel), &[]);
++                    model[target as usize].fill(texel);
++                    said.push(format!("clear {target}"));
++                }
++                2 => {
++                    commands.commit().unwrap();
++                    commands = tools.queue.command_buffer().unwrap();
++                    said.push("commit".to_owned());
++                }
++                _ => {
++                    // A later draw reads the level its pass renders only after a barrier: Metal
++                    // defines no answer without one.
++                    let mut reads: Vec<Read> = Vec::new();
++                    // Nor one that reads or writes a level a function wrote since the last.
++                    let mut unordered = Vec::new();
++                    for draw in 0..1 + numbers.below(3) {
++                        let barrier = draw > 0 && numbers.below(2) == 0;
++                        let level = numbers.below(LEVELS);
++                        if barrier {
++                            unordered.clear();
++                        }
++                        if unordered.contains(&level) {
++                            continue;
++                        }
++                        let writes = writes && level != target && numbers.below(3) == 0;
++                        unordered.push(target);
++                        if writes {
++                            unordered.push(level);
++                        }
++                        reads.push(Read {
++                            level,
++                            view: !writes && level > 0 && numbers.below(3) == 0,
++                            barrier: barrier && !reads.is_empty(),
++                            writes,
++                        });
++                    }
++                    tools.pass(&commands, (&texture, &view, target), None, &reads);
++                    drawn(&mut model, target, &reads);
++                    said.push(format!("draw {target} from {reads:?}"));
++                }
++            }
++        }
++        tools.check(&commands, &texture, &model, &format!("round {round}: {said:?}"));
++    }
++    since(&device, &before, |c| c.bounded_shadow_copies)
++}
++
++#[test]
++fn mixed_commands_over_a_private_textures_levels_read_what_the_commands_before_left() {
++    let private = |device: &Device| {
++        (device.new_texture(&descriptor(ResourceOptions::private()))).unwrap()
++    };
++    let bounded = mixed("attached-level-copies-private", 0x1234_5678_9abc_def1, 60, private);
++    assert!(bounded > 60, "{bounded} copies took in the changed levels alone");
++}
++
++#[test]
++fn mixed_commands_over_a_shared_textures_levels_read_what_the_commands_before_left() {
++    let shared = |device: &Device| {
++        (device.new_texture(&descriptor(ResourceOptions::shared()))).unwrap()
++    };
++    let bounded = mixed("attached-level-copies-shared", 0x0fed_cba9_8765_4321, 60, shared);
++    assert!(bounded > 60, "{bounded} copies took in the changed levels alone");
++}
++
++#[test]
++fn mixed_commands_over_a_texture_its_passes_write_read_what_the_commands_before_left() {
++    let written = |device: &Device| {
++        let mut descriptor = descriptor(ResourceOptions::private());
++        descriptor.usage |= TextureUsage::SHADER_WRITE;
++        device.new_texture(&descriptor).unwrap()
++    };
++    let bounded = mixed("attached-level-copies-written", 0x0bad_cafe_dead_beef, 60, written);
++    assert!(bounded > 60, "{bounded} copies took in the changed levels alone");
++}
++
++#[test]
++fn mixed_commands_over_a_heap_textures_levels_copy_every_level() {
++    let tracked = ResourceOptions::private().with_hazard_tracking_mode(HazardTrackingMode::Tracked);
++    let placed = |device: &Device| {
++        let descriptor = descriptor(tracked);
++        let answer = device.heap_texture_size_and_align(&descriptor).unwrap();
++        let heap = HeapDescriptor::new(HeapType::Placement, answer.size, tracked);
++        let heap = device.new_heap(&heap).unwrap();
++        heap.new_texture_at_offset(&descriptor, 0).unwrap()
++    };
++    let bounded = mixed("attached-level-copies-heap", 0x5555_aaaa_1234_0001, 40, placed);
++    assert_eq!(bounded, 0, "a heap's key names no one image's levels");
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 3fb95e5..ccada26 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -26,6 +26,8 @@ mod argument_sampler_count;
+ #[cfg(debug_assertions)]
+ mod argument_table;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod attached_level_copies;
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod attached_levels;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod attached_read_faces;
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index 09fd397..b8a2ce6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -10,7 +10,7 @@ use super::super::shadow::{
+     Within,
+ };
+ use super::super::shadow_merge::ScratchSpares;
+-use super::super::tracker::{Access, ImagePlace, Use, UseRange};
++use super::super::tracker::{Access, EncoderUses, ImagePlace, Use, UseRange};
+ use ash::vk;
+ use metal2vulkan::error::Feature;
+ use std::ops::Range;
+@@ -454,6 +454,7 @@ fn a_copy_in_covers_only_where_the_command_reads_and_writes() {
+         step: Step::Into,
+         kept: false,
+         area: Some(a),
++        stale_levels: None,
+         cause: Some(CopyCause::First),
+         moves: None,
+         later: None,
+@@ -1466,6 +1467,7 @@ fn view_of(image: ResourceKey, levels: Range<u32>, layers: Range<u32>) -> Arc<Sh
+             shadow: vk::Image::null(),
+             regions: Vec::new(),
+             through: None,
++            own: true,
+         },
+         shadow_key: ResourceKey::new(),
+         shadow_range: range,
+@@ -2555,3 +2557,181 @@ fn a_recording_in_place_of_another_keeps_its_takes() {
+     assert_eq!(first_use(&mut ShadowSync::over(took_none), &t), []);
+     assert_eq!(first_use(&mut ShadowSync::default(), &t), [Moved::Into(kt)]);
+ }
++
++/// A shadow of `levels` of the image `image`, 64x64 at level 0, copied image to image level by
++/// level, the image in memory of its own where `own`.
++fn levels_shadow(image: ResourceKey, levels: Range<u32>, own: bool) -> Arc<ShadowCopies> {
++    let mut copies = Arc::into_inner(view_of(image, levels.clone(), 0..1)).expect("one holder");
++    if let ShadowSource::Image {
++        regions, own: owned, ..
++    } = &mut copies.source
++    {
++        *owned = own;
++        regions.extend(levels.map(|level| {
++            let subresource = vk::ImageSubresourceLayers {
++                aspect_mask: vk::ImageAspectFlags::COLOR,
++                mip_level: level,
++                base_array_layer: 0,
++                layer_count: 1,
++            };
++            vk::ImageCopy {
++                src_subresource: subresource,
++                dst_subresource: subresource,
++                extent: vk::Extent3D {
++                    width: 64 >> level,
++                    height: 64 >> level,
++                    depth: 1,
++                },
++                ..Default::default()
++            }
++        }));
++    }
++    Arc::new(copies)
++}
++
++/// Each copy in's levels (`None` every one), why it is made, and its texels.
++fn levels_in(copies: &[ShadowCopy<u32>]) -> Vec<(Option<u32>, Option<CopyCause>, u64)> {
++    assert!(copies.iter().all(|copy| matches!(copy.step, Step::Into)));
++    (copies.iter())
++        .map(|copy| (copy.stale_levels, copy.cause, copy.texels_copied_in()))
++        .collect()
++}
++
++/// An image's shadow of several levels, its image in memory of its own, copies in again only the
++/// levels that uses naming them wrote since (`ShadowCopies::levels_written`): a chain of commands
++/// that each write one level reading the one before copies every level first and one before each
++/// later command. The levels stay stale until a command uses the shadow, over the command buffer's
++/// encoders and over commands of an encoder that never meets it; its end leaves no standing while
++/// one is.
++#[test]
++fn an_images_shadow_of_several_levels_copies_in_the_levels_written_since() {
++    let image = ResourceKey::new();
++    let s = levels_shadow(image, 0..5, true);
++    let every = 64 * 64 + 32 * 32 + 16 * 16 + 8 * 8 + 4 * 4;
++    let write = |levels: Range<u32>| texels(image, levels, 0..1, true);
++    let bounded = Some(CopyCause::Bounded);
++    let mut made = 0;
++    let mut read = |sync: &mut ShadowSync<u32>, others: &[Use<ResourceKey>]| {
++        levels_in(&planned(sync, &mut made, &[(&s, false)], others))
++    };
++    let mut sync = ShadowSync::default();
++    assert_eq!(command(&mut sync, &[], &[write(0..1)]), []);
++    let first = Some(CopyCause::First);
++    assert_eq!(read(&mut sync, &[write(1..2)]), [(None, first, every)]);
++    for level in 2..5 {
++        let side = 64 >> (level - 1);
++        assert_eq!(
++            read(&mut sync, &[write(level..level + 1)]),
++            [(Some(1 << (level - 1)), bounded, side * side)]
++        );
++    }
++    // The last level written, then nothing.
++    assert_eq!(read(&mut sync, &[]), [(Some(1 << 4), bounded, 4 * 4)]);
++    assert_eq!(read(&mut sync, &[]), []);
++    // Two writes, one of two levels; a read of the image, and a write of another, change nothing.
++    let other = texels(ResourceKey::new(), 0..5, 0..1, true);
++    let reads = texels(image, 0..5, 0..1, false);
++    assert_eq!(command(&mut sync, &[], &[write(1..3), other, reads]), []);
++    assert_eq!(command(&mut sync, &[], &[write(0..1)]), []);
++    assert_eq!(
++        read(&mut sync, &[]),
++        [(Some(0b111), bounded, 64 * 64 + 32 * 32 + 16 * 16)]
++    );
++    // Over the command buffer's encoders: one that leaves a level stale, one that never meets the
++    // shadow and writes another, one that uses it.
++    assert_eq!(command(&mut sync, &[], &[write(3..4)]), []);
++    let carry = sync.ended();
++    assert!(carry.standing_at_end(true).is_empty(), "a level is stale");
++    assert!(carry.held_whole().is_empty(), "a level is stale");
++    let mut sync = ShadowSync::<u32>::carrying(carry);
++    sync.wrote(&[write(4..5)]);
++    let mut sync = ShadowSync::<u32>::carrying(sync.ended());
++    assert!(!sync.go_on(&s, 0), "a run goes on over no stale image");
++    assert_eq!(
++        read(&mut sync, &[]),
++        [(Some(0b11000), bounded, 8 * 8 + 4 * 4)]
++    );
++    let carry = sync.ended();
++    assert_eq!(carry.standing_at_end(true).len(), 1);
++    assert_eq!(carry.held_whole().len(), 1);
++    // An encoder's earlier command, noted before any is recorded, writes a level of one it carries.
++    let mut sync = ShadowSync::carrying(carry);
++    sync.after(&[], &[write(2..3)], &[]);
++    assert_eq!(read(&mut sync, &[]), [(Some(1 << 2), bounded, 16 * 16)]);
++    // Writes only the encoder's own list of its uses holds, of one it carries and one it met.
++    let mut sync = ShadowSync::<u32>::carrying(sync.ended());
++    let mut uses = EncoderUses::new(false);
++    uses.record(shader().stages, &[write(3..4)], None);
++    sync.wrote_in(&uses);
++    let mut sync = ShadowSync::<u32>::carrying(sync.ended());
++    assert_eq!(read(&mut sync, &[]), [(Some(1 << 3), bounded, 8 * 8)]);
++    sync.wrote_in(&uses);
++    let mut sync = ShadowSync::<u32>::carrying(sync.ended());
++    assert_eq!(read(&mut sync, &[]), [(Some(1 << 3), bounded, 8 * 8)]);
++    let carry = sync.ended();
++    // The next encoder's first use, of an image that stands whole.
++    assert_eq!(read(&mut ShadowSync::carrying(carry), &[]), []);
++}
++
++/// Every level is copied in again where a write may have changed any: one of the key's bytes, one
++/// that names no last level, one through another shadow of the image, one within a rectangle
++/// beside one of a level; and where the image shares its key (a heap's), or the shadow is of one
++/// level.
++#[test]
++fn an_images_shadow_copies_in_every_level_after_a_write_that_names_none() {
++    let image = ResourceKey::new();
++    let every = 64 * 64 + 32 * 32 + 16 * 16;
++    let write = |levels: Range<u32>| texels(image, levels, 0..1, true);
++    let after = |s: &Arc<ShadowCopies>, others: &[Use<ResourceKey>], parts: &[Within<'_>]| {
++        // Noted by the encoder that holds the shadow, and by one that carries it.
++        let mut sync = ShadowSync::<u32>::default();
++        planned(&mut sync, &mut 0, &[(s, false)], &[]);
++        sync.after(&[], others, parts);
++        let met = levels_in(&planned(&mut sync, &mut 0, &[(s, false)], &[]));
++        if parts.is_empty() {
++            let mut sync = ShadowSync::<u32>::carrying(sync.ended());
++            sync.wrote(others);
++            let carried = levels_in(&planned(&mut sync, &mut 0, &[(s, false)], &[]));
++            let levels = |copies: &[(Option<u32>, Option<CopyCause>, u64)]| -> Vec<_> {
++                copies.iter().map(|&(levels, _, texels)| (levels, texels)).collect()
++            };
++            assert_eq!(levels(&met), levels(&carried));
++        }
++        met
++    };
++    let s = levels_shadow(image, 0..3, true);
++    let changed = |lost| Some(CopyCause::Changed(lost));
++    let written = changed(Lost::Written);
++    assert_eq!(
++        after(&s, &[write(1..2)], &[]),
++        [(Some(0b10), Some(CopyCause::Bounded), 32 * 32)]
++    );
++    let whole = [(None, written, every)];
++    assert_eq!(after(&s, &[bytes(image, 0..64, true)], &[]), whole);
++    assert_eq!(after(&s, &[write(1..u32::MAX)], &[]), whole);
++    let shared = levels_shadow(image, 0..3, false);
++    assert_eq!(after(&shared, &[write(1..2)], &[]), whole);
++    let one = levels_shadow(image, 1..2, true);
++    assert_eq!(after(&one, &[write(1..2)], &[]), [(None, written, 32 * 32)]);
++    let part = [write(2..3)];
++    let within = Within {
++        uses: &part,
++        texels: None,
++        area: [0, 0, 1, 1],
++    };
++    assert_eq!(
++        after(&s, &[write(1..2)], &[within]),
++        [(None, changed(Lost::Within), every)]
++    );
++    // Written through another shadow of the image: copied back, then every level in again.
++    let w = levels_shadow(image, 0..3, true);
++    let mut sync = ShadowSync::<u32>::default();
++    planned(&mut sync, &mut 0, &[(&s, false)], &[write(1..2)]);
++    planned(&mut sync, &mut 0, &[(&w, true)], &[]);
++    let copies = planned(&mut sync, &mut 0, &[(&s, false)], &[]);
++    assert!(matches!(copies[0].step, Step::Back));
++    assert_eq!(
++        levels_in(&copies[1..]),
++        [(None, changed(Lost::OtherShadow), every)]
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture/attached_reads.rs b/crates/metal2vulkan-runtime/src/texture/attached_reads.rs
+index 288cdc7..1ac89e2 100644
+--- a/crates/metal2vulkan-runtime/src/texture/attached_reads.rs
++++ b/crates/metal2vulkan-runtime/src/texture/attached_reads.rs
+@@ -134,9 +134,14 @@
+ //!   what they read (`render/shadows.rs`). Every other texel of the shadow holds the truth's from
+ //!   the last copy (`shadow.rs`, `WorkCounts::bounded_shadow_copies`). Any other write of the
+ //!   truth (a clear, a `DontCare` load, a resolve, a stand-in, a storage write, a tile dispatch,
+-//!   an execution, a rasterization-rate map), an image's several levels or slices as the truth,
+-//!   and the first copy of each encoder copy every texel, but where the copy stands across
+-//!   command buffers (below).
++//!   an execution, a rasterization-rate map) and the first copy of each encoder copy every
++//!   texel, but where the copy stands across command buffers (below), and but for an image's
++//!   several levels as the truth: a later copy of those, where the image lies in memory of its
++//!   own, moves the levels written since the last alone, whatever wrote them
++//!   (`ShadowCopies::levels_written`), in this pass or in another of the command buffer's encoders
++//!   that takes the shadow the ones before it left. So a chain of passes that each render one level
++//!   from the one before copies one level a pass. An image of several slices and one level is
++//!   copied whole.
+ //! - **Across command buffers.** Where only the runtime's commands write the copy's truth (a
+ //!   tracked `Private` texture's own image, or the bytes of a tracked `Private` buffer the device
+ //!   made, a surface plane's among them), the copy may stand across command buffers
+diff --git a/crates/metal2vulkan-runtime/src/texture/faces.rs b/crates/metal2vulkan-runtime/src/texture/faces.rs
+index daf5cba..785ac76 100644
+--- a/crates/metal2vulkan-runtime/src/texture/faces.rs
++++ b/crates/metal2vulkan-runtime/src/texture/faces.rs
+@@ -534,6 +534,7 @@ fn face_copies(truth: &Arc<Image>, shadow: &Arc<Image>, extent: [u32; 3]) -> Sha
+             shadow: shadow.raw.get(),
+             regions,
+             through: None,
++            own: true,
+         },
+         shadow_key: shadow.identity.key,
+         shadow_range: range,
+diff --git a/crates/metal2vulkan-runtime/src/texture/view_shadow.rs b/crates/metal2vulkan-runtime/src/texture/view_shadow.rs
+index 3e67de6..77ece4e 100644
+--- a/crates/metal2vulkan-runtime/src/texture/view_shadow.rs
++++ b/crates/metal2vulkan-runtime/src/texture/view_shadow.rs
+@@ -676,6 +676,7 @@ impl Device {
+                         shadow: raw,
+                         regions,
+                         through,
++                        own,
+                     },
+                     shadow_key: identity.key,
+                     shadow_range,
+diff --git a/crates/metal2vulkan-runtime/src/work_counts.rs b/crates/metal2vulkan-runtime/src/work_counts.rs
+index 6949e14..732b011 100644
+--- a/crates/metal2vulkan-runtime/src/work_counts.rs
++++ b/crates/metal2vulkan-runtime/src/work_counts.rs
+@@ -11355,7 +11355,8 @@ pub struct WorkCounts {
+     /// Those after a command wrote through the texture where Metal drops the writes.
+     pub shadow_texels_recopied_after_dropped_writes: u64,
+     /// The texels the copies of `bounded_shadow_copies` move: those inside the rectangle bounding
+-    /// where writes within rectangles changed the truth since the shadow's copy in.
++    /// where writes within rectangles changed the truth since the shadow's copy in, or those of the
++    /// levels writes changed since.
+     pub shadow_texels_bounded_copied_in: u64,
+     /// The texels of those later copies in (`shadow_texels_recopied_beyond_held`,
+     /// `shadow_texels_recopied_after_changes` and `shadow_texels_bounded_copied_in` together) of
+@@ -11605,8 +11606,9 @@ pub struct WorkCounts {
+     /// bytes changed since the image's copy in, where only writes inside rectangles of its texels
+     /// changed them: a render pass instance's draws into a color attachment it loads, over a
+     /// buffer's bytes, inside their scissors, before the next instance whose draws sample the
+-    /// attachment's texture (`texture/attached_reads.rs`). Each holds the same texels as a copy
+-    /// of every one; the rest of the image holds the bytes still.
++    /// attachment's texture (`texture/attached_reads.rs`); and those of the levels alone that
++    /// writes changed since, of an image of several (`shadow.rs`). Each holds the same texels as a
++    /// copy of every one; the rest of the image holds the bytes still.
+     pub bounded_shadow_copies: u64,
+     /// Texture views made the image itself to their bindings, through a swizzle over the image's
+     /// own format: a view in other channels of its image's bits (an `A8Unorm` view of an
