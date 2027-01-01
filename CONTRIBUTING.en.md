@@ -29,7 +29,7 @@ Most rework on past pull requests came from code written before its reference wa
 2. **Check for overlap.** Search open pull requests, including drafts (maintainers publish their work in progress as draft pull requests), open issues and the roadmap in the README. If someone is already on it, build on that work or comment there.
 3. **Find what this repository already has.** Search for the register names, addresses, property keys and helpers involved, and read the owning module ([Architecture](docs/ARCHITECTURE.en.md#repository-layout-and-where-changes-go)), `drivers/common/` and `boards/<board>/board.toml`. Extend existing code and follow the precedent of earlier changes of the same kind.
 
-Then write a short plan answering the four questions with these references, run `tools/pr-check --plan <file>`, and give its output to a fresh session to challenge before you edit code. Open a [design issue](.github/ISSUE_TEMPLATE/design.yml) instead, and wait for a reply, when any question cannot be answered with concrete evidence, the change exceeds about 300 changed non-test lines or two modules, or it widens a security or containment boundary.
+Then write a short plan answering the four questions with these references, run `tools/pr-check --plan <file>`, and give its output to a fresh session to challenge before you edit code. Open a [design issue](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/.github/ISSUE_TEMPLATE/design.yml) instead, and wait for a reply, when any question cannot be answered with concrete evidence, the change exceeds about 300 changed non-test lines or two modules, or it widens a security or containment boundary.
 
 ## Design rules
 

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 blank_issues_enabled: false
 contact_links:
-  - name: 安全问题 / Security vulnerability
-    url: https://github.com/yzddmr6/onepluspad-2pro-macos/security/advisories/new
-    about: 私密报告漏洞 / Report a vulnerability privately
+  - name: Security problem
+    url: https://github.com/jamesjguthrie/doogee-t30-macos/security/advisories/new
+    about: Report it privately, not as an issue
+  - name: OnePlus Pad 2 Pro
+    url: https://github.com/yzddmr6/onepluspad-2pro-macos
+    about: This repository is only about the Doogee T30 Pro. The OnePlus tablet has its own project

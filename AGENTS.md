@@ -8,7 +8,7 @@ For AI agents preparing a change on behalf of a contributor. [CONTRIBUTING.en.md
 1. Read [CONTRIBUTING.en.md](CONTRIBUTING.en.md), its [examples](docs/contributing-examples.en.md) and the relevant layout and subsystem rows in [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md). Trace the real call path and every consumer of anything you add, change or rename.
 2. Do the three steps under "Before writing code" in [CONTRIBUTING.en.md](CONTRIBUTING.en.md) (reference, overlap, existing code), then write your answers to the four questions, with those references as file and line, into a short plan file (`## 1. ...` through `## 4. ...`).
 3. Run `tools/pr-check --plan <plan file>` and hand its complete output to a fresh session (no prior context) to challenge the plan before editing any code.
-4. Stop and help the contributor write a [design issue](.github/ISSUE_TEMPLATE/design.yml) instead of writing code whenever:
+4. Stop and help the contributor write a [design issue](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/.github/ISSUE_TEMPLATE/design.yml) instead of writing code whenever:
    - any of the four questions cannot be answered with concrete evidence;
    - the change exceeds normal scope (over ~300 changed non-test lines or more than 2 modules);
    - the change relaxes a security, privilege or containment boundary.

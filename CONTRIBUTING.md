@@ -29,7 +29,7 @@
 2. **查重叠。** 搜索开放的 PR（含草稿，维护者把进行中的工作以草稿 PR 公开）、开放的 issue 和 README 中的后续计划。已经有人在做的，在那份工作上继续，或到那里留言。
 3. **找仓库里已有的。** 搜索涉及的寄存器名、地址、属性键和辅助函数，读拥有这件事的模块（[架构](docs/ARCHITECTURE.md#仓库布局与改动位置)）、`drivers/common/` 和 `boards/<板>/board.toml`。在已有代码上扩展，沿用同类改动的先例。
 
-然后写一份简短计划，带着这些参照答清四个问题，运行 `tools/pr-check --plan <文件>`，把输出交给新会话审一遍，再动代码。若任一问题拿不出具体证据、改动超过约 300 行非测试代码或 2 个模块，或会放宽安全与隔离边界，改为先开[设计 issue](.github/ISSUE_TEMPLATE/design.yml)，等维护者答复。
+然后写一份简短计划，带着这些参照答清四个问题，运行 `tools/pr-check --plan <文件>`，把输出交给新会话审一遍，再动代码。若任一问题拿不出具体证据、改动超过约 300 行非测试代码或 2 个模块，或会放宽安全与隔离边界，改为先开[设计 issue](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/.github/ISSUE_TEMPLATE/design.yml)，等维护者答复。
 
 ## 设计规则
 

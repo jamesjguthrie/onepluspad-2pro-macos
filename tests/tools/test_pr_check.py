@@ -310,7 +310,7 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('FAIL template 设计 issue / Design issue', res.stdout)
             self.assertIn('FAIL template ## 自审 / Self-review', res.stdout)
 
-        for tmpl in ('bug_report.yml', 'design.yml', 'feature_request.yml'):
+        for tmpl in ('config.yml', 'doogee.yml'):
             path = REPO / '.github/ISSUE_TEMPLATE' / tmpl
             self.assertTrue(path.is_file(), f'missing {tmpl}')
             head = path.read_text(encoding='utf-8').splitlines()[:5]

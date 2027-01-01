@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Doogee T30 Pro
+description: A fault, a question or an idea about macOS on the Doogee T30 Pro
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please look at the [known issues](https://github.com/jamesjguthrie/doogee-t30-macos#known-issues) and the [open issues](https://github.com/jamesjguthrie/doogee-t30-macos/issues) first. This is a spare-time experiment: an answer may take a while, and there is no build to install.
+        **Everything here is public.** Leave out serial numbers, Wi-Fi names and passwords, MAC addresses and your name. Never attach a boot image, firmware or Apple's files.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is it?
+      options:
+        - A fault
+        - A question
+        - An idea or an offer of help
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, or what would you like?
+      description: For a fault, also what you did just before, what you expected, and how often it happens.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tablet, commit and macOS version
+      placeholder: Doogee T30 Pro, commit 9bbe0312, macOS 27.3 (26C5035r)
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The lines around the fault, from the USB log or `log show`. Remove private details first.
+      render: text
