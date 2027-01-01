@@ -13,6 +13,7 @@
 // while a test runs. The decoder has power only while a client is open. userland/hevc/t30dec.cpp uses it, for root.
 // t30-vdec=3: also open to VideoToolbox's decoder service (the plug-in userland/t30vt): callers with Apple's entitlement com.apple.private.codec-registry,
 // which that service has and which only Apple can give. Its sandbox names no class of ours: getProperty below, as in T30Mali.cpp.
+// The same for Safari's graphics process, which decodes H.264 itself (T30VdecWho.h); t30-vdec-web=0 leaves it out (then it decodes in software, as before).
 // t30-vdec-fake=1, for the emulator only: plain memory instead of the registers with just enough behind it for the power steps, no read-only part,
 // and two tests run once at start (they have to end with result 2 at the bit reader): it exercises the buffers, the lock, the sysctl and the client.
 // The read-only part logs, all from blocks that are always powered:
@@ -38,6 +39,7 @@
 #include <sys/kauth.h>
 #include "T30DramRate.h"
 #include "T30VdecStream.h"
+#include "T30VdecWho.h"
 #include "T30VdecClip.h"
 #include "T30VdecClips.h"
 
@@ -109,7 +111,7 @@ Frame frame;
 uint32_t testAt, testBytes;
 int testResult = -1;
 t30vdec::Shares shares;      // the clients' memory; under testLock, as everything here
-bool forVideoToolbox;
+bool forVideoToolbox, forWeb;
 constexpr uint32_t kPage = 4096, kPictureBytes = Frame::kLumaBytes + Frame::kChromaBytes, kClipStages = sizeof(t30vdec::kClips) / sizeof(*t30vdec::kClips);
 int lastStage = 0;
 
@@ -314,17 +316,27 @@ private:
   IOTimerEventSource *timer = nullptr;
   T30DramRate last = { 0, ~0u, ~0u };
   uint32_t least = ~0u, most = 0, changes = 0;
-  bool offered = false; OSString *grant = nullptr;
+  bool offered = false; OSString *grant[t30vdec::kProgramCount] = {};
 };
 
 OSDefineMetaClassAndStructors(T30Vdec, IOService)
+
+static bool entitled(task_t task, const char *name)
+{
+  OSObject *e = IOUserClient::copyClientEntitlement(task, name);
+  const bool yes = e == kOSBooleanTrue;
+  OSSafeReleaseNULL(e);
+  return yes;
+}
 
 OSObject *T30Vdec::getProperty(const char *key) const
 {
   if (!key || strcmp(key, "NativeSandboxGrantProcess")) return IOService::getProperty(key);
   char name[17] = {};
   proc_selfname(name, sizeof(name));
-  return grant && !strncmp(name, "VTDecoderXPCServ", 16) ? grant : nullptr;
+  if (!grant[0]) return nullptr;
+  const unsigned i = t30vdec::skipsSandbox(name, forWeb, [](const char *e) { return entitled(current_task(), e); });
+  return i < t30vdec::kProgramCount ? grant[i] : nullptr;
 }
 
 // ---- any stream, for several clients in turn
@@ -335,6 +347,8 @@ struct StreamMemory {      // a client's share as the CPU sees it: not cached, w
   void copy(uint32_t at, const uint8_t *data, uint32_t bytes) { memcpy(place(at), data, bytes); }
   void zero(uint32_t at, uint32_t bytes) { volatile uint8_t *p = place(at); while (bytes--) *p++ = 0; }
   void fence() { __asm__ volatile("dsb sy" ::: "memory"); }
+  // What the last client left there is nobody else's business: a picture with missing parts would show it.
+  void wipe(uint32_t bytes) { volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(place(0)); for (uint32_t i = 0; i < bytes / 8; i++) p[i] = 0; fence(); renew(0, bytes); }
   uint8_t *place(uint32_t at) const { return reinterpret_cast<uint8_t *>(const_cast<uint64_t *>(frame.p)) + from + at; }
   // A client with a cached view must not see lines the CPU fetched before the decoder wrote the picture.
   void renew(uint32_t at, uint32_t bytes) const
@@ -360,20 +374,21 @@ public:
   IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
 private:
   static IOReturn method(OSObject *target, void *, IOExternalMethodArguments *args);
-  IOReturn decode(IOExternalMethodArguments *args);
-  void shut();      // with testLock
+  IOReturn fetch(IOExternalMethodArguments *args);
+  void decode(T30VdecAbiPicture &p);
+  void shut();      // with door and testLock
+  // door: this client's own lock, always taken before testLock. The unit is copied under it alone: its pages may have to come from a disk or from another
+  // program, and the other clients must not wait for that.
+  IOLock *door = nullptr; IOMemoryDescriptor *view = nullptr;
   StreamMemory memory;
   void *place = nullptr; Stream *stream = nullptr; uint8_t *unit = nullptr;
-  uint32_t unitBytes = 0, wanted = 0, codec = kT30VdecHevc; t30vdec::Shares::Share share; bool cached = false;
+  uint32_t filled = 0, unitBytes = 0, wanted = 0, codec = kT30VdecHevc; t30vdec::Shares::Share share; bool cached = false;
 };
 
 static bool mayDecode(task_t task, void *securityID)
 {
   if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess) return true;
-  OSObject *e = forVideoToolbox ? IOUserClient::copyClientEntitlement(task, "com.apple.private.codec-registry") : nullptr;
-  const bool yes = e == kOSBooleanTrue;
-  OSSafeReleaseNULL(e);
-  return yes;
+  return forVideoToolbox && t30vdec::mayOpen(forWeb, [task](const char *e) { return entitled(task, e); });
 }
 
 OSDefineMetaClassAndStructors(T30VdecClient, IOUserClient)
@@ -397,7 +412,8 @@ IOReturn T30Vdec::newUserClient(task_t owningTask, void *securityID, UInt32 type
 bool T30VdecClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
   wanted = (type & 0xffff) << 20; codec = type >> 16;      // newUserClient has checked them
-  return mayDecode(owningTask, securityID) && IOUserClient::initWithTask(owningTask, securityID, type);
+  door = IOLockAlloc();
+  return door && mayDecode(owningTask, securityID) && IOUserClient::initWithTask(owningTask, securityID, type);
 }
 
 bool T30VdecClient::start(IOService *provider)
@@ -406,13 +422,15 @@ bool T30VdecClient::start(IOService *provider)
   IOLockLock(testLock);
   bool good = testResult != 3 && shares.take(testBytes, wanted, share);
   if (good) {
+    IOLockUnlock(testLock); memory.from = share.from; memory.wipe(share.bytes); IOLockLock(testLock);      // nobody else has this share, and they need not wait
+    view = IODeviceMemory::withRange(testAt + share.from, share.bytes);
     place = IOMallocZero(kStreamSize);
     if (place) {
-      memory.from = share.from; const uint32_t at = testAt + share.from;
+      const uint32_t at = testAt + share.from;
       if (codec == kT30VdecH264) { H264Stream *s = new (place) H264Stream(engine, memory, at, share.bytes); s->experiment(&lab); stream = s; } else stream = new (place) HevcStream(engine, memory, at, share.bytes);
     }
     if (stream) { unitBytes = stream->unitBytes(); unit = static_cast<uint8_t *>(IOMallocZero(unitBytes)); }
-    good = unit && stream->open();
+    good = unit && view && testResult != 3 && stream->open();
     if (!good) shut();
   }
   IOLockUnlock(testLock);
@@ -424,6 +442,8 @@ void T30VdecClient::shut()
 {
   if (stream && !stream->close()) testResult = 3;      // its power stays on: nobody may use it any more
   if (stream && !engine.count()) hardware.known = testResult != 3 && engine.proven;
+  // The mappings go before the memory does: a client may keep its connection's port, and with it a view of what the next one decodes.
+  if (view) { while (IOMemoryMap *m = removeMappingForDescriptor(view)) { m->unmap(); m->release(); } OSSafeReleaseNULL(view); }
   if (share.bytes) shares.give(share);
   share = {}; stream = nullptr;
   if (place) { IOFree(place, kStreamSize); place = nullptr; }
@@ -432,9 +452,9 @@ void T30VdecClient::shut()
 
 IOReturn T30VdecClient::clientClose()
 {
-  IOLockLock(testLock);
+  IOLockLock(door); IOLockLock(testLock);
   if (stream) shut();
-  IOLockUnlock(testLock);
+  IOLockUnlock(testLock); IOLockUnlock(door);
   if (!isInactive()) terminate();
   return kIOReturnSuccess;
 }
@@ -442,19 +462,18 @@ IOReturn T30VdecClient::clientClose()
 void T30VdecClient::free()
 {
   if (testLock) { IOLockLock(testLock); if (stream) shut(); IOLockUnlock(testLock); }
+  if (door) IOLockFree(door);
   IOUserClient::free();
 }
 
 IOReturn T30VdecClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
   if (type != kT30VdecMemoryPlain && type != kT30VdecMemoryCached) return kIOReturnBadArgument;
-  IOLockLock(testLock);
-  const bool open = stream;
-  if (open && type == kT30VdecMemoryCached) cached = true;
-  IODeviceMemory *range = open ? IODeviceMemory::withRange(testAt + share.from, share.bytes) : nullptr;
-  IOLockUnlock(testLock);
-  if (!open) return kIOReturnNotOpen;
-  if (!range) return kIOReturnNoMemory;
+  IOLockLock(door);
+  IOMemoryDescriptor *range = stream ? view : nullptr;
+  if (range) { range->retain(); if (type == kT30VdecMemoryCached) cached = true; }
+  IOLockUnlock(door);
+  if (!range) return kIOReturnNotOpen;
   *memory = range; *options = kIOMapReadOnly | (type == kT30VdecMemoryCached ? kIOMapCopybackCache : kIOMapWriteCombineCache);
   return kIOReturnSuccess;
 }
@@ -467,43 +486,49 @@ IOReturn T30VdecClient::externalMethod(uint32_t selector, IOExternalMethodArgume
   return IOUserClient::externalMethod(selector, args, const_cast<IOExternalMethodDispatch *>(&table[selector]), this, nullptr);
 }
 
-IOReturn T30VdecClient::decode(IOExternalMethodArguments *args)      // the unit is copied first: the caller cannot change it under the parser
+IOReturn T30VdecClient::fetch(IOExternalMethodArguments *args)      // the unit is copied first: the caller cannot change it under the parser
 {
-  uint32_t bytes = 0;
+  filled = 0;
   if (IOMemoryDescriptor *d = args->structureInputDescriptor) {
     const IOByteCount length = d->getLength();
-    if (length > unitBytes) { *static_cast<T30VdecAbiPicture *>(args->structureOutput) = {}; static_cast<T30VdecAbiPicture *>(args->structureOutput)->status = kT30VdecTooLarge; return kIOReturnSuccess; }
+    if (length > unitBytes) { filled = ~0u; return kIOReturnSuccess; }
     const IOReturn wired = d->prepare(kIODirectionOut);
     if (wired != kIOReturnSuccess) return wired;
-    bytes = static_cast<uint32_t>(d->readBytes(0, unit, length));
+    filled = static_cast<uint32_t>(d->readBytes(0, unit, length));
     d->complete(kIODirectionOut);
-    if (bytes != length) return kIOReturnVMError;
+    if (filled != length) return kIOReturnVMError;
   } else {
-    bytes = args->structureInputSize;
-    if (bytes > unitBytes || (bytes && !args->structureInput)) return kIOReturnBadArgument;
-    memcpy(unit, args->structureInput, bytes);
+    filled = args->structureInputSize;
+    if (filled > unitBytes || (filled && !args->structureInput)) return kIOReturnBadArgument;
+    memcpy(unit, args->structureInput, filled);
   }
-  T30VdecAbiPicture &p = *static_cast<T30VdecAbiPicture *>(args->structureOutput);
-  stream->decode(unit, bytes, p);
+  return kIOReturnSuccess;
+}
+
+void T30VdecClient::decode(T30VdecAbiPicture &p)
+{
+  if (filled == ~0u) { p = {}; p.status = kT30VdecTooLarge; return; }
+  stream->decode(unit, filled, p);
   if (codec == kT30VdecH264 && !labSaid && p.status == kT30VdecPicture) sayLab();
   if (cached && p.status == kT30VdecPicture) { memory.renew(p.lumaAt, p.lumaBytes); memory.renew(p.chromaAt, p.chromaBytes); }
-  return kIOReturnSuccess;
 }
 
 IOReturn T30VdecClient::method(OSObject *target, void *, IOExternalMethodArguments *args)
 {
   T30VdecClient *c = static_cast<T30VdecClient *>(target);
-  IOReturn rc = kIOReturnSuccess;
+  if (args->selector < kT30VdecRelease && !args->structureOutput) return kIOReturnBadArgument;
+  IOLockLock(c->door);
+  IOReturn rc = !c->stream ? kIOReturnNotOpen : args->selector == kT30VdecDecode ? c->fetch(args) : kIOReturnSuccess;
+  if (rc != kIOReturnSuccess) { IOLockUnlock(c->door); return rc; }
   IOLockLock(testLock);
-  if (!c->stream) rc = kIOReturnNotOpen;
-  else switch (args->selector) {
+  switch (args->selector) {
   case kT30VdecInfo: c->stream->info(*static_cast<T30VdecAbiInfo *>(args->structureOutput)); break;
-  case kT30VdecDecode: rc = args->structureOutput ? c->decode(args) : kIOReturnBadArgument; break;
+  case kT30VdecDecode: c->decode(*static_cast<T30VdecAbiPicture *>(args->structureOutput)); break;
   case kT30VdecRelease: if (args->scalarInput[0] < t30h264::kSlots) c->stream->release(static_cast<uint32_t>(args->scalarInput[0])); else rc = kIOReturnBadArgument; break;
   case kT30VdecFlush: c->stream->flush(); break;
   default: rc = kIOReturnUnsupported;
   }
-  IOLockUnlock(testLock);
+  IOLockUnlock(testLock); IOLockUnlock(c->door);
   return rc;
 }
 
@@ -583,7 +608,8 @@ bool T30Vdec::start(IOService *provider)
   } else note("cannot map the memory controller");
   forVideoToolbox = number("t30-vdec", 0) >= 3;
   if (number("t30-vdec", 0) >= 2) { offered = offerTest(fake);
-    if (offered && forVideoToolbox) { grant = OSString::withCString("VTDecoderXPCServ"); note("open to VideoToolbox's decoder service"); }
+    forWeb = forVideoToolbox && number("t30-vdec-web", 1);
+    if (offered && forVideoToolbox) { for (unsigned i = 0; i < t30vdec::kProgramCount; i++) grant[i] = OSString::withCString(t30vdec::kPrograms[i].name); note("open to VideoToolbox's decoder service%s", forWeb ? " and Safari's graphics process" : ""); }
     note("power-on test and stream decoder: %s", offered ? "sysctl -w kern.t30_vdec_test=1 to 6; t30dec" : "NOT available"); }
   note("done (nothing written)");
   registerService();

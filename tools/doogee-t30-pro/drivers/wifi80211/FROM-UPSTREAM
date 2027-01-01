@@ -1,0 +1,3 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Leo Zhang and contributors, BSD-2-Clause-Patent: this repository's drivers/soc/wifi/Sm8750Wifi as of c9f9a0f2, and drivers/common/log/LogLine.h.
+The head of each file says whether it is unchanged or adapted, and how; the adapted ones are made by a private script (adapt.py), so compare them with the originals for every difference. WifiHw.h is our own.

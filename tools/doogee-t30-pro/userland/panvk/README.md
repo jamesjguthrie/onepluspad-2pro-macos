@@ -8,7 +8,7 @@ Mesa's PanVK (Vulkan for Mali), Valhall v9 with the job manager, built for arm64
   name order). That was the first version. **The one in use** is Mesa main at `6e089a555ae` with `mesa-main-patches/` (`build-t30-main.sh`).
 - `src/t30drm` (in the patches): the libdrm API that panfrost kmod, PanVK's job-manager queue and the Vulkan runtime's syncobj code
   use, answered by T30Mali's IOKit user client (`drivers/T30MaliABI.h`). DRM syncobjs are emulated on T30Mali's fences.
-- Build host (nas, `~/doogee-macos/panvk`): `panvk-host.Dockerfile` (native mesa_clc + panfrost_compile with LLVM 18, clang 21,
+- Build host (`~/doogee-macos/panvk`): `panvk-host.Dockerfile` (native mesa_clc + panfrost_compile with LLVM 18, clang 21,
   cctools-port ld64 and rcodesign as upstream's toolchain), `hk.sh` runs commands in it, `build-t30.sh` builds
   `out/libvulkan_panfrost.dylib` and the check `out/t30vk`. The native tools come from a host build of the same tree
   (`host-build/`, `host18.native`, `-Dmesa-clc=enabled -Dinstall-mesa-clc=true -Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true`).

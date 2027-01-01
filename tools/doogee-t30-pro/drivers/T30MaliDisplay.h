@@ -19,3 +19,11 @@ struct T30MaliTurnRequest {
   uint32_t fresh;                   // out, T30Mdp: 1 = the first frame from this memory since it was looked up: worth a comparison
   uint64_t ns;                      // out: from the hand-over to the GPU's answer
 };
+
+// T30Mdp alone, under a name of its own: the frame is enlarged to outWidth x outHeight (landscape) on the way, so the panel buffer has outHeight x outWidth pixels.
+// turn.size is the size of this whole record. Only 1920x1200 to 2560x1600, and only after the self-test's stage 9 was good since the start (else kIOReturnNotReady).
+#define kT30MdpEnlargeFunction "t30-mdp-enlarge"
+struct T30MdpEnlargeRequest {
+  T30MaliTurnRequest turn;
+  uint32_t outWidth, outHeight;
+};

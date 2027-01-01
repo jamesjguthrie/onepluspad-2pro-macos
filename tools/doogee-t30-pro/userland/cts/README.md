@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Vulkan CTS for the T30 (deqp-vk on arm64e macOS, PanVK on the Mali)
 
-Build host nas `~/doogee-macos/cts`, in the panvk-host image. Test tool only; nothing here ships in the system.
+Build host: `~/doogee-macos/cts`, in the panvk-host image. Test tool only; nothing here ships in the system.
 - `fetch.sh`: VK-GL-CTS vulkan-cts-1.4.7.1 + the 3 backports Mesa CI uses, and its external sources.
 - `t30-osx-headless.patch`: lets the `vulkan_headless` target (Linux platform code, Vulkan only) build for Darwin.
 - `darwin-toolchain.cmake` + `build-darwin.sh`: deqp-vk for arm64e-apple-macos14.0 with `-mcpu=cortex-a55+pauth` (the T30's ISA;

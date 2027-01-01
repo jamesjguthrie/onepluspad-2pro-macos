@@ -7,10 +7,19 @@
 //                    (with t30-usb-fake=1 the driver types a few commands itself and logs the answers)
 // Register facts: the tablet's device tree (usb0@11200000, usb-phy@11f40000) and its Android modules musb_hdrc, phy-mtk-tphy, clk-mt6789, clk-mt6789-bus.
 // Supplies, the Type-C controller and the PHY's fuse calibration are left as the bootloader has them.
+// The keyboard case (pogo pins) is only LOOKED AT by itself: kern.t30_dock and the "case" lines show its five pins (DockPins.h).
+//   sysctl -w kern.t30_dock_run="..."   the one thing that switches: 5 V to the case or the keyboard probe, for a time (DockGlue.h, PogoDock.h; the steps: work/pogo/PLAN.md). Off at every start
+//   ... "keyboard SECONDS": the case's keyboard and its trackpad, a mouse, are HID devices of macOS for that long (T30UsbHID, DockKeys.h), all but its keys for power and sleep. The cable's log and shell wait meanwhile
+//   sysctl kern.t30_dock_wait   for the service of everyday use (root): waits until the case, the cable or the trial changes, and says how it is (DockGlue.h: waitLine())
+//   t30-usb-fake=9   for QEMU: the made-up case in everyday use, with a look at the cable in between
+//   t30-usb-fake=8   for QEMU: a made-up case (DockFake.h), two trials, then a restart in the middle of a third
+//   t30-usb-fake=5, 6, 7   for QEMU: 5 V "on" in plain memory, then this driver's dock thread hangs, a restart, a panic: the log must show the cut each time
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/hid/IOHIDKeys.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
@@ -20,6 +29,7 @@
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/select.h>
 #include <sys/systm.h>
@@ -28,6 +38,11 @@
 #include <sys/vnode.h>
 #include "MusbGadget.h"
 #include "LogCursor.h"      // from the OnePlus project
+#include "DockPins.h"
+#include "DockGlue.h"
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/thread_call.h>
 
 namespace {
 uint32_t number(const char *name, uint32_t other) { uint32_t v; return PE_parse_boot_argn(name, &v, sizeof(v)) ? v : other; }
@@ -138,7 +153,107 @@ int restartInto(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 }
 // MANUAL: a driver adds it after startup; SYSCTL_PROC would make a permanent, read-only entry that only startup can add
 SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_restart_into, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, restartInto, "I", "next start: 0 normal, 2 recovery, 3 fastboot");
+
+// ---- The keyboard case's pins, READ ONLY: GPIO 10 low = attached, 0 low = lid closed, 41 USB switch (0 USB-C, 1 pogo), 36 5 V, 34 enable ----
+// At the start and afterwards only the GPIO block 0x10005000 is read, which T30Touch, T30Battery and T30Conn use too. The two pull blocks are read only after `sysctl -w kern.t30_dock=pulls`:
+// that they need no clock is inferred from the device tree, not measured, and a wrong guess would stop the tablet there. The log says so first, and gives itself time to get out.
+Area gpio, pullA, pullB;      // 0x10005000; 0x11ea0000 (pins 0 and 10), 0x11e20000 (34, 36, 41)
+bool dockThere, pullsBusy;
+t30usb::Steady dockSeen, lidSeen;      // written by the driver's thread alone; the sysctl shows the counts as they are
+void dockText(char *to, size_t room, bool pulls)
+{
+  static constexpr uint8_t all[] = {t30usb::kDetect, t30usb::kLid, t30usb::kEnable, t30usb::kPower, t30usb::kSwitch};
+  t30usb::PinWords w = t30usb::readPins([](uint32_t o) { return gpio.read(o); });
+  if (pulls) t30usb::readPulls(w, [](uint32_t o) { return pullA.read(o); }, [](uint32_t o) { return pullB.read(o); });
+  int n = snprintf(to, room, "case %s, lid %s, pins %s;", !t30usb::detectValid(w) ? "unknown" : t30usb::docked(w) ? "attached" : "off", t30usb::lidClosed(w) ? "closed" : "open", t30usb::atRest(w) ? "at rest" : "NOT AT REST");
+  for (uint8_t number : all) {
+    const t30usb::Pin p = t30usb::pin(w, number);
+    if (n > 0 && static_cast<size_t>(n) < room) n += snprintf(to + n, room - static_cast<size_t>(n), " %u: mode %u %s out %u in %u%s%s%s;", number, p.mode, p.output ? "output" : "input", p.out, p.in,
+                                                              pulls ? " pull " : "", !pulls ? "" : p.pullUp ? "up" : p.pullDown ? "" : "none", pulls && p.pullDown ? "down" : "");
+  }
+  if (n > 0 && static_cast<size_t>(n) < room) snprintf(to + n, room - static_cast<size_t>(n), " changes: case %u, lid %u", dockSeen.changes, lidSeen.changes);
 }
+int dockPulls()
+{
+  if (__atomic_exchange_n(&pullsBusy, true, __ATOMIC_ACQUIRE)) return EBUSY;
+  IOLog("T30Usb: keyboard case: reading the pull blocks 0x11ea0000 and 0x11e20000 now, as asked. If nothing follows this line, one of them has no clock\n"); IOSleep(500);
+  const bool fake = number("t30-usb-fake", 0) != 0;
+  const bool there = (pullA.map || (fake ? pullA.fake(0x1000) : pullA.open(0x11ea0000, 0x1000))) && (pullB.map || (fake ? pullB.fake(0x1000) : pullB.open(0x11e20000, 0x1000)));
+  if (there) { char line[400]; dockText(line, sizeof(line), true); IOLog("T30Usb: keyboard case with pulls: %s\n", line); } else IOLog("T30Usb: the pull blocks can not be mapped\n");
+  __atomic_store_n(&pullsBusy, false, __ATOMIC_RELEASE);
+  return there ? 0 : ENOMEM;
+}
+int dockShow(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  char line[400]; dockText(line, sizeof(line), false);
+  const int error = sysctl_handle_string(oidp, line, sizeof(line), req);
+  if (error || !req->newptr) return error;
+  return strcmp(line, "pulls") ? EINVAL : dockPulls();
+}
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_dock, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, dockShow, "A", "keyboard case: its pins, only looked at; pulls: log their pull resistors too");
+void dockStart()
+{
+  dockThere = number("t30-usb-fake", 0) ? gpio.fake(0x1000) : gpio.open(0x10005000, 0x1000);
+  if (!dockThere) { IOLog("T30Usb: the keyboard case's pins can not be mapped\n"); return; }      // the port works as ever
+  char line[400]; dockText(line, sizeof(line), false); IOLog("T30Usb: keyboard case at the start: %s\n", line);
+  sysctl_register_oid(&sysctl__kern_t30_dock);
+}
+// Every 10 ms, four reads: the case attached or taken off (52 ms steady, as Android waits), the lid opened or closed
+void dockLook(uint64_t now)
+{
+  static uint64_t looked;
+  if (!dockThere || now - looked < 10000) return;
+  looked = now;
+  t30usb::PinWords w = {}; w.dir0 = gpio.read(0x000); w.in0 = gpio.read(0x200); w.mode0 = gpio.read(0x300); w.mode10 = gpio.read(0x310);
+  const bool first = !dockSeen.known, a = dockSeen.see(t30usb::docked(w), now, 52000), b = lidSeen.see(t30usb::lidClosed(w), now, 52000);
+  if ((!a && !b) || dockSeen.changes + lidSeen.changes > 100) return;      // a loose contact must not fill the log
+  char line[400]; dockText(line, sizeof(line), false);
+  IOLog("T30Usb: %s: %s\n", first ? "keyboard case, first look" : a ? "KEYBOARD CASE CHANGED" : "lid changed", line);
+}
+// ---- end of the keyboard case's pins ----
+}
+
+// ---- the case's keyboard or mouse as macOS sees it. One for each interface and trial; macOS may keep it for a while after that, so it has its own copy of everything ----
+
+class T30Usb;
+class T30UsbHID : public IOHIDDevice {
+  OSDeclareDefaultStructors(T30UsbHID)
+public:
+  static inline uint32_t living = 0;
+  using IOHIDDevice::setReport;
+  bool set(T30Usb *usb, uint32_t trial, unsigned place, const t30usb::Interface &f)      // before attach()
+  {
+    __atomic_add_fetch(&living, 1, __ATOMIC_RELAXED); counted = true; owner = usb; session = trial; index = place;
+    vendor = f.device.vendor; product = f.device.product; release_ = f.device.release; country = f.country; interval = f.interval; usage = f.report.fields ? f.report.field[0].application : 0; keyboard = f.report.has(t30usb::kKeyboard);
+    lights = t30usb::lightReport(f.report, lightId, lightBytes);
+    descriptor = IOBufferMemoryDescriptor::withBytes(f.descriptor, f.descriptorBytes, kIODirectionNone); report = IOBufferMemoryDescriptor::withCapacity(t30usb::kReportMost + 1, kIODirectionNone);
+    return descriptor && report;
+  }
+  void free() override
+  {
+    OSSafeReleaseNULL(report); OSSafeReleaseNULL(descriptor);
+    if (counted) IOLog("T30Usb: hid: a device is gone, %u left\n", __atomic_sub_fetch(&living, 1, __ATOMIC_RELAXED));
+    IOHIDDevice::free();
+  }
+  IOReturn newReportDescriptor(IOMemoryDescriptor **to) const override { descriptor->retain(); *to = descriptor; return kIOReturnSuccess; }
+  OSString *newTransportString() const override { return OSString::withCString("USB"); }
+  OSString *newManufacturerString() const override { return OSString::withCString("Doogee"); }      // our names: the case is not asked for its own
+  OSString *newProductString() const override { return OSString::withCString(keyboard ? "T30 case keyboard" : "T30 case trackpad"); }
+  OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(vendor, 32); }
+  OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(product, 32); }
+  OSNumber *newVersionNumber() const override { return OSNumber::withNumber(release_, 32); }
+  OSNumber *newCountryCodeNumber() const override { return OSNumber::withNumber(country, 32); }
+  OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x11200000, 32); }      // the controller
+  OSNumber *newReportIntervalNumber() const override { return OSNumber::withNumber(interval * 1000u, 32); }
+  OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(usage >> 16, 32); }
+  OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(usage & 0xffff, 32); }
+  bool send(const uint8_t *bytes, unsigned n) { report->setLength(n); return report->writeBytes(0, bytes, n) == n && handleReport(report, kIOHIDReportTypeInput) == kIOReturnSuccess; }
+  void done() { OSSafeReleaseNULL(report); }      // from take(), on the courier's thread, which alone calls send(): nobody else ever has `report`. The descriptor stays: macOS may still ask for it
+  IOReturn setReport(IOMemoryDescriptor *from, IOHIDReportType type, IOOptionBits options) override;
+private:
+  T30Usb *owner; IOBufferMemoryDescriptor *descriptor, *report; uint32_t session, usage; unsigned index, lightBytes; uint16_t vendor, product, release_; uint8_t country, interval, lightId; bool keyboard, lights, counted;      // all 0 at first (IOKit)
+};
+OSDefineMetaClassAndStructors(T30UsbHID, IOHIDDevice)
 
 class T30Usb : public IOService {
   OSDeclareDefaultStructors(T30Usb)
@@ -160,13 +275,51 @@ public:
   bool room(unsigned port) { if (!port) return true; IOLockLock(pipeLock); const bool yes = fromMac.space() >= 512; IOLockUnlock(pipeLock); return yes; }
   void received(unsigned port, const uint8_t *from, unsigned bytes);
   void opened(unsigned port, bool now);
+  // for DockGlue.h
+  uint64_t now() { return microseconds(); }
+  void sleep(unsigned ms) { IOSleep(ms); }
+  void spin(unsigned us) { IODelay(us); }
+  bool fake() { return number("t30-usb-fake", 0) != 0; }
+  uint32_t gpio(uint32_t offset) { return ::gpio.read(offset); }
+  void gpioWrite(uint32_t offset, uint32_t v);
+  uint32_t phyRead() { return phy.read(0x36c); }
+  void phyChange(uint32_t clear, uint32_t set) { phy.change(0x36c, clear, set); }
+  bool reset();
+  bool ready();
+  void gadget(bool on) { if (!usbGadget || pretending) return; if (on) usbGadget->begin(); else usbGadget->end(); }      // begin() forgets all of the Mac's settings
+  t30usb::Desk *desk();
+  bool timer();
+  void vnote(const char *format, va_list list) { char line[256]; vsnprintf(line, sizeof(line), format, list); IOLog("T30Usb: %s\n", line); }
+  t30usb::Host<t30usb::DockGlue<T30Usb>> *make(t30usb::DockGlue<T30Usb> &glue) { return new t30usb::Host<t30usb::DockGlue<T30Usb>>(glue); }
+  bool madeUp() { return number("t30-usb-fake", 0) >= 8; }
+  void asked(uint32_t &setups, uint32_t &resets) { if (usbGadget) { setups = usbGadget->count.setups; resets = usbGadget->count.resets; } else setups = resets = 0; }
+  void wake() { IOLockLock(waitLock); IOLockWakeup(waitLock, &waitLock, false); IOLockUnlock(waitLock); }      // held by the waiting ones only for a look at one number
+  // for DockKeys.h
+  t30usb::Keys<T30Usb> *courier();
+  bool publish(uint32_t session, unsigned i, const t30usb::Interface &f);
+  bool hand(unsigned i, const uint8_t *bytes, unsigned n) { return hid[i]->send(bytes, n); }
+  void take(unsigned i) { hid[i]->terminate(); hid[i]->done(); OSSafeReleaseNULL(hid[i]); }      // not kIOServiceSynchronous: who still has it open gives it back in his own time
+  unsigned living() { return __atomic_load_n(&T30UsbHID::living, __ATOMIC_RELAXED); }
+  void powerKey() { if (t30usb::Desk *d = __atomic_load_n(&board, __ATOMIC_ACQUIRE)) __atomic_add_fetch(&d->powerKeys, 1, __ATOMIC_RELEASE); }
+  void light(uint32_t session, unsigned i, const uint8_t *bytes, unsigned n) { keys->light(session, i, bytes, n); }
+  void systemWillShutdown(IOOptionBits specifier) override { if (dock) dock->shutdown(); IOService::systemWillShutdown(specifier); }
+  IOReturn setPowerState(unsigned long, IOService *) override { return kIOPMAckImplied; }
+  IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 
 private:
   using Gadget = t30usb::Gadget<T30Usb>;
   Area usb, phy, top, infra, pll, text;
   uint32_t textBytes;
   sm8750usb::LogCursor cursor;
-  bool ready();
+  Gadget *usbGadget = nullptr; bool pretending = false;
+  t30usb::DockGlue<T30Usb> *dock = nullptr; thread_call_t ticker = nullptr;
+  t30usb::Keys<T30Usb> *keys = nullptr; T30UsbHID *hid[t30usb::kPipes] = {};      // hid: the courier's alone
+  t30usb::Desk *board = nullptr;      // T30Battery's, once desk() has found it
+  IOLock *waitLock = nullptr;      // kern.t30_dock_wait
+  void dockCommands();
+  void tickAgain() { uint64_t at; clock_interval_to_deadline(t30usb::kTickMs, kMillisecondScale, &at); thread_call_enter_delayed(ticker, at); }
+  friend int dockRun(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  friend int dockWait(struct sysctl_oid *, void *, int, struct sysctl_req *);
   void clocks(const char *when);
   void switchOn();
   void run();
@@ -176,6 +329,113 @@ private:
   static void thread(void *self, wait_result_t) { static_cast<T30Usb *>(self)->run(); }
 };
 OSDefineMetaClassAndStructors(T30Usb, IOService)
+
+// ---- 5 V and the keyboard probe, only on command: DockGlue.h does it, here is what it needs of the kernel ----
+
+namespace { T30Usb *dockOwner; }
+int dockRun(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  using Given = t30usb::DockGlue<T30Usb>::Given;
+  char line[640]; dockOwner->dock->state(line, sizeof(line));
+  const int error = sysctl_handle_string(oidp, line, sizeof(line), req);
+  if (error || !req->newptr) return error;
+  if (strncmp(line, "renew", 5)) dockOwner->note("dock: asked for: %.40s", line);      // that one comes three times a minute
+  const Given g = dockOwner->dock->command(line);
+  return g == Given::Done ? 0 : g == Given::Unknown ? EINVAL : g == Given::Busy ? EBUSY : g == Given::Refused ? EPERM : ETIMEDOUT;      // EPERM: the state says why
+}
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_dock_run, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, dockRun, "A", "keyboard case: power SECONDS [WAIT], power-cable SECONDS [WAIT], keyboard [SECONDS [WAIT]], passed-before, stop; for the service: everyday SECONDS, renew SECONDS, look SECONDS");
+
+// Written: "SEQ MS", the last number seen and the longest wait. Read: waits until the number is another one or the time is over, then one line. Both in one call, or a write for the next read (sysctl(8)); a read without one does not wait.
+// Root only, and CTLFLAG_MASKED keeps it out of `sysctl -a`. Several may wait
+int dockWait(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  T30Usb *const u = dockOwner; static uint32_t keptSeq, keptMs; static bool kept;      // with waitLock held
+  uint32_t seq = 0, ms = 0; char line[256];
+  if (req->newptr) {
+    char t[32] = {}; if (req->newlen >= sizeof(t)) return EINVAL;
+    if (const int error = SYSCTL_IN(req, t, req->newlen)) return error;
+    if (!t30usb::parseWait(t, seq, ms)) return EINVAL;
+  }
+  if (!req->oldptr) {      // a write alone, or sysctl(8) asks for the size
+    if (req->newptr) { IOLockLock(u->waitLock); keptSeq = seq; keptMs = ms; kept = true; IOLockUnlock(u->waitLock); return 0; }
+    return SYSCTL_OUT(req, nullptr, sizeof(line));
+  }
+  int error = 0; IOLockLock(u->waitLock);
+  if (!req->newptr && kept) { seq = keptSeq; ms = keptMs; kept = false; }
+  uint64_t until; clock_interval_to_deadline(ms, kMillisecondScale, &until);
+  while (ms && u->dock->sequence() == seq) {
+    const int r = IOLockSleepDeadline(u->waitLock, &u->waitLock, until, THREAD_ABORTSAFE);
+    if (r == THREAD_TIMED_OUT) break;
+    if (r != THREAD_AWAKENED) { error = EINTR; break; }
+  }
+  IOLockUnlock(u->waitLock); if (error) return error;
+  u->dock->waitLine(line, sizeof(line)); return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_dock_wait, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_MASKED, nullptr, 0, dockWait, "A", "keyboard case, for the service: write \"SEQ MS\", then a read waits for a change");
+
+void T30Usb::gpioWrite(uint32_t offset, uint32_t v)      // 0x114 sets, 0x118 clears. Area::write: dsb sy before and after
+{
+  if (!fake()) { ::gpio.write(offset, v); return; }
+  const uint32_t out = offset == 0x114 ? ::gpio.read(0x110) | v : ::gpio.read(0x110) & ~v; ::gpio.write(0x110, out); ::gpio.write(0x210, out);      // what the chip does by itself
+}
+t30usb::Desk *T30Usb::desk()
+{
+  t30usb::Desk *d = nullptr; OSDictionary *m = serviceMatching("T30Battery"); IOService *s = m ? copyMatchingService(m) : nullptr; OSSafeReleaseNULL(m);
+  const OSSymbol *name = OSSymbol::withCString(kT30DockDesk);
+  if (s && name && s->callPlatformFunction(name, false, &d, nullptr, nullptr, nullptr) != kIOReturnSuccess) d = nullptr;
+  OSSafeReleaseNULL(name); if (!d) OSSafeReleaseNULL(s);      // with a desk it is kept for good
+  __atomic_store_n(&board, d, __ATOMIC_RELEASE); return d;
+}
+bool T30Usb::timer()      // once, at the first command; it then goes on until the next start
+{
+  ticker = thread_call_allocate_with_priority([](thread_call_param_t me, thread_call_param_t) { T30Usb *u = static_cast<T30Usb *>(me); u->dock->tick(); u->tickAgain(); }, this, THREAD_CALL_PRIORITY_HIGH);
+  if (ticker) tickAgain();
+  return ticker;
+}
+t30usb::Keys<T30Usb> *T30Usb::courier()      // once, at the first keyboard command; it then goes on until the next start
+{
+  if (!keys) keys = new t30usb::Keys<T30Usb>(*this);
+  thread_t t = nullptr; if (!keys || kernel_thread_start([](void *me, wait_result_t) { for (;;) IOSleep(static_cast<T30Usb *>(me)->keys->step() ? 1 : 20); }, this, &t) != KERN_SUCCESS) return nullptr;
+  thread_deallocate(t); return keys;
+}
+bool T30Usb::publish(uint32_t session, unsigned i, const t30usb::Interface &f)
+{
+  T30UsbHID *d = OSTypeAlloc(T30UsbHID);
+  if (!d || !d->init() || !d->set(this, session, i, f) || !d->attach(this)) { OSSafeReleaseNULL(d); return false; }
+  if (!d->start(this)) { d->detach(this); d->release(); return false; }
+  hid[i] = d; return true;
+}
+// Only the lights. It must not wait (DockKeys.h, light()). The case's own reports 5, 6 and 8 are its maker's: nobody writes them
+IOReturn T30UsbHID::setReport(IOMemoryDescriptor *from, IOHIDReportType type, IOOptionBits options)
+{
+  uint8_t b[2] = {};
+  if (type != kIOHIDReportTypeOutput || !lights || (options & 0xff) != lightId || !from || from->getLength() != lightBytes) return kIOReturnUnsupported;
+  if (from->readBytes(0, b, lightBytes) != lightBytes) return kIOReturnError;
+  owner->light(session, index, b, lightBytes); return kIOReturnSuccess;
+}
+IOReturn T30Usb::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+  if (!name || !name->isEqualTo("IOPlatformPanicAction")) return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);      // as T30Ufs
+  if (dock && dock->panicked()) printf("T30Usb: dock: panic: the 5 V was on and is cut, output word %#x\n", ::gpio.read(0x110));      // after the write
+  return kIOReturnSuccess;
+}
+void T30Usb::dockCommands()      // no commands without the cut at a shutdown and at a panic
+{
+  if (!dockThere) return;
+  if (fake()) { ::gpio.write(0x010, 0x3ff7fc); ::gpio.write(0x200, ~(1u << 10)); }      // the pins as on the tablet, the case attached
+  if (!(waitLock = IOLockAlloc()) || !(dock = new t30usb::DockGlue<T30Usb>(*this))) return;
+  static IOPMPowerState states[2] = { { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },      // into the power plane, so that systemWillShutdown comes (as T30Ufs)
+                                      { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 } };
+  PMinit();
+  if (IOService *root = getPMRootDomain()) root->joinPMtree(this);
+  const bool power = registerPowerDriver(this, states, 2) == kIOReturnSuccess;
+  OSNumber *priority = OSNumber::withNumber(1000ULL, 32); const bool panics = priority && setProperty("IOPlatformPanicAction", priority); OSSafeReleaseNULL(priority);
+  registerService();      // this puts the panic action in its list
+  if (!power || !panics) { note("dock: no commands: no word of a shutdown or a panic"); return; }
+  dock->watch();      // not only when the service asks: DockPlug.h says why. Two registers of the charger once a second, and no setting is changed; while CC does not answer whole readings, which choose the channel to measure (0x1a6) as T30Battery itself does
+  dockOwner = this; sysctl_register_oid(&sysctl__kern_t30_dock_run); sysctl_register_oid(&sysctl__kern_t30_dock_wait);
+}
 
 // ---- the console's text ----
 
@@ -245,6 +505,18 @@ void T30Usb::pretend()
   for (const char *t : typed) {
     if (t[0] == 'r' && number("t30-usb-fake", 0) < 2) break;
     if (t[0] == 'r' && number("t30-usb-fake", 0) == 4) t = panicking;
+    if (t[0] == 'r' && number("t30-usb-fake", 0) >= 5) {
+      static const char *const ends[] = {"sysctl -w kern.t30_dock_run=hang; sleep 6; sysctl kern.t30_dock\n", "reboot\n", "sysctl -w debug.panic_test=4\n"};
+      static const char trials[] = "sysctl -w kern.t30_dock_run=passed-before; for n in 1 2; do sysctl -w kern.t30_dock_run='keyboard 12'; sleep 7; ioreg -r -c T30UsbHID -l -w 0 | grep -E '<class|\"(Product|CountryCode|PrimaryUsage|Transport)\"'; "
+                                 "sysctl kern.t30_dock_run; sleep 10; echo trial-$n-left $(ioreg -c T30UsbHID | grep -c '<class T30UsbHID'); done; sysctl -w kern.t30_dock_run='keyboard 600'; sleep 6; sysctl kern.t30_dock_run\n";
+      static const char on[] = "sysctl kern.t30_dock_run; sysctl -w kern.t30_dock_run=passed-before; sysctl -w kern.t30_dock_run='power-cable 60'; sleep 3; sysctl kern.t30_dock; sysctl kern.t30_dock_run\n";
+      static const char everyday[] = "W=kern.t30_dock_wait; R=kern.t30_dock_run; ids() { ioreg -c T30UsbHID -w 0 | grep -o 'T30UsbHID.*id 0x[0-9a-f]*'; }; sysctl -n $W; sleep 2; sysctl -n $W; sysctl -w $R=passed-before; sysctl -w $R='everyday 20'; sleep 6; sysctl -n $W; ids; "
+                                   "sysctl -w $R='renew 30'; sysctl -n $W; sysctl -w $R='look 10'; sysctl -n $W; ids; sleep 2; sysctl -w $R='everyday 15'; sleep 5; sysctl -n $W; ids; sysctl -w $R='look 3'; sleep 5; sysctl -n $W; echo after-look $(ioreg -c T30UsbHID | grep -c '<class T30UsbHID'); "
+                                   "N=$(sysctl -n $W | sed 's/v1 seq=//; s/ .*//'); (sleep 3; sysctl -w $R='everyday 5') & date +%s; sysctl -w $W=\"$N 20000\"; date +%s; sleep 8; sysctl -n $W; sysctl $R\n";
+      if (madeUp()) { const bool daily = number("t30-usb-fake", 0) == 9; received(1, reinterpret_cast<const uint8_t *>(daily ? everyday : trials), static_cast<unsigned>(strlen(daily ? everyday : trials))); IOSleep(90000); }
+      else { received(1, reinterpret_cast<const uint8_t *>(on), sizeof(on) - 1); IOSleep(15000); }
+      t = ends[madeUp() ? 1 : number("t30-usb-fake", 0) < 7 ? number("t30-usb-fake", 0) - 5 : 2];
+    }
     received(1, reinterpret_cast<const uint8_t *>(t), static_cast<unsigned>(strlen(t)));
     const bool exiting = !strcmp(t, "exit\n");      // what is typed before the new shell's banner goes with the old shell
     bool result = t[0] != 'b' && t[0] != 'u' && !exiting;      // the long tests and exit: wait for their last line, for at most 5 minutes without any output
@@ -290,7 +562,11 @@ bool T30Usb::ready()
   phy.change(D1, 0x10, 0); phy.change(D1, 0, 0x2f); phy.change(D1, 0, 0x3f00); IOSleep(10);
   note("PHY: %#x %#x %#x %#x %#x", phy.read(0x300), phy.read(0x314), phy.read(0x318), phy.read(0x368), phy.read(0x36c));
   note("controller: version %#x, power %#x, device control %#x", rd16(t30usb::HWVERS), rd8(t30usb::POWER), rd8(t30usb::DEVCTL));
-  // musb_platform_reset
+  return reset();
+}
+
+bool T30Usb::reset()      // musb_platform_reset, for both roles
+{
   for (uint32_t i = 0; i < 8; i++) wr16(0x204 + 16 * i, 0);      // no DMA
   wr16(0x74, rd16(0x74) | 3); IOSleep(1);
   wr8(0x74, (rd8(0x74) & 0x3f) | 0x80);
@@ -312,10 +588,17 @@ void T30Usb::run()
   if (!g) return;
   g->begin();
   note("connected, waiting for the Mac");
-  if (shell && number("t30-usb-fake", 0)) { g->end(); pretend(); return; }
+  usbGadget = g;
+  if (shell && fake()) {
+    g->end(); pretending = true; thread_t t = nullptr;
+    if (dock && kernel_thread_start([](void *me, wait_result_t) { for (;; IOSleep(1)) static_cast<T30Usb *>(me)->dock->run(); }, this, &t) == KERN_SUCCESS) thread_deallocate(t);
+    pretend(); return;
+  }
   const uint64_t from = microseconds(); bool told = false, wasOpen = false;
   for (;;) {
     unsigned n = 0;
+    dockLook(microseconds());
+    if (dock && dock->run()) { IOSleep(1); continue; }      // the keyboard has the controller
     while (n < 64 && g->poll()) n++;
     if (g->open(0) && !wasOpen) { wasOpen = true; note("USBTEST: PASSED, the Mac has opened the log after %llu ms", (microseconds() - from) / 1000); }
     if (!told && !g->configured && microseconds() - from > 15000000) {
@@ -343,6 +626,8 @@ bool T30Usb::start(IOService *provider)
            !wdt.open(0x10007000, 0x1000)) { note("no memory"); return false; }
   IOLog("T30Usb: watchdog 0x24 is %#x at the start\n", wdt.read(0x24));      // what the bootloader left there
   sysctl_register_oid(&sysctl__kern_t30_restart_into);
+  dockStart();
+  dockCommands();
   thread_t t;
   if (kernel_thread_start(thread, this, &t) != KERN_SUCCESS) return false;
   thread_deallocate(t);

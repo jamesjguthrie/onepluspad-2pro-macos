@@ -3,6 +3,7 @@
 // degrees on the way. Used for one thing: a landscape picture of 32-bit pixels, W x H, into the panel's memory, H x W: panel (x, y) =
 // landscape (y, H - 1 - x), the turn the GPU does today (T30MaliTurn.h).
 // The writer keeps 16 or 32 lines in its own memory, 512 pixels long, so that a picture goes through in strips of 512 columns and the full height.
+// A smaller picture can be enlarged on the way (Picture::outWidth, outHeight): the reader's pixels then go through one of the two scalers, by one of two ways (Way).
 // What each register is for comes from the tablet's own library and from the kernel sources of related chips; the code is ours.
 // The hardware is behind Io, so that the same code runs against a model of the chip on a computer (drivers/tests/t30mdp-host.cpp).
 // Rules: every wait ends. The unit is in the display's power domain, which this never switches. Nothing in 0x1f000000-0x1f00cfff is touched before
@@ -11,7 +12,7 @@
 // nothing is started any more.
 #ifndef T30_MDP_UNIT_H
 #define T30_MDP_UNIT_H
-#include <stdint.h>
+#include "T30MdpScale.h"
 
 namespace t30mdp {
 enum : uint32_t {
@@ -23,7 +24,12 @@ enum : uint32_t {
   kHandle = 3, kStart = kMutex + 0x20 + 0x20 * kHandle,                // the start unit: +0 start, +0xc by whom, +0x10 and +0x14 which blocks
   kBegun = 1u << kHandle, kEnded = 1u << (16 + kHandle),               // its state register, +4
   kStrip = 512,
+  // for enlarging: scaler 0 with the three blocks of the vendor's way around it (tone, contrast, sharpness: all let the picture through unchanged), scaler 1 on the short way
+  kContrast = 0x1f005000, kTone = 0x1f007000, kScaler0 = 0x1f008000, kScaler1 = 0x1f009000, kSharp = 0x1f00c000,
+  kLongClocks = 1u << 1 | 1u << 9 | 1u << 10 | 1u << 15, kShortClocks = 1u << 13,
 };
+enum Way : uint32_t { kLong, kShort, kWays };                          // reader-tone-contrast-scaler 0-sharpness-writer (the vendor's); reader-scaler 1-writer
+static constexpr const char *kWayNames[kWays] = { "long way", "short way" };
 struct Speed { uint32_t mhz, millivolts, source; };                    // the vendor's steps, and the core voltage each of them asks for (source 10 runs at 275 MHz: measured 2026-12-24)
 static constexpr Speed kSpeeds[] = { { 229, 550, 2 }, { 344, 600, 4 }, { 436, 650, 6 }, { 594, 725, 8 } };
 static constexpr uint32_t kSpeedCount = sizeof(kSpeeds) / sizeof(*kSpeeds);
@@ -33,7 +39,17 @@ struct Picture {
   uint32_t width, height;             // of the source; the target is height wide and has width rows
   uint32_t sourceRow, targetRow;      // bytes from row to row
   bool opaque;                        // the fourth byte becomes 0xff; else it is copied as it is
+  uint32_t outWidth = 0, outHeight = 0;      // enlarged to this before the turn; 0: as large as it is
+  bool larger() const { return outWidth != 0; }
+  uint32_t wide() const { return outWidth ? outWidth : width; }
+  uint32_t high() const { return outHeight ? outHeight : height; }
 };
+
+// The gate in front of a register that is not always open while the unit is: 0 for the others.
+static inline uint32_t gateOf(uint32_t at)
+{
+  switch (at & ~0xfffu) { case kSharp: return 1u << 1; case kScaler0: return 1u << 9; case kTone: return 1u << 10; case kScaler1: return 1u << 13; case kContrast: return 1u << 15; default: return 0; }
+}
 
 // How many lines the writer collects before it writes: the vendor's rule for 32-bit pixels.
 static inline uint32_t linesFor(uint32_t w, bool opaque)
@@ -51,6 +67,7 @@ public:
   explicit Unit(Io &hardware) : io(hardware) {}
   bool leftOn = false;      // it did not stop: keeps its clocks, is not used again
   bool running() const { return reached != 0; }
+  uint32_t way = kLong;     // for enlarging
 
   // Signs that a strip is finished. Which of them this chip gives is found out by watching a first one (learn); wait() then takes the best.
   enum Sign { kWriterFlag, kUnitEnd, kWriterState, kReaderState, kStartBit, kSigns };
@@ -69,8 +86,9 @@ public:
   }
 
   bool powered() { return get(kSpm + 0x16c) & get(kSpm + 0x170) & kDisplay; }
-  bool on(uint32_t speed, bool readMmu, bool writeMmu)
+  bool on(uint32_t speed, bool readMmu, bool writeMmu, bool scaler = false)
   {
+    if (!leftOn && !reached) clocks = kClocks | (scaler ? (way == kLong ? kLongClocks : kShortClocks) : 0u);
     if (leftOn || reached) { io.note("still in use: nothing done"); return false; }
     if (!powered()) { io.note("the display domain is off (%#x %#x): nothing done", get(kSpm + 0x16c), get(kSpm + 0x170)); return false; }
     mux = get(kTop + 0x20);
@@ -79,9 +97,9 @@ public:
     if ((now >> 8 & 15) != kSpeeds[speed].source || now & kMuxGated) { io.note("the clock did not change: %#x, was %#x", now, mux); return off(), false; }
     io.settle("clock %u MHz (selector %#x, was %#x, the display's source %u); next: the unit's first register", kSpeeds[speed].mhz, now, mux, now & 15);
     stopped = get(kSys + 0x100);
-    reached = 2; put(kSys + 0x108, kClocks);
+    reached = 2; put(kSys + 0x108, clocks);
     const uint32_t still = get(kSys + 0x100);
-    if (still & kClocks) { io.note("the gates did not open: %#x, were %#x", still, stopped); return off(), false; }
+    if (still & clocks) { io.note("the gates did not open: %#x, were %#x", still, stopped); return off(), false; }
     io.settle("gates %#x, were %#x; next: the memory ports", still, stopped);
     ports[0] = get(kReaderPort); ports[1] = get(kWriterPort);
     starts = get(kMutex);
@@ -101,7 +119,8 @@ public:
       if (busy && !reset()) { leftOn = true; io.note("the unit stays ON: its transfers did not end"); return false; }
       put(kMutex, starts); put(kReaderPort, ports[0]); put(kWriterPort, ports[1]);
     }
-    if (reached >= 2) put(kSys + 0x104, stopped & kClocks);
+    if (reached >= 3 && clocks != kClocks) set(way == kLong ? kScaler0 : kScaler1, 1, 0);
+    if (reached >= 2) put(kSys + 0x104, stopped & clocks);
     clock(mux >> 8 & 15, mux & kMuxGated);
     reached = 0;
     return true;
@@ -129,7 +148,7 @@ public:
     set(kReader + 0x30, 0x038cfe0f, kFormat | 0x600 | 0x20000 | raw << 25);
     set(kReader + 0x38, 0xb0000000, 0);
     put(kReader + 0x60, p.sourceRow); put(kReader + 0x90, 0);
-    put(kReader + 0x200, 15u << 23);                                   // no colour conversion
+    put(kReader + 0x200, p.larger() ? 1u << 16 : 15u << 23);           // no colour conversion; for the scaler: to brightness and colour (its colours have half the width inside)
     set(kReader + 0x240, 0x07ff007f, 0x03000020); put(kReader + 0x258, 0); put(kReader + 0x270, 0); put(kReader + 0x288, 0); set(kReader + 0x2a8, 7, 0);
     put(kReader + 0xf00, p.source); put(kReader + 0xf08, p.source); put(kReader + 0xf10, p.source);
 
@@ -138,30 +157,83 @@ public:
     set(kWriter, 0xf131510f, 2u << 30 | 2u << 28 | 1u << 20 | raw << 16 | 0x5000 | kFormat);      // 1 << 20: by 90 degrees
     put(kWriter + 0xdc, 0); set(kWriter + 0xe0, 0x04000000, 0); set(kWriter + 0x48, 7, 0);
     put(kWriter + 0x74, 0x60010); put(kWriter + 0x30, p.targetRow); put(kWriter + 0x3c, 0); put(kWriter + 0x6c, 0);
-    put(kWriter + 0x58, 0); put(kWriter + 0x84, 0); put(kWriter + 0x54, 0xff000000); set(kWriter + 0x70, 0x80000000, 0x80000000);
+    put(kWriter + 0x58, 0); put(kWriter + 0x84, p.larger() ? 0x41 : 0); put(kWriter + 0x54, 0xff000000); set(kWriter + 0x70, 0x80000000, 0x80000000);
     put(kWriter + 0x80, 0x100); put(kWriter + 0x50, 0); set(kWriter + 0x7c, 0x900000, 0x900000);
-    io.extras();
+    if (p.larger()) scaler(p);
+    io.extras(clocks);
+  }
+  // The same for the scaler and, on the long way, the blocks that only pass the picture on.
+  void scaler(const Picture &p)
+  {
+    const uint32_t s = way == kLong ? kScaler0 : kScaler1;
+    set(s, 0x10000, 0x10000); set(s, 0x10000, 0); set(s, 1, 1);
+    put(s + 0x22c, 0);                                                 // no sharpening
+    set(s + 0x4, 0x07fffdf3, 0x05290013);                              // both directions, rows first, filter 9 of its own; colours made smooth before they are halved
+    set(s + 0x8, 0x0fffc290, 0);
+    set(s + 0x18, 0x7fffff, scaleStep(p.width, p.wide())); set(s + 0x1c, 0x7fffff, scaleStep(p.height, p.high()));
+    if (way != kLong) return;
+    set(kTone, 0x30000001, 0x10000001); set(kTone + 0x4, 1, 1);
+    set(kContrast, 1, 1); set(kContrast + 0x200, 0x80, 0x80); set(kContrast + 0x20, 1, 1);
+    set(kSharp + 0x100, 5, 5); set(kSharp + 0x110, 3, 3); set(kSharp + 0x500, 0x101, 0);
   }
 
   // Everything for one strip but the start.
-  void arm(const Picture &p, uint32_t x, uint32_t w)
+  void arm(const Picture &p, uint32_t x, uint32_t w)      // x, w: columns of the turned picture's source, enlarged ones if it is
   {
-    const uint32_t size = p.height << 16 | w;
+    const uint32_t size = p.high() << 16 | w;
+    const ScaleStrip s = p.larger() ? scaleStrip(x, w, p.width, p.wide()) : ScaleStrip{ x, w, 0, 0, 0 };
+    const uint32_t from = p.height << 16 | s.inWidth;
     put(kReader, 1);
-    put(kReader + 0x118, x * 4); put(kReader + 0x120, 0); put(kReader + 0x128, 0);
-    put(kReader + 0x70, size); put(kReader + 0x78, size); put(kReader + 0x80, 0);
-    put(kWriter + 0x2c, x * p.targetRow + p.height * 4 - 1);           // the last byte of the strip's first row: it writes from right to left
+    put(kReader + 0x118, s.in * 4); put(kReader + 0x120, 0); put(kReader + 0x128, 0);
+    put(kReader + 0x70, from); put(kReader + 0x78, from); put(kReader + 0x80, 0);
+    put(kWriter + 0x2c, x * p.targetRow + p.high() * 4 - 1);           // the last byte of the strip's first row: it writes from right to left
     put(kWriter + 0x38, 0); put(kWriter + 0x68, 0);
     put(kWriter + 0x78, size); put(kWriter + 0x24, size); put(kWriter + 0x20, 0);
     set(kWriter + 0x8, 0xffff7f00, w << 16 | linesFor(w, p.opaque) << 8); set(kWriter + 0x8, 0x77, 0);
     put(kWriter + 0x18, 0x301); put(kWriter + 0x1c, 1);                // may raise its flag; inner word 3 at +0xd0
     set(kWriter + 0x7c, 1, 1);
-    put(kSys + 0xf20, 2); put(kSys + 0xf70, 0);                        // reader to writer, writer from reader
+    if (p.larger()) armScaler(p, s, from, size);
+    else { put(kSys + 0xf20, 2); put(kSys + 0xf70, 0); }               // reader to writer, writer from reader
     put(kMutex, starts | kBegun | kEnded); put(kMutex + 4, ~(kBegun | kEnded));
-    put(kStart + 0x10, 0x81); put(kStart + 0x14, 0); set(kStart + 0xc, 7, 0);
+    put(kStart + 0x10, !p.larger() ? 0x81 : way == kLong ? 0x2b5 : 0xc1); put(kStart + 0x14, 0); set(kStart + 0xc, 7, 0);
+  }
+  void armScaler(const Picture &p, const ScaleStrip &s, uint32_t from, uint32_t size)
+  {
+    const uint32_t at = way == kLong ? kScaler0 : kScaler1; const int64_t down = scalePlace(0, p.height, p.high());
+    const uint32_t part = static_cast<uint32_t>(down & (kScaleOne - 1)), whole = static_cast<uint32_t>((down - part) / kScaleOne) & 0xffff;
+    set(at + 0x8, kScaleFlags, s.flags); put(at + 0x10, from);
+    put(at + 0x20, s.whole); put(at + 0x24, s.part); put(at + 0x28, whole); put(at + 0x2c, part);
+    put(at + 0x30, s.whole); put(at + 0x34, s.part); put(at + 0x14, size);
+    if (way != kLong) { put(kSys + 0xf20, 4); put(kSys + 0xf34, 2); put(kSys + 0xf70, 2); put(kSys + 0xf84, 0); return; }
+    const uint32_t w = s.inWidth, h = p.height, outW = size & 0xffff, outH = size >> 16;
+    put(kTone + 0x14, from); put(kTone + 0x18, (w - 1) << 16); put(kTone + 0x1c, (h - 1) << 16);
+    put(kContrast + 0x30, w << 16 | h); put(kContrast + 0x38, 0); put(kContrast + 0x34, w << 16 | h);
+    put(kSharp + 0x120, outW << 16 | outH); put(kSharp + 0x124, 0); put(kSharp + 0x128, outW << 16 | outH);
+    put(kSys + 0xf20, 1); put(kSys + 0xf28, 1); put(kSys + 0xf30, 0); put(kSys + 0xf70, 1); put(kSys + 0xf80, 0);
   }
   void go() { busy = true; put(kStart, 1); }
-  void finish() { put(kStart, 0); set(kWriter + 0x7c, 1, 0); set(kReader, 1, 0); busy = false; }
+  void finish()
+  {
+    put(kStart, 0); set(kWriter + 0x7c, 1, 0); set(kReader, 1, 0); busy = false;
+    if (clocks != kClocks) { constexpr uint32_t ways[] = { 0xf20, 0xf28, 0xf30, 0xf34, 0xf70, 0xf80, 0xf84 }; for (const uint32_t at : ways) put(kSys + at, 0); }      // the way through the scaler, off again
+  }
+  // For a strip that did not end: says where it hangs, stops everything. False: it cannot be stopped.
+  bool giveUp()
+  {
+    if (clocks != kClocks) {
+      const uint32_t s = way == kLong ? kScaler0 : kScaler1;
+      put(s + 0x44, 2);
+      io.note("scaler, %s: +0 %#x, +4 %#x, +c %#x, its inner word %#x, in %#x, out %#x", kWayNames[way], get(s), get(s + 0x4), get(s + 0xc), get(s + 0x48), get(s + 0x10), get(s + 0x14));
+      put(s + 0x44, 0);
+    }
+    const bool good = reset(); finish(); busy = !good;      // off() tries once more, then leaves it on
+    if (clocks != kClocks) {
+      const uint32_t s = way == kLong ? kScaler0 : kScaler1;
+      put(s, 0); put(s, 0x10000); put(s, 0);
+      if (way == kLong) { put(kSharp + 0x100, 0); put(kSharp + 0x100, 2); put(kSharp + 0x100, 0); }
+    }
+    return good;
+  }
 
   // One strip's end, by the sign that learn() chose. With napUs the thread sleeps for most of the strip and only watches its end; how long, follows from the strips before.
   struct Waiting { uint32_t strips, overslept; uint64_t awakeNs; } waiting = {};      // overslept: it was finished at the first look
@@ -193,10 +265,12 @@ public:
   bool turn(const Picture &p, uint32_t mostUs, uint64_t *slowestStrip = nullptr)
   {
     if (reached != 3 || leftOn || sign >= kSigns) return false;
+    if (p.larger() && (!p.opaque || !(clocks & (way == kLong ? kLongClocks : kShortClocks)))) return false;      // the fourth byte cannot be copied through the colours' conversion; or on() was not told
     begin(p);
-    for (uint32_t x = 0; x < p.width; x += kStrip) {
+    const uint32_t wide = p.wide();
+    for (uint32_t x = 0; x < wide; x += kStrip) {
       const uint64_t from = io.nanoseconds();
-      arm(p, x, p.width - x < kStrip ? p.width - x : static_cast<uint32_t>(kStrip)); go();
+      arm(p, x, wide - x < kStrip ? wide - x : static_cast<uint32_t>(kStrip)); go();
       if (!waitStrip(mostUs)) return false;
       finish();
       if (const uint64_t n = io.nanoseconds() - from; slowestStrip && n > *slowestStrip) *slowestStrip = n;
@@ -275,7 +349,7 @@ public:
 
 private:
   static constexpr uint32_t kFormat = 2;      // four bytes a pixel; first and third not exchanged
-  Io &io; uint32_t reached = 0, mux = 0, stopped = 0, ports[2] = {}, starts = 0; bool busy = false;      // reached: 1 clock changed, 2 gates open, 3 ports changed
+  Io &io; uint32_t reached = 0, mux = 0, stopped = 0, clocks = kClocks, ports[2] = {}, starts = 0; bool busy = false;      // reached: 1 clock changed, 2 gates open, 3 ports changed
   uint32_t get(uint32_t at) { return io.read(at); }
   void put(uint32_t at, uint32_t v) { io.write(at, v); }
   void set(uint32_t at, uint32_t mask, uint32_t v) { put(at, (get(at) & ~mask) | v); }

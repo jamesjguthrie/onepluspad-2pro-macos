@@ -71,7 +71,8 @@ if os.environ.get('GOP') == '1':
     extra = [devicetree.platform_node('gop-display', {
         'string': {'compatible': 'paravirtualizedgraphics,gpu', 'framebuffer-format': 'x8r8g8b8'},
         'u32': {'native-gop-display': 1, 'framebuffer-width': 1600, 'framebuffer-height': 2560, 'framebuffer-stride': 6400,
-                'panel-width-mm': 148, 'panel-height-mm': 237, 'refresh-hz': 60},
+                'panel-width-mm': 148, 'panel-height-mm': 237, 'refresh-hz': 60,
+                'refresh-period-ns': 17035600},      # measured on the tablet: the panel runs at 58.70 Hz
         'u64': {'framebuffer-base': 0xfce2c000, 'framebuffer-size': 0x30d4000}})]
 base_node = devicetree.node
 extra_chosen = [devicetree.platform_node('asmb', {'u64': {'lp-sip0': 2}, 'u32': {'lp-sip1': 1}})] if os.environ.get('FULL') == '1' else []

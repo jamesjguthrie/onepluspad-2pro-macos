@@ -908,9 +908,39 @@ Doogee T30 Pro port (tools/doogee-t30-pro, docs/doogee-t30-pro)
     x265 for this project.
   - drivers/T30MaliTurn.h: machine code that Mesa's compiler (MIT) made from
     userland/turn/turn.comp.
-  - MediaTek's published kernel sources for related chips were read for what
-    the registers of the picture unit mean (drivers/T30MdpUnit.h); no code was
-    copied from them.
+  - drivers/T30Touch.cpp and drivers/T30Battery.cpp (BSD-2-Clause-Patent AND
+    GPL-2.0-only): their I2C timing (acTiming, timing) is a port of Linux's
+    drivers/i2c/busses/i2c-mt65xx.c, Copyright (c) 2014 MediaTek Inc., Author:
+    Xudong Chen (GPL-2.0-only). Versions published before January 2027 named
+    only BSD-2-Clause-Patent; that was wrong for this part.
+  - drivers/T30WlanStation.h (BSD-2-Clause-Patent AND BSD-3-Clause-Clear): the
+    order and content of the Wi-Fi commands, the header words of frames, the
+    channel plans and the power limits follow the files mt76/mt7615/mt6789*.c
+    of the MT6789 patches in damnms/linux-mainline-yunluo
+    (BSD-3-Clause-Clear; LICENSES/BSD-3-Clause-Clear.txt). Those files carry no
+    copyright line of their author (patch author: damnms); the power limits
+    there are Copyright (C) 2016 MediaTek Inc.
+    The repository they come from calls itself GPL-2.0-only as a whole; the
+    licence in each file's head is the one followed here.
+  - drivers/wifi80211 and drivers/Sm8750WifiNet.h (BSD-2-Clause-Patent): from
+    this repository's drivers/soc/wifi/Sm8750Wifi and
+    drivers/common/log/LogLine.h, by Leo Zhang and contributors.
+  - drivers/T30AudioDevice.cpp and T30AudioDevice.h (BSD-2-Clause-Patent): cut
+    down from this repository's drivers/soc/audio, Copyright (c) 2026 Leo
+    Zhang; see drivers/soc/audio/Sm8750Audio/UPSTREAM.
+  - drivers/gop/NativeGopDisplay (BSD-2-Clause-Patent): this repository's
+    display driver with changes (drivers/gop/FROM-UPSTREAM).
+  - drivers/T30Mali.cpp and T30MaliABI.h are modelled on Linux's panfrost
+    driver (GPL-2.0), whose register names, order of steps and user interface
+    they follow.
+  - userland/t30metal/frontend-patches (MIT): changes to this repository's
+    userland/metal/NativeMetal, from Droid-VM/NativeMetal.
+  - MediaTek's published kernel sources for related chips, and the modules on
+    the tablet itself, were read for what registers mean and in which order
+    they are set (picture unit, Wi-Fi radio, sound, charger, clocks).
+  - Not included: the amplifiers' settings from the vendor's file
+    aw87xxx_acf.bin, the radio's firmware, and recordings of the vendor's video
+    library. Stand-ins mark the places.
   - HelioDarwin (https://github.com/squeeeezy/HelioDarwin, XNU on another
     MT6789 device) was read as a reference for the storage driver; no code
     was copied from it.

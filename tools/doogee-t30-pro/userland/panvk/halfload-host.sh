@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# on nas, in ~/doogee-macos: bash panvk/halfload-host.sh   the test's own logic on a CPU Vulkan (this build machine only), and what
+# on the build host, in ~/doogee-macos: bash panvk/halfload-host.sh   the test's own logic on a CPU Vulkan (this build machine only), and what
 # the Mali compiler makes of its shaders with and without the two changes
 cd ~/doogee-macos; L=/panvk/host-install-main/lib/x86_64-linux-gnu
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/w" -v "$PWD/panvk:/panvk" -v /snap/mesa-2604/current/mesa-2604:/lvp:ro -w /panvk panvk-host bash -c '

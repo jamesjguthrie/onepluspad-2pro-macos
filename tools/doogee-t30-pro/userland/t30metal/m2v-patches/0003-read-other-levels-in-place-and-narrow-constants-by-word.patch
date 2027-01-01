@@ -1,0 +1,1129 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
+levels: read a texture's other levels in place where the shader names them; constants: read narrow ones from their neighbours' word
+
+For metal2vulkan 46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71 with this repository's userland/metal/patches (the 28 of
+0.13.0's series), 0001 and 0002 on top; apply with git apply. What it does:
+- a draw that samples a texture its own pass renders another level of read a copy of the texture. Where the shader works
+  out the level of every read itself (no derivatives, bias, gradients, level queries or storage access: `LevelReads::derived`),
+  it now reads the texture's own image in place, and its uses name all levels but the attached one. On by default on PanVK
+  only; T30_M2V_LEVELS_BESIDES=0 turns it off, =1 turns it on for every driver;
+- a constant narrower than a word, at a known offset of a buffer bound at a multiple of 4, is read from the whole word its
+  neighbours read, at a constant shift, not through a shift worked out while the shader runs;
+- tests: the levels read in place are compared with a model's texels, and narrow constants are read at every word-aligned
+  bind offset. The versions of the shader cache are raised, since the generated code changes.
+
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 157b81b..c210e4a 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1145,7 +1145,7 @@ codec_struct! {
+         snapshot_textures, snapshot_refusals, level_reads, private_bytes, sampler_arrays,
+     }
+     SamplerArray { slot, samplers }
+-    LevelReads { slot, any, named, lowest_read, sampled }
++    LevelReads { slot, any, derived, named, lowest_read, sampled }
+     SampledLevels { sampler, highest_lod_bits, lowest_lod_bits, computed }
+     TessellationStage { domain, control_points, emulated }
+     TessellationDescriptor {
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6e47439..341239b 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -61,7 +61,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2144;
++pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2145;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -71,7 +71,7 @@ pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2144;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 525;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 526;
+ 
+ /// The version of what this crate's runtime does with a compiled pipeline: instantiating a binding
+ /// plan (`BindingPlan::instantiate_*`: descriptor ranges, push bytes, root, argument, and handle
+diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/src/lower/access/emit.rs
+index 8e13598..9ed62f2 100644
+--- a/crates/metal2vulkan/src/lower/access/emit.rs
++++ b/crates/metal2vulkan/src/lower/access/emit.rs
+@@ -258,6 +258,32 @@ pub(super) struct Prepared {
+     /// A store needs `if_(inb)`: a view's out-of-bounds offset is not redirected (a PSB access
+     /// already points at the sink).
+     pub(super) guard_store: bool,
++    /// The bytes (0 to 3) a load's leaf lies past `off`, a multiple of 4 then
++    /// (`leaf::load_past_word`); `None` where it lies at `off`.
++    pub(super) past_word: Option<u32>,
++}
++
++/// How far past a multiple of 4 (0 to 3) the leaf of load `a` lies in the view of `t`, at Metal
++/// offset `m`, where the shift it is read at is known by that: a leaf less aligned than a word, at a
++/// constant offset of a root that starts on a word, through a view without an in-shader check
++/// (whose offset out of bounds is another).
++fn past_word(
++    cx: &EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    a: &Access,
++    t: &Target,
++    m: SValue,
++) -> BResult<Option<u32>> {
++    let lowering = cx.plan.families.access.slots.get(t.slot).copied().flatten();
++    let narrow = matches!(a.leaf.path, leaf::Path::OneWord | leaf::Path::Bytes);
++    if !narrow
++        || !t.on_word
++        || t.check != Check::None
++        || matches!(lowering, Some(SlotLowering::Psb { .. }))
++    {
++        return Ok(None);
++    }
++    Ok(leaf::known(fb, m)?.map(|m| m % 4))
+ }
+ 
+ /// Prepare `t` for an access of `n` bytes at Metal offset `m`.
+@@ -283,6 +309,7 @@ pub(super) fn prepare(
+             off: a.off,
+             inb: a.inb,
+             guard_store: false,
++            past_word: None,
+         });
+     }
+     let Some(view) = cx.decl.families.access.views.get(t.slot).copied().flatten() else {
+@@ -343,13 +370,17 @@ pub(super) fn prepare(
+         off,
+         inb,
+         guard_store,
++        past_word: None,
+     })
+ }
+ 
+ /// Load `leaf` from `p`, contained: the value, or 0 out of bounds.
+ fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -> BResult<SValue> {
+     let mut mem = p.mem;
+-    let v = leaf::load(fb, &mut mem, leaf, p.off)?;
++    let v = match p.past_word {
++        Some(low) => leaf::load_past_word(fb, &mut mem, leaf, p.off, low)?,
++        None => leaf::load(fb, &mut mem, leaf, p.off)?,
++    };
+     match p.inb {
+         None => Ok(v),
+         Some(inb) => {
+@@ -441,7 +472,14 @@ pub(super) fn access_at(
+     };
+     let mut prepared = Vec::with_capacity(a.targets.len());
+     for t in &a.targets {
+-        let mut p = prepare(cx, fb, t, m, a.leaf.bytes)?;
++        let low = match stored {
++            None => past_word(cx, fb, a, t, m)?,
++            Some(_) => None,
++        };
++        let back = k32(fb, low.unwrap_or(0))?;
++        let at = u32_op(fb, BinOp::ISub, m, back)?;
++        let mut p = prepare(cx, fb, t, at, a.leaf.bytes)?;
++        p.past_word = low;
+         p.mem = p.mem.with(ops);
+         prepared.push((t.root, t.slot, p));
+     }
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+index 620cdb4..cc7289a 100644
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -278,6 +278,9 @@ pub struct Target {
+     pub root: u32,
+     /// Its containment check.
+     pub check: Check,
++    /// The offset of the root's first byte in the slot's view is a multiple of 4
++    /// (`MemoryPlan::base_twos`).
++    pub on_word: bool,
+ }
+ 
+ /// A leaf load or store through a static-root pointer.
+diff --git a/crates/metal2vulkan/src/lower/access/root_sets.rs b/crates/metal2vulkan/src/lower/access/root_sets.rs
+index 1638e33..9c7fe09 100644
+--- a/crates/metal2vulkan/src/lower/access/root_sets.rs
++++ b/crates/metal2vulkan/src/lower/access/root_sets.rs
+@@ -281,6 +281,7 @@ fn read(e: &Entry, mp: &MemoryPlan, roots: &[Root], m: &mut Meter) -> Result<Set
+                             slot,
+                             root: slot_root(plan.slot.index),
+                             check: Check::None,
++                            on_word: mp.base_twos(e, r) >= 2,
+                         }),
+                     },
+                 },
+diff --git a/crates/metal2vulkan/src/memory/leaf.rs b/crates/metal2vulkan/src/memory/leaf.rs
+index ae0fa73..d1bb764 100644
+--- a/crates/metal2vulkan/src/memory/leaf.rs
++++ b/crates/metal2vulkan/src/memory/leaf.rs
+@@ -80,6 +80,12 @@
+ //! The unit holds exactly the leaf's bytes, so no byte outside the leaf is read or written, as on
+ //! the word path.
+ //!
++//! **Known shifts**. A leaf whose offset is a known distance past a word ([`load_past_word`]: a
++//! constant member of a buffer whose bind offset is a multiple of 4) is read at a constant shift,
++//! from the word its neighbours of the same word read too: a device's compiler, to which the bind
++//! offset is any number, works out neither. On a Mali-G57 a `half` constant at 2 mod 4 took about
++//! five instructions and a load of its own more than one at 0 mod 4.
++//!
+ //! **Volatile**. A volatile access is the same leaf through a word memory whose [`WordOps`] carry
+ //! `volatile`: every word or unit it loads or stores has the `Volatile` memory operand.
+ //!
+@@ -1136,6 +1142,19 @@ fn locate(fb: &mut FunctionBuilder<'_>, off: Value) -> BResult<(Value, Value)> {
+     Ok((w, s))
+ }
+ 
++/// `(word index, bit shift)` of the byte `low` (0 to 3) bytes past `off`, a multiple of 4; of `off`
++/// itself, any offset, where `low` is `None`.
++fn locate_past(
++    fb: &mut FunctionBuilder<'_>,
++    off: Value,
++    low: Option<u32>,
++) -> BResult<(Value, Value)> {
++    match low {
++        Some(low) => Ok((shr(fb, off, 2)?, k32(fb, 8 * low)?)),
++        None => locate(fb, off),
++    }
++}
++
+ /// A word memory as the context of a construct's arms.
+ struct Mem<'m>(&'m mut dyn WordMem);
+ 
+@@ -1210,6 +1229,38 @@ pub fn load(
+     mem: &mut dyn WordMem,
+     leaf: &Leaf,
+     off: Value,
++) -> BResult<Value> {
++    load_located(fb, mem, leaf, off, None)
++}
++
++/// [`load`] of `leaf` at the byte `low` (0 to 3) bytes past `off`, which is a multiple of 4 (the
++/// module doc's known shifts).
++pub fn load_past_word(
++    fb: &mut FunctionBuilder<'_>,
++    mem: &mut dyn WordMem,
++    leaf: &Leaf,
++    off: Value,
++    low: u32,
++) -> BResult<Value> {
++    let shifted = match leaf.path {
++        Path::OneWord => !mem.units().has(leaf.bytes),
++        Path::Bytes => true,
++        Path::Vec4 | Path::Vec2 | Path::Aligned => false,
++    };
++    if shifted {
++        return load_located(fb, mem, leaf, off, Some(low));
++    }
++    let off = add(fb, off, low)?;
++    load_located(fb, mem, leaf, off, None)
++}
++
++/// [`load`], or with `low` [`load_past_word`].
++fn load_located(
++    fb: &mut FunctionBuilder<'_>,
++    mem: &mut dyn WordMem,
++    leaf: &Leaf,
++    off: Value,
++    low: Option<u32>,
+ ) -> BResult<Value> {
+     let words = match leaf.path {
+         // The leaf's one `uvec4` unit at `off / 16`, or `uvec2` unit at `off / 8`.
+@@ -1234,14 +1285,14 @@ pub fn load(
+             vec![mem.read_unit(fb, leaf.bytes, index)?]
+         }
+         Path::OneWord => {
+-            let (w, s) = locate(fb, off)?;
++            let (w, s) = locate_past(fb, off, low)?;
+             let x = mem.read(fb, w)?;
+             vec![u32_op(fb, BinOp::ShiftRightLogical, x, s)?]
+         }
+         Path::Bytes => {
+             // The leaf's words at `off`'s word and bit shift, and the word after them when the
+             // leaf reaches into it; each value word joins two memory words.
+-            let (w0, sh) = locate(fb, off)?;
++            let (w0, sh) = locate_past(fb, off, low)?;
+             let k = leaf.words();
+             let mut m = Vec::with_capacity(k as usize + 1);
+             for j in 0..k {
+diff --git a/crates/metal2vulkan/src/pipeline/interface.rs b/crates/metal2vulkan/src/pipeline/interface.rs
+index fa52949..7b08b33 100644
+--- a/crates/metal2vulkan/src/pipeline/interface.rs
++++ b/crates/metal2vulkan/src/pipeline/interface.rs
+@@ -520,6 +520,11 @@ pub struct LevelReads {
+     /// query, a sample with a minimum level of detail operand, a storage access, or any use the
+     /// walk does not follow (a call, a store, a phi or select of the image).
+     pub any: bool,
++    /// Some use of the slot reaches a level that no operand of the module's names: a sample whose
++    /// level of detail is implicit, biased or from gradients, or has a minimum, a level-of-detail
++    /// query, a storage access, or a use the walk does not follow. Where false, each level but the
++    /// constants is one the module's code works out and names.
++    pub derived: bool,
+     /// The highest level a fetch, a size query or a gather reads, each a constant (a gather reads
+     /// level 0), or the highest constant a level-count containment compares; `None` where none
+     /// does.
+diff --git a/crates/metal2vulkan/src/spirv/requirements/level_reads/tests.rs b/crates/metal2vulkan/src/spirv/requirements/level_reads/tests.rs
+index 875e45c..fd7613b 100644
+--- a/crates/metal2vulkan/src/spirv/requirements/level_reads/tests.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/level_reads/tests.rs
+@@ -293,14 +293,20 @@ fn each_read_states_the_levels_it_reaches() {
+     let reads = |any: bool, named: Option<u32>, sampled: Vec<SampledLevels>| LevelReads {
+         slot: 0,
+         any,
++        derived: false,
+         named,
+         lowest_read: named,
+         sampled,
+     };
++    // A level no operand names.
++    let derived = |reads: LevelReads| LevelReads {
++        derived: true,
++        ..reads
++    };
+     for (read, want) in [
+         (
+             Read::Implicit,
+-            reads(false, None, vec![sampled(runtime, None, true)]),
++            derived(reads(false, None, vec![sampled(runtime, None, true)])),
+         ),
+         (
+             Read::ExplicitConstant,
+@@ -312,12 +318,12 @@ fn each_read_states_the_levels_it_reaches() {
+         ),
+         (
+             Read::Gradients,
+-            reads(false, None, vec![sampled(runtime, None, true)]),
++            derived(reads(false, None, vec![sampled(runtime, None, true)])),
+         ),
+-        (Read::MinLod, reads(true, None, Vec::new())),
++        (Read::MinLod, derived(reads(true, None, Vec::new()))),
+         (
+             Read::SeparatePair,
+-            reads(false, None, vec![sampled(constexpr, None, true)]),
++            derived(reads(false, None, vec![sampled(constexpr, None, true)])),
+         ),
+         (Read::Gather, reads(false, Some(0), Vec::new())),
+         (Read::FetchConstant, reads(false, Some(2), Vec::new())),
+@@ -332,7 +338,7 @@ fn each_read_states_the_levels_it_reaches() {
+         (Read::FetchComputed, reads(true, None, Vec::new())),
+         (Read::FetchBase, reads(false, Some(0), Vec::new())),
+         (Read::LevelsElsewhere, reads(true, None, Vec::new())),
+-        (Read::QueryLod, reads(true, None, Vec::new())),
++        (Read::QueryLod, derived(reads(true, None, Vec::new()))),
+         (
+             Read::SizeConstant,
+             LevelReads {
+@@ -341,7 +347,7 @@ fn each_read_states_the_levels_it_reaches() {
+             },
+         ),
+         (Read::Size, reads(false, None, Vec::new())),
+-        (Read::Write, reads(true, None, Vec::new())),
++        (Read::Write, derived(reads(true, None, Vec::new()))),
+     ] {
+         let mut meter = Meter::new(&Budget::default());
+         let found = level_reads(&module(read), &mut meter).expect("analysis");
+@@ -370,6 +376,7 @@ fn the_highest_level_follows_the_bound_sampler() {
+     let computed = LevelReads {
+         slot: 0,
+         any: false,
++        derived: false,
+         named: None,
+         lowest_read: None,
+         sampled: vec![sampled(s, None, true)],
+@@ -447,6 +454,7 @@ fn the_lowest_level_follows_the_bound_sampler() {
+     let computed = LevelReads {
+         slot: 0,
+         any: false,
++        derived: false,
+         named: None,
+         lowest_read: None,
+         sampled: vec![sampled(s, None, true)],
+diff --git a/crates/metal2vulkan/src/spirv/requirements/level_reads.rs b/crates/metal2vulkan/src/spirv/requirements/level_reads.rs
+index e7908a5..a0f52c0 100644
+--- a/crates/metal2vulkan/src/spirv/requirements/level_reads.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/level_reads.rs
+@@ -55,6 +55,7 @@ mod tests;
+ #[derive(Default)]
+ struct Found {
+     any: bool,
++    derived: bool,
+     named: Option<u32>,
+     lowest_read: Option<u32>,
+     sampled: BTreeMap<SamplerRef, Lods>,
+@@ -71,6 +72,12 @@ struct Lods {
+ }
+ 
+ impl Found {
++    /// A use that may reach any level, none of them named by an operand.
++    fn unnamed(&mut self) {
++        self.any = true;
++        self.derived = true;
++    }
++
+     /// A level-count containment's comparison of `level`, or a size query at it: the view holds
+     /// more levels than it.
+     fn name(&mut self, level: u32) {
+@@ -227,6 +234,7 @@ pub fn level_reads(m: &TypedModule, meter: &mut Meter) -> Result<Vec<LevelReads>
+         .map(|(slot, f)| LevelReads {
+             slot,
+             any: f.any,
++            derived: f.derived,
+             named: f.named,
+             lowest_read: f.lowest_read,
+             sampled: f
+@@ -410,7 +418,8 @@ fn judge(
+             },
+             // Its uses are judged as the level count's (`level_reads`).
+             ImageQuery::Levels if result.is_some_and(|r| contained.levels.contains_key(&r)) => {}
+-            _ => f.any = true,
++            ImageQuery::Levels => f.any = true,
++            _ => f.unnamed(),
+         },
+         Inst::ImageFetch { image, ops, .. } if *image == v => match ops.lod {
+             None => f.read(0),
+@@ -435,11 +444,12 @@ fn judge(
+                     (false, Some(l), None) => constant_f32(m, l)?,
+                     _ => None,
+                 };
++                f.derived |= form.implicit || ops.lod.is_none() || ops.grad.is_some();
+                 f.sample(sampler, lod);
+             }
+-            _ => f.any = true,
++            _ => f.unnamed(),
+         },
+-        _ => f.any = true,
++        _ => f.unnamed(),
+     }
+     Ok(())
+ }
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 97fc922..48d10a9 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5228,6 +5228,7 @@ field	metal2vulkan::pipeline::InputAttachmentUse.color_index	pub color_index: u3
+ field	metal2vulkan::pipeline::InputAttachmentUse.format_class	pub format_class: SampledType
+ field	metal2vulkan::pipeline::InputAttachmentUse.input_attachment_index	pub input_attachment_index: u32
+ field	metal2vulkan::pipeline::LevelReads.any	pub any: bool
++field	metal2vulkan::pipeline::LevelReads.derived	pub derived: bool
+ field	metal2vulkan::pipeline::LevelReads.lowest_read	pub lowest_read: Option<u32>
+ field	metal2vulkan::pipeline::LevelReads.named	pub named: Option<u32>
+ field	metal2vulkan::pipeline::LevelReads.sampled	pub sampled: Vec<SampledLevels>
+diff --git a/crates/metal2vulkan-runtime/src/binding.rs b/crates/metal2vulkan-runtime/src/binding.rs
+index 1269e9d..740a6ff 100644
+--- a/crates/metal2vulkan-runtime/src/binding.rs
++++ b/crates/metal2vulkan-runtime/src/binding.rs
+@@ -452,11 +452,28 @@ pub(super) struct TwinKinds {
+ }
+ 
+ /// The levels a narrowed slot reads of its texture's own image (`NarrowedSlots`), counted from
+-/// the texture's own first level: its view holds `0..view`, and its reads reach `first..view`.
++/// the texture's own first level: its view holds `0..view`, and its reads reach `first..view`,
++/// but for the levels `besides` (its lowest and its highest), which an attachment renders and the
++/// shader, which works its level out, is taken not to read.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub(super) struct NarrowedLevels {
+     pub(super) first: u32,
+     pub(super) view: u32,
++    pub(super) besides: Option<(u32, u32)>,
++}
++
++impl NarrowedLevels {
++    /// The levels the slot's reads may reach, in one piece or, on both sides of `besides`, two:
++    /// an empty one names none.
++    pub(super) fn read(&self) -> [std::ops::Range<u32>; 2] {
++        match self.besides {
++            Some((lowest, highest)) => [
++                self.first..lowest.max(self.first),
++                (highest + 1).min(self.view)..self.view,
++            ],
++            None => [self.first..self.view, self.view..self.view],
++        }
++    }
+ }
+ 
+ /// The sampled texture slots of a draw narrowed to the levels of their texture's own image apart
+@@ -468,7 +485,8 @@ pub(super) struct NarrowedLevels {
+ #[derive(Default)]
+ pub(super) struct NarrowedSlots {
+     /// Each slot, its levels, its use of them, and the colors of the instance that render levels
+-    /// its view holds (bit `i` for color `i`).
++    /// its view holds (bit `i` for color `i`); one that reads levels on both sides of the attached
++    /// ones twice, once for each side's use.
+     slots: Vec<(SlotRef, NarrowedLevels, Use<ResourceKey>, u32)>,
+     withdrawn: Cell<bool>,
+ }
+@@ -512,7 +530,11 @@ impl NarrowedSlots {
+         let past = (self.slots.iter())
+             .filter(|(_, levels, ..)| levels.first > 0)
+             .count();
+-        (self.slots.len() - past, past)
++        // Those besides the attached levels are counted as they are found (`attached_slots`).
++        let besides = (self.slots.iter())
++            .filter(|(_, levels, ..)| levels.besides.is_some())
++            .count();
++        (self.slots.len() - past - besides, past)
+     }
+ 
+     /// How many slots are narrowed, none once withdrawn.
+@@ -3413,6 +3435,11 @@ fn uses_into(
+         let Some(used) = other_use(call, resource, (index, indirect), tables)? else {
+             continue;
+         };
++        // The levels past the attached ones of a slot that reads those before them too.
++        if let Some(past) = levels_past(resource, tables)? {
++            uses.push(past);
++            sources.push(source);
++        }
+         if !reaching.is_empty() && reaching.contains(&used.key) {
+             named_now.push(used.key);
+         }
+@@ -3616,7 +3643,8 @@ fn other_use(
+                 );
+                 return match tables.slot_read(texture, slot, storage) {
+                     SlotRead::Levels(levels) => {
+-                        let levels = levels.first..levels.view;
++                        let [before, past] = levels.read();
++                        let levels = if before.is_empty() { past } else { before };
+                         Ok(Some(texture.levels_use(levels, accesses)))
+                     }
+                     read => (texture.slot_use(call, storage, read == SlotRead::Copy, accesses))
+@@ -3654,6 +3682,33 @@ fn other_use(
+     Ok(Some(bytes_use(resource, buffer, offset, accesses)))
+ }
+ 
++/// The second use of a sampled texture slot narrowed to the levels on both sides of the attached
++/// ones ([`NarrowedLevels::read`]): of those past them, [`other_use`]'s being of those before.
++/// `None` for every other use.
++fn levels_past(
++    resource: &ResourceUse,
++    tables: &Tables<'_>,
++) -> Result<Option<Use<ResourceKey>>, Error> {
++    let (Some(narrowed), UseTarget::Slot(slot)) = (tables.narrowed, resource.resource) else {
++        return Ok(None);
++    };
++    let sampled = slot.class == SlotClass::Texture
++        && resource.class != AccessClass::StorageImage
++        && resource.access.read;
++    let Some(levels) = (narrowed.levels(slot)).filter(|levels| sampled && levels.besides.is_some())
++    else {
++        return Ok(None);
++    };
++    let [before, past] = levels.read();
++    let Some(texture) = slot_texture(tables, slot).filter(|_| !before.is_empty() && !past.is_empty())
++    else {
++        return Ok(None);
++    };
++    let stages: vk::PipelineStageFlags2 = resource.stages.into();
++    let read = Access::new(stages, image_access(resource.class)?.0);
++    Ok(Some(texture.levels_use(past, (read, Access::NONE))))
++}
++
+ /// The use `resource` makes of `buffer`'s bytes bound at `offset`, reading and writing as
+ /// `(read, write)`: its range from the offset (the buffer's rest where it states none; an index
+ /// buffer's up to its last whole index), as the buffer tracks it (`Buffer::tracked`).
+diff --git a/crates/metal2vulkan-runtime/src/render/attached_levels.rs b/crates/metal2vulkan-runtime/src/render/attached_levels.rs
+index fb35469..d817bee 100644
+--- a/crates/metal2vulkan-runtime/src/render/attached_levels.rs
++++ b/crates/metal2vulkan-runtime/src/render/attached_levels.rs
+@@ -37,6 +37,20 @@
+ //!   one of the texture's attached colors in the feedback loop layout, and a later draw that would
+ //!   read one through a snapshot records into another instance (`Instance::general_colors`,
+ //!   `render/snapshot.rs`).
++//! - **Besides.** On PanVK ([`levels_besides`]) a slot whose shader works out the level it reads
++//!   (from a constants buffer, say: a blur that draws each level of its pyramid from the one before
++//!   with one pipeline) reads its texture's own image too, through a view of every level, where no
++//!   level the shader names for certain is an attached one. The level is not known before the
++//!   buffer's bytes are final, at the commit. A slot sampled at a level its derivatives give keeps
++//!   its copy (`LevelReads::derived`): that level can be the attached one, a pixel of which spans a
++//!   texel of it. That a level the shader names is not the attached one is taken from Metal,
++//!   which defines no answer for a read of the level a pass renders
++//!   (`texture/attached_reads.rs`, the probes: the Macs disagree); such a read would find the
++//!   texels from before the pass or the drawn ones, tile by tile, as on an M3 Max. A texture of
++//!   one level keeps its copy, as its every read is of the attached level. The slot names every
++//!   level but the attached ones in its uses, so each read is ordered after the pass that drew the
++//!   level. On a Mali-G57 the copies were 74 compute jobs in two frames of WindowServer with a
++//!   window of see-through panes open, 4.5 to 6.4 ms a frame.
+ //! - **Either way.** The copy holds the levels read as they were before the instance; nothing the
+ //!   instance does writes them where none of these meets them, so the image holds the same: the
+ //!   texture is an image of its own that the bind can read in place
+@@ -123,8 +137,22 @@ impl RenderLowering {
+                     };
+                     narrowed.narrow(slot, levels, used, spanned)
+                 }
+-                Err(levels) if count => counts.attached_read_slot(levels),
+-                Err(_) => {}
++                Err(levels) => {
++                    let besides = levels_besides(device)
++                        .then(|| self.besides(texture, reads?, (&attached, feedback, levels)))
++                        .flatten();
++                    if let Some((levels, uses)) = &besides {
++                        for used in uses.iter().flatten() {
++                            narrowed.narrow(slot, *levels, used.clone(), attached.colors);
++                        }
++                    }
++                    if count {
++                        counts.attached_read_slot(match besides {
++                            Some(_) => AttachedLevels::Besides,
++                            None => levels,
++                        });
++                    }
++                }
+             }
+         }
+         narrowed
+@@ -143,7 +171,11 @@ impl RenderLowering {
+         let highest = reads.highest_level(|sampled| self.sampled_highest(parts, sampled));
+         if highest.is_some_and(|highest| highest < attached.lowest) {
+             let view = attached.lowest;
+-            return Ok(NarrowedLevels { first: 0, view });
++            return Ok(NarrowedLevels {
++                first: 0,
++                view,
++                besides: None,
++            });
+         }
+         let reaching = match attached.lowest {
+             0 => AttachedLevels::FirstLevel,
+@@ -157,7 +189,11 @@ impl RenderLowering {
+         let view = highest.map_or(count, |highest| highest.saturating_add(1).min(count));
+         let lowest = reads.lowest_level(|sampled| self.sampled_lowest(parts, sampled));
+         match lowest.map(|lowest| lowest.min(view - 1)) {
+-            Some(first) if first > attached.highest => Ok(NarrowedLevels { first, view }),
++            Some(first) if first > attached.highest => Ok(NarrowedLevels {
++                first,
++                view,
++                besides: None,
++            }),
+             _ => Err(reaching),
+         }
+     }
+@@ -169,6 +205,15 @@ impl RenderLowering {
+         &self,
+         texture: &Texture,
+         levels: NarrowedLevels,
++    ) -> Result<Use<ResourceKey>, AttachedLevels> {
++        self.range_read(texture, levels.first..levels.view)
++    }
++
++    /// [`levels_read`](Self::levels_read) for the levels `levels`.
++    fn range_read(
++        &self,
++        texture: &Texture,
++        levels: std::ops::Range<u32>,
+     ) -> Result<Use<ResourceKey>, AttachedLevels> {
+         if !texture.reads_levels_in_place() {
+             return Err(AttachedLevels::Apart);
+@@ -177,7 +222,7 @@ impl RenderLowering {
+             ash::vk::PipelineStageFlags2::ALL_GRAPHICS,
+             ash::vk::AccessFlags2::SHADER_SAMPLED_READ,
+         );
+-        let used = texture.levels_use(levels.first..levels.view, (read, Access::NONE));
++        let used = texture.levels_use(levels, (read, Access::NONE));
+         let uses = std::slice::from_ref(&used);
+         let attachment = render_target::shares_attachment(&self.layout, uses).unwrap_or(true);
+         if attachment || self.unordered.written(uses) {
+@@ -186,6 +231,38 @@ impl RenderLowering {
+         Ok(used)
+     }
+ 
++    /// Every level of `texture` but those `attached` names, for a slot of `reads` that keeps its
++    /// copy for `kept`, and its uses of those before and past them (the module docs, **Besides**):
++    /// `None` where the shader works out no level, names an attached one for certain, or something
++    /// the instance does writes the others.
++    #[allow(clippy::type_complexity)]
++    fn besides(
++        &self,
++        texture: &Texture,
++        reads: &LevelReads,
++        (attached, feedback, kept): (&AttachedSpan, Feedback, AttachedLevels),
++    ) -> Option<(NarrowedLevels, [Option<Use<ResourceKey>>; 2])> {
++        let open = matches!(
++            kept,
++            AttachedLevels::AnyLevel | AttachedLevels::FirstLevel | AttachedLevels::Reaching
++        );
++        if !open || !works_out_its_level(reads, attached) || feedback.0 & attached.colors != 0 {
++            return None;
++        }
++        let levels = NarrowedLevels {
++            first: 0,
++            view: attached.level_count,
++            besides: Some((attached.lowest, attached.highest)),
++        };
++        let mut uses = [None, None];
++        for (used, levels) in uses.iter_mut().zip(levels.read()) {
++            if !levels.is_empty() {
++                *used = Some(self.range_read(texture, levels).ok()?);
++            }
++        }
++        uses.iter().any(Option::is_some).then_some((levels, uses))
++    }
++
+     /// Count the narrowed slots of a draw that takes every step, `(before, past)` those before the
+     /// attached levels and those past them, each narrowed, or written where a write of the draw's
+     /// own met one's levels (`written`) and they took their copies.
+@@ -303,6 +380,37 @@ impl RenderLowering {
+     }
+ }
+ 
++/// Whether a shader that works out the level it samples is taken not to read the level its pass
++/// renders (the module docs, **Besides**): on PanVK, but where `T30_M2V_LEVELS_BESIDES=0` in the
++/// environment turns it off, to compare; with `1`, on every device, for the tests.
++pub(crate) fn levels_besides(device: &Device) -> bool {
++    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
++    let asked = *ASKED.get_or_init(|| {
++        std::env::var_os("T30_M2V_LEVELS_BESIDES").map(|value| value != "0")
++    });
++    asked.unwrap_or_else(|| {
++        device.properties().description.driver_id == Some(vk::DriverId::MESA_PANVK)
++    })
++}
++
++/// Whether `reads` holds a read at a level the shader works out, and none at a constant level that
++/// `attached` names: a constant explicit level counts as reaching the levels around it.
++fn works_out_its_level(reads: &LevelReads, attached: &AttachedSpan) -> bool {
++    let meets = |low: u32, high: u32| low <= attached.highest && high >= attached.lowest;
++    let fetched =
++        (reads.lowest_read).is_some_and(|low| meets(low, reads.named.unwrap_or(low).max(low)));
++    let sampled = reads.sampled.iter().any(|sampled| {
++        let (Some(low), Some(high)) = (sampled.lowest_lod_bits, sampled.highest_lod_bits) else {
++            return false;
++        };
++        let (low, high) = (f32::from_bits(low), f32::from_bits(high));
++        // A NaN's level is no level known. `as` clamps what lies past `u32`.
++        !(low.is_finite() && high.is_finite()) || meets(low.floor() as u32, high.ceil() as u32)
++    });
++    let works_out = reads.any || reads.sampled.iter().any(|sampled| sampled.computed);
++    works_out && !reads.derived && !fetched && !sampled
++}
++
+ /// What a slot's levels are worked out over: the device, the draw's plan and pipeline, the tables
+ /// it binds, and the slot.
+ type SlotParts<'a> = (
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index c7045d6..468a25b 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -402,7 +402,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
+ use tile_dispatch::{ScratchEdges, TileDispatch};
+ 
+ mod arguments;
+-mod attached_levels;
++pub(crate) mod attached_levels;
+ mod bound;
+ mod call_checks;
+ mod carried;
+diff --git a/crates/metal2vulkan-runtime/src/tests/attached_level_copies.rs b/crates/metal2vulkan-runtime/src/tests/attached_level_copies.rs
+index ae9e76a..4c4af6a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/attached_level_copies.rs
++++ b/crates/metal2vulkan-runtime/src/tests/attached_level_copies.rs
+@@ -9,6 +9,10 @@
+ //! level's texel `(x, y)`, so a read of level `j` into level `k` writes the corner both hold with
+ //! `j`'s texels. Its sampler names no level, so the slot reads through the copy.
+ //!
++//! Where the runtime reads the levels besides the attached one in place ([`besides`]) the reads are
++//! by `alv_implicit` made to read the level a constant buffer names ([`named_level`]), as a blur's
++//! are, and none is of the level its pass renders, which Metal leaves undefined.
++//!
+ //! - **A chain** of passes that each render one level from the one before (a blur's pyramid)
+ //!   copies every level before its first pass and one level before each later one.
+ //! - **Mixed commands**, drawn from a fixed seed: fills, clears, reads of any level into any
+@@ -26,7 +30,7 @@ use super::blit_holds::{device, Scratch, WAIT};
+ use super::encoder_holds::{bytes_of, library};
+ use crate::{
+     BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, Device, HazardTrackingMode,
+-    HeapDescriptor, HeapType, LoadAction, Origin, PipelineOptions, RenderPassDescriptor,
++    HeapDescriptor, HeapType, Library, LoadAction, Origin, PipelineOptions, RenderPassDescriptor,
+     RenderPipelineState, ResourceOptions, SamplerState, Size, StoreAction, Texture,
+     TextureDescriptor, Viewport, WorkCounts,
+ };
+@@ -93,8 +97,38 @@ fn written(x: u64, y: u64) -> [u8; 4] {
+ }
+ const RETURNED: [u8; 4] = [0, 0, 0, 255];
+ 
++/// The fixture `alv_levels.ll` with `alv_implicit` reading the level that the `float` at fragment
++/// buffer 0 names, not the one its derivatives give.
++fn named_level(device: &Device) -> Library {
++    let ll = metal2vulkan_devtools::fixtures_dir().join("engine/alv_levels.ll");
++    let mut ll = std::fs::read_to_string(ll).unwrap();
++    let mut put = |old: &str, new: &str| {
++        assert_eq!(ll.matches(old).count(), 1, "{old}");
++        ll = ll.replace(old, new);
++    };
++    let at = "@alv_implicit(<4 x float> %0, <2 x float> %1, ptr addrspace(1) readonly captures(none) %2, ptr addrspace(2) readonly captures(none) %3";
++    put(at, &format!("{at}, ptr addrspace(2) readonly captures(none) %l"));
++    let sampled = "<2 x float> %1, i1 true, <2 x i32> zeroinitializer, i1";
++    let call = "  %5 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) readonly captures(none) %2, ptr addrspace(2) readonly captures(none) %3, ";
++    put(
++        &format!("{call}{sampled} false, float 0.000000e+00,"),
++        &format!("  %lod = load float, ptr addrspace(2) %l, align 4\n{call}{sampled} true, float %lod,"),
++    );
++    put(
++        "!24 = !{ptr @alv_implicit, !16, !18}",
++        r#"!24 = !{ptr @alv_implicit, !16, !900}
++!900 = !{!19, !20, !21, !22, !901}
++!901 = !{i32 4, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"l"}"#,
++    );
++    let bitcode = metal2vulkan_devtools::llvm_assemble_text(&ll).unwrap();
++    let library = metal2vulkan::library::Library::from_air(&bitcode).unwrap();
++    device.new_library_with_compile_library(library)
++}
++
+ struct Tools {
+     queue: CommandQueue,
++    /// Whether `state` reads the level fragment buffer 0 names ([`named_level`]).
++    named: bool,
+     state: RenderPipelineState,
+     write: RenderPipelineState,
+     sampler: SamplerState,
+@@ -103,8 +137,8 @@ struct Tools {
+ 
+ impl Tools {
+     fn new(device: &Device) -> Tools {
+-        let state = |fixture: &str, vertex: &str, fragment: &str| {
+-            let library = library(device, fixture);
++        let named = besides(device);
++        let state = |library: Library, vertex: &str, fragment: &str| {
+             let function = |name: &str| {
+                 let function = library.new_function_with_name(name).unwrap();
+                 StageSource::Function(function.function_descriptor())
+@@ -121,8 +155,12 @@ impl Tools {
+         sampler.mip_filter = SamplerMipFilter::Nearest;
+         Tools {
+             queue: device.new_command_queue().unwrap(),
+-            state: state("engine/alv_levels.ll", "alv_rect", "alv_implicit"),
+-            write: state("engine/tob_renders.ll", "tob_rect", "tob_write"),
++            named,
++            state: match named {
++                true => state(named_level(device), "alv_rect", "alv_implicit"),
++                false => state(library(device, "engine/alv_levels.ll"), "alv_rect", "alv_implicit"),
++            },
++            write: state(library(device, "engine/tob_renders.ll"), "tob_rect", "tob_write"),
+             sampler: device.new_sampler_state(&sampler).unwrap(),
+             back: device
+                 .new_buffer(offset(LEVELS), ResourceOptions::shared())
+@@ -213,6 +251,10 @@ impl Tools {
+             let source = if read.view { view } else { texture };
+             encoder.set_fragment_texture(Some(source), 0).unwrap();
+             (encoder.set_fragment_sampler_state(Some(&self.sampler), 0)).unwrap();
++            if self.named {
++                let level = (read.level - u64::from(read.view)) as f32;
++                encoder.set_fragment_bytes(&level.to_le_bytes(), 0).unwrap();
++            }
+             (encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)).unwrap();
+         }
+         encoder.end_encoding().unwrap();
+@@ -292,6 +334,12 @@ fn drawn(model: &mut [Texels], level: u64, reads: &[Read]) {
+     }
+ }
+ 
++/// Whether the runtime reads the levels besides the attached one in place
++/// (`render/attached_levels.rs`, **Besides**).
++fn besides(device: &Device) -> bool {
++    crate::render::attached_levels::levels_besides(device)
++}
++
+ /// `field` of the counts since `before`.
+ fn since(device: &Device, before: &WorkCounts, field: fn(&WorkCounts) -> u64) -> u64 {
+     field(&device.work_counts()) - field(before)
+@@ -339,7 +387,13 @@ fn a_chain_of_levels_each_drawn_from_the_one_before_copies_one_level_a_pass() {
+         let copied = since(&device, &before, |c| c.shadow_texels_copied_in_images);
+         let bounded = since(&device, &before, |c| c.bounded_shadow_copies);
+         let through = since(&device, &before, |c| c.attachment_reads_through_copies);
++        let in_place = since(&device, &before, |c| c.attached_read_slots_besides);
+         tools.check(&commands, &texture, &model, &format!("frame {frame}"));
++        if besides(&device) {
++            assert_eq!(in_place, LEVELS - 1, "every read reads the texture itself");
++            assert_eq!((bounded, copied), (0, 0), "no copy");
++            continue;
++        }
+         assert_eq!(through, LEVELS - 1, "every read reads the copy");
+         assert_eq!(bounded, LEVELS - 2, "the copies of what changed");
+         assert_eq!(
+@@ -351,9 +405,10 @@ fn a_chain_of_levels_each_drawn_from_the_one_before_copies_one_level_a_pass() {
+ }
+ 
+ /// `rounds` sequences of commands drawn from `seed` over a texture of `make`'s, each held against
+-/// the model: how many copies took in what changed alone. The passes' functions write it too where
++/// the model: how many copies took in what changed alone, `None` where the runtime reads such
++/// levels in place ([`besides`]). The passes' functions write it too where
+ /// it has the usage.
+-fn mixed(name: &str, seed: u64, rounds: u64, make: impl Fn(&Device) -> Texture) -> u64 {
++fn mixed(name: &str, seed: u64, rounds: u64, make: impl Fn(&Device) -> Texture) -> Option<u64> {
+     let scratch = Scratch::new(name);
+     let device = device(&scratch.0);
+     let tools = Tools::new(&device);
+@@ -413,7 +468,7 @@ fn mixed(name: &str, seed: u64, rounds: u64, make: impl Fn(&Device) -> Texture)
+                         if barrier {
+                             unordered.clear();
+                         }
+-                        if unordered.contains(&level) {
++                        if unordered.contains(&level) || besides(&device) && level == target {
+                             continue;
+                         }
+                         let writes = writes && level != target && numbers.below(3) == 0;
+@@ -436,7 +491,14 @@ fn mixed(name: &str, seed: u64, rounds: u64, make: impl Fn(&Device) -> Texture)
+         }
+         tools.check(&commands, &texture, &model, &format!("round {round}: {said:?}"));
+     }
+-    since(&device, &before, |c| c.bounded_shadow_copies)
++    let in_place = since(&device, &before, |c| c.attached_read_slots_besides);
++    let copies = since(&device, &before, |c| c.bounded_shadow_copies);
++    println!("{name}: {in_place} reads in place, {copies} copies of what changed");
++    if besides(&device) {
++        assert!(in_place > rounds, "{in_place} reads in place");
++        return None;
++    }
++    Some(copies)
+ }
+ 
+ #[test]
+@@ -445,7 +507,7 @@ fn mixed_commands_over_a_private_textures_levels_read_what_the_commands_before_l
+         (device.new_texture(&descriptor(ResourceOptions::private()))).unwrap()
+     };
+     let bounded = mixed("attached-level-copies-private", 0x1234_5678_9abc_def1, 60, private);
+-    assert!(bounded > 60, "{bounded} copies took in the changed levels alone");
++    assert!(bounded.is_none_or(|copies| copies > 60), "{bounded:?} copies of what changed");
+ }
+ 
+ #[test]
+@@ -454,7 +516,7 @@ fn mixed_commands_over_a_shared_textures_levels_read_what_the_commands_before_le
+         (device.new_texture(&descriptor(ResourceOptions::shared()))).unwrap()
+     };
+     let bounded = mixed("attached-level-copies-shared", 0x0fed_cba9_8765_4321, 60, shared);
+-    assert!(bounded > 60, "{bounded} copies took in the changed levels alone");
++    assert!(bounded.is_none_or(|copies| copies > 60), "{bounded:?} copies of what changed");
+ }
+ 
+ #[test]
+@@ -465,7 +527,7 @@ fn mixed_commands_over_a_texture_its_passes_write_read_what_the_commands_before_
+         device.new_texture(&descriptor).unwrap()
+     };
+     let bounded = mixed("attached-level-copies-written", 0x0bad_cafe_dead_beef, 60, written);
+-    assert!(bounded > 60, "{bounded} copies took in the changed levels alone");
++    assert!(bounded.is_none_or(|copies| copies > 60), "{bounded:?} copies of what changed");
+ }
+ 
+ #[test]
+@@ -479,5 +541,5 @@ fn mixed_commands_over_a_heap_textures_levels_copy_every_level() {
+         heap.new_texture_at_offset(&descriptor, 0).unwrap()
+     };
+     let bounded = mixed("attached-level-copies-heap", 0x5555_aaaa_1234_0001, 40, placed);
+-    assert_eq!(bounded, 0, "a heap's key names no one image's levels");
++    assert_eq!(bounded.unwrap_or(0), 0, "a heap's key names no one image's levels");
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index ccada26..bd36043 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -17,6 +17,7 @@ mod alias_split;
+ mod alias_split_device;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod aligned_byte;
++mod narrow_constants;
+ mod amplification;
+ mod apple_only;
+ mod argument_buffers;
+diff --git a/crates/metal2vulkan-runtime/src/tests/narrow_constants.rs b/crates/metal2vulkan-runtime/src/tests/narrow_constants.rs
+new file mode 100644
+index 0000000..9ff2159
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/narrow_constants.rs
+@@ -0,0 +1,147 @@
++//! Constants narrower than a word, or placed across two, at every distance from a word, read from a
++//! buffer bound at offsets that are multiples of 4 (`metal2vulkan`'s `memory::leaf`, known shifts):
++//! each value is the bytes at its place, whatever the bind offset.
++//!
++//! A device test: compiled only under the validation crate's GPU safety cfgs (`m2v_gpu`,
++//! `m2v_cpu_icd`), on the kind of device the cfg selects.
++
++use super::blit_holds::{device, Scratch, WAIT};
++use crate::{PipelineOptions, ResourceOptions, Size};
++
++/// Each read: its AIR type, its bytes, its alignment, and its offset in the buffer.
++const READS: &[(&str, usize, u32, usize)] = &[
++    ("i16", 2, 2, 0),
++    ("i16", 2, 2, 2),
++    ("i16", 2, 2, 4),
++    ("i16", 2, 2, 30),
++    ("i8", 1, 1, 5),
++    ("i8", 1, 1, 6),
++    ("i8", 1, 1, 7),
++    ("i8", 1, 1, 8),
++    ("i16", 2, 1, 9),
++    ("i16", 2, 1, 11),
++    ("<2 x i16>", 4, 2, 14),
++    ("<2 x i16>", 4, 2, 16),
++    ("<3 x i16>", 6, 2, 18),
++    ("<3 x i16>", 6, 2, 24),
++    ("<4 x i16>", 8, 2, 34),
++    ("<4 x i8>", 4, 1, 43),
++    ("i32", 4, 1, 49),
++    ("i32", 4, 2, 54),
++    ("<2 x i32>", 8, 1, 61),
++];
++
++/// The bytes read of the buffer, and the words each read's value takes in the output.
++const BYTES: usize = 72;
++const WORDS: usize = 2;
++
++/// The kernel of [`READS`] from buffer 0 in address space `space`, each value's bytes stored,
++/// zero-extended, at its words of buffer 1; and a read at an offset the thread's index moves.
++fn source(space: u32) -> String {
++    let mut body = String::new();
++    for (i, (ty, bytes, align, offset)) in READS.iter().enumerate() {
++        let bits = 8 * bytes;
++        body.push_str(&format!(
++            "  %p{i} = getelementptr inbounds i8, ptr addrspace({space}) %c, i64 {offset}\n"
++        ));
++        body.push_str(&format!(
++            "  %v{i} = load {ty}, ptr addrspace({space}) %p{i}, align {align}\n"
++        ));
++        let whole = format!("i{bits}");
++        if *ty == whole {
++            body.push_str(&format!("  %b{i} = add {whole} %v{i}, 0\n"));
++        } else {
++            body.push_str(&format!("  %b{i} = bitcast {ty} %v{i} to {whole}\n"));
++        }
++        let wide = match bits {
++            64 => format!("%b{i}"),
++            _ => {
++                body.push_str(&format!("  %w{i} = zext {whole} %b{i} to i64\n"));
++                format!("%w{i}")
++            }
++        };
++        body.push_str(&format!(
++            "  %o{i} = getelementptr inbounds i64, ptr addrspace(1) %out, i64 {i}\n  store i64 {wide}, ptr addrspace(1) %o{i}, align 8\n"
++        ));
++    }
++    let n = READS.len();
++    format!(
++        r#"; Owned synthetic kernel.
++source_filename = "narrow_constants.metal"
++
++define void @narrow(ptr addrspace({space}) noalias %c, ptr addrspace(1) noalias %out, i32 %gid) {{
++entry:
++{body}  %g = zext i32 %gid to i64
++  %d = add i64 %g, 5
++  %pd = getelementptr inbounds i16, ptr addrspace({space}) %c, i64 %d
++  %vd = load i16, ptr addrspace({space}) %pd, align 2
++  %wd = zext i16 %vd to i64
++  %od = getelementptr inbounds i64, ptr addrspace(1) %out, i64 {n}
++  store i64 %wd, ptr addrspace(1) %od, align 8
++  ret void
++}}
++
++!air.kernel = !{{!0}}
++!air.version = !{{!30}}
++!air.language_version = !{{!31}}
++!0 = !{{ptr @narrow, !1, !2}}
++!1 = !{{}}
++!2 = !{{!3, !4, !5}}
++!3 = !{{i32 0, !"air.buffer", !"air.buffer_size", i32 {BYTES}, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 {space}, !"air.arg_type_size", i32 {BYTES}, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"C", !"air.arg_name", !"c"}}
++!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"out"}}
++!5 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}}
++!30 = !{{i32 2, i32 8, i32 0}}
++!31 = !{{!"Metal", i32 4, i32 0, i32 0}}
++"#
++    )
++}
++
++/// Every read of [`READS`] through the constant and the device address space, at bind offsets that
++/// are multiples of 4 of every residue modulo 16 and past a uniform buffer's alignments.
++#[test]
++fn narrow_constants_read_their_bytes_at_every_word_aligned_bind_offset() {
++    let scratch = Scratch::new("narrow-constants");
++    let device = device(&scratch.0);
++    let queue = device.new_command_queue().unwrap();
++    let input = device.new_buffer(1024, ResourceOptions::shared()).unwrap();
++    let held: Vec<u8> = (0..1024u32).map(|i| (i * 167 + (i >> 8) * 31 + 13) as u8).collect();
++    // SAFETY: the buffer's own 1024 bytes, which no command reads yet.
++    unsafe { std::slice::from_raw_parts_mut(input.contents().unwrap().as_ptr(), 1024) }
++        .copy_from_slice(&held);
++    for space in [2, 1] {
++        let air = metal2vulkan_devtools::llvm_assemble_text(&source(space)).unwrap();
++        let library = metal2vulkan::library::Library::from_air(&air).unwrap();
++        let function = device
++            .new_library_with_compile_library(library)
++            .new_function_with_name("narrow")
++            .unwrap();
++        let state = device
++            .new_compute_pipeline_state_with_function(&function, &PipelineOptions::default())
++            .unwrap();
++        for bind in [0usize, 4, 8, 12, 16, 20, 60, 64, 252, 256, 260, 516] {
++            let size = 4 * WORDS * (READS.len() + 1);
++            let out = (device.new_buffer(size as u64, ResourceOptions::shared())).unwrap();
++            let command_buffer = queue.command_buffer().unwrap();
++            let mut encoder = command_buffer.compute_command_encoder().unwrap();
++            encoder.set_compute_pipeline_state(&state).unwrap();
++            encoder.set_buffer(Some(&input), bind as u64, 0).unwrap();
++            encoder.set_buffer(Some(&out), 0, 1).unwrap();
++            (encoder.dispatch_threads(Size::new(1, 1, 1), Size::new(1, 1, 1))).unwrap();
++            encoder.end_encoding().unwrap();
++            command_buffer.commit().unwrap();
++            command_buffer.wait_until_completed_for(WAIT).unwrap();
++            // SAFETY: the buffer's bytes, which the completed command buffer wrote.
++            let got = unsafe { std::slice::from_raw_parts(out.contents().unwrap().as_ptr(), size) };
++            let moved = ("i16", 2, 2, 10);
++            for (i, (ty, bytes, _, offset)) in READS.iter().chain([&moved]).enumerate() {
++                let mut want = [0; 8];
++                want[..*bytes].copy_from_slice(&held[bind + offset..bind + offset + bytes]);
++                assert_eq!(
++                    got[8 * i..8 * i + 8],
++                    want,
++                    "space {space}, bind offset {bind}: {ty} at {offset}"
++                );
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/work_counts.rs b/crates/metal2vulkan-runtime/src/work_counts.rs
+index 732b011..4e0b7ab 100644
+--- a/crates/metal2vulkan-runtime/src/work_counts.rs
++++ b/crates/metal2vulkan-runtime/src/work_counts.rs
+@@ -1021,11 +1021,15 @@ pub(crate) enum AttachedLevels {
+     /// texture's own image through a view of the levels from its first up to the highest it
+     /// reads, in place of its copy.
+     Past,
++    /// The shader works out the level it reads and names none that an attachment renders, and the
++    /// slot binds the texture's own image through a view of every level, in place of its copy
++    /// (`render/attached_levels.rs`, **Besides**).
++    Besides,
+ }
+ 
+ impl AttachedLevels {
+     /// How many there are.
+-    pub(crate) const COUNT: usize = 8;
++    pub(crate) const COUNT: usize = 9;
+ }
+ 
+ /// Why a render encoder's kept draw carried into its command buffer's next render encoder
+@@ -11906,7 +11910,7 @@ pub struct WorkCounts {
+     /// The slots of draws that take every step (not a draw again or rebound,
+     /// `render/draw_again.rs`) that sample a texture a color attachment of their render pass
+     /// instance renders at a level and layer the slot's view presents, and so read its copy
+-    /// (`texture/attached_reads.rs`): one per such slot of each draw. The eight counts after it
++    /// (`texture/attached_reads.rs`): one per such slot of each draw. The nine counts after it
+     /// split them by how the levels the slot's reads reach (`StageModule::level_reads`, through
+     /// the samplers the draw binds) meet the attached levels, counted from the view's first, and
+     /// whether the slot then reads the texture's own levels before the lowest attached one, or
+@@ -11949,6 +11953,11 @@ pub struct WorkCounts {
+     /// copy's texels, as nothing the instance does writes them. The view holds the attached levels
+     /// too, unread, in `GENERAL` as the instance holds them.
+     pub attached_read_slots_past: u64,
++    /// Those whose shader works out the level it reads and names none an attachment renders, each
++    /// bound through a view of the texture's own image of every level, in place of the copy, on a
++    /// device where the runtime takes such a shader not to read the attached level
++    /// (`render/attached_levels.rs`, **Besides**).
++    pub attached_read_slots_besides: u64,
+     /// Textures that took two faces, two images that take turns as the texture's own, at their
+     /// first attached read (`texture/faces.rs`): a texture of one level, slice and sample the
+     /// runtime made `Private` and tracked, in no heap and over no buffer, with no view. The second
+@@ -13151,6 +13160,7 @@ impl Device {
+             attached_read_slots_written: attached(AttachedLevels::Written),
+             attached_read_slots_narrowed: attached(AttachedLevels::Narrowed),
+             attached_read_slots_past: attached(AttachedLevels::Past),
++            attached_read_slots_besides: attached(AttachedLevels::Besides),
+             texture_faces_made: counters.texture_faces_made.load(Ordering::Relaxed),
+             attached_read_swaps: counters.attached_read_swaps.load(Ordering::Relaxed),
+             attached_read_swap_reads: counters.attached_read_swap_reads.load(Ordering::Relaxed),

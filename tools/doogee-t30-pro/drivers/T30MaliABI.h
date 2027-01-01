@@ -12,6 +12,7 @@
  *   BoCpuMap     DRM_IOCTL_PANFROST_MMAP_BO: a token for IOConnectMapMemory64 (memory type = token); CPU mappings are write-combined
  *   Submit       DRM_IOCTL_PANFROST_SUBMIT: one job chain; slot 0 when requirements has T30MaliSubmitFragment, else slot 1; the
  *                listed BOs are kept alive until the chain is done; waits replace in_syncs, the returned fence replaces out_sync
+ *                The chains of a slot start in the order of their submission (PanVK relies on it for slot 1).
  *   WaitFence    drmSyncobjWait on that out_sync;   WaitBo  DRM_IOCTL_PANFROST_WAIT_BO
  *   BoImport     no panfrost call: wires [address, address + bytes) of the CALLING task and maps it as a BO (what a dma-buf import is
  *                there), for VK_EXT_external_memory_host. The pages keep the task's own cacheable mapping and this GPU does not snoop
@@ -36,6 +37,7 @@ enum {
     T30MaliMethodBoSync = 10,
     T30MaliMethodCount = 11,
     T30MaliFeatureImport = 1,
+    T30MaliFeaturePassFailed = 2,       /* Submit knows T30MaliSubmitPassFailed */
     T30MaliSyncClean = 1,
     T30MaliSyncCleanInvalidate = 2,
     T30MaliMaxSyncRanges = 128,         /* the whole call stays inline (4 KiB) */
@@ -43,7 +45,9 @@ enum {
     T30MaliMaxWaitFences = 8,
     T30MaliBoNoExec = 1,                /* PANFROST_BO_NOEXEC */
     T30MaliBoHeap = 2,                  /* PANFROST_BO_HEAP; memory comes in 2 MiB chunks when the GPU touches it; no CPU mapping */
-    T30MaliSubmitFragment = 1           /* PANFROST_JD_REQ_FS */
+    T30MaliSubmitFragment = 1,          /* PANFROST_JD_REQ_FS */
+    T30MaliSubmitPassFailed = 2         /* a listed wait whose chain has failed by this call counts as done; without it, or when it
+                                         * fails later, the new chain fails too */
 };
 struct T30MaliAbiParams {
     uint32_t abi_version;

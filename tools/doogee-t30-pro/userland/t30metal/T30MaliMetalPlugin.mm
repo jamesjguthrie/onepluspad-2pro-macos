@@ -15,6 +15,7 @@
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <stdio.h>
+#include <os/lock.h>
 #include <os/log.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -23,6 +24,8 @@
 #include "MetalCacheDir.h"
 #include "NativeBridgeMetalFrontend.h"
 #include "bridge/NativeMetalObjects.h"
+#include "T30Pace.h"
+#include "T30PageSize.h"
 
 @interface IOGPUMetalDevice : NSObject
 @end
@@ -351,6 +354,13 @@ static id deviceForPort(io_service_t port)
         if (!getenv("MESA_SHADER_CACHE_DIR")) {
             char cache[64];
             snprintf(cache, sizeof cache, "/private/var/tmp/t30-mesa-cache-%u", (unsigned)getuid());
+            // Where a sandbox refuses that folder (Safari's graphics process), the user cache directory: without one, each new process
+            // would compile all its shaders again.
+            char own[512] = {};
+            if (((mkdir(cache, 0700) && errno != EEXIST) || access(cache, W_OK)) && confstr(_CS_DARWIN_USER_CACHE_DIR, own, sizeof own - 16)) {
+                strlcat(own, "t30-mesa-cache", sizeof own);
+                if (!mkdir(own, 0700) || errno == EEXIST) setenv("MESA_SHADER_CACHE_DIR", own, 0);
+            }
             setenv("MESA_SHADER_CACHE_DIR", cache, 0);
         }
         // Bring-up check (metal2: PanVK found no GPU inside WindowServer, none outside it): the steps t30drm takes, logged.
@@ -490,7 +500,7 @@ static void setTripleBuffer(bool on) {
 // QuartzCore's IOMFBServer::next_wakeup_time puts on the refresh grid (the last VBL plus a frame): an update that took 13 ms is
 // followed by one at 16.7 ms. This answers the earlier of that and max(now, the last update's start + a refresh), the start being the
 // last -beginExternalUpdate:usingSoftwareRenderer:; DroidVMDisplay shows a swap when it comes, not at a VBL. Without an update in the
-// last second the grid's answer stands. The refresh is droidvm-display-hz's (60 by default: the T30's panel). A heavy window drag went from 60 frames
+// last second the grid's answer stands. The refresh is the panel's own (panelRefresh). A heavy window drag went from 60 frames
 // a second (updates 16.6 ms apart, kc283) to 96 (10.4 ms, kc282), its input to GPU end from 18.7 to 14.7 ms (medians).
 static std::atomic<uint64_t> gUpdateBegan{0},gLastAsk{0};
 static double hostSeconds(uint64_t t) {
@@ -501,19 +511,61 @@ static uint64_t hostTicks(double seconds) {
  static mach_timebase_info_data_t base;if(!base.denom)mach_timebase_info(&base);
  return (uint64_t)(seconds*1e9*base.denom/base.numer);
 }
-static std::atomic<bool> gFreeWakeup{false};
-static void setFreeWakeup(bool on) {
- // The two methods are replaced at the first "on" and stay; off, they answer as QuartzCore's own.
- static bool installed;
- if(installed || !on) {
-  gFreeWakeup.store(on && installed,std::memory_order_relaxed);
-  fprintf(stderr,"T30MaliMetal: free wakeup %s\n",on?"on":"off");
+// The panel's true refresh, which the display driver reads from the same place (the T30's panel runs at 58.70 Hz, not 60); 1/60 without it.
+static double panelRefresh() {
+ double period=1.0/60;
+ io_registry_entry_t node=IORegistryEntryFromPath(kIOMainPortDefault,kIODeviceTreePlane ":/arm-io/gop-display");
+ if(!node)return period;
+ CFTypeRef value=IORegistryEntryCreateCFProperty(node,CFSTR("refresh-period-ns"),kCFAllocatorDefault,0);
+ if(value && CFGetTypeID(value)==CFDataGetTypeID() && CFDataGetLength((CFDataRef)value)>=4) {
+  uint32_t ns=0;memcpy(&ns,CFDataGetBytePtr((CFDataRef)value),4);
+  if(ns>=4000000 && ns<=34000000)period=ns/1e9;
+ }
+ if(value)CFRelease(value);
+ IOObjectRelease(node);
+ return period;
+}
+// The pace word "steady": starts keep to slots one refresh apart (T30Pace.h). "wakeup" counts from the last start, so each late timer is added to the
+// next; its 3 ms below also came to be too short (a window drag prepares for 3.5 ms), and content that came after the due time waited for 1.25 frames,
+// because SkyLight's scheduler sets its timer to the same answer that a pass only compares. -canUpdateWithFlags: and -vblDelta, which SkyLight calls before
+// some of its asks, tell the rule what an ask is for.
+enum { StartOnGrid, StartFree, StartSteady };
+static T30Pace gPace;
+static os_unfair_lock gPaceLock=OS_UNFAIR_LOCK_INIT;
+// The panel's own refresh, in host time, from the display driver (machdep.t30_refresh: the last one and the measured length); a driver without it: false,
+// and the slots lie on QuartzCore's grid, which slides through the panel's refresh by about 1 ms a minute.
+static bool panelClock(double refresh,double &at,double &length) {
+ static const struct Name { int id[8];size_t count=8;Name() {if(sysctlnametomib("machdep.t30_refresh",id,&count))count=0;} } name;
+ uint64_t value[2]={};size_t size=sizeof(value);
+ if(!name.count || sysctl(const_cast<int *>(name.id),(u_int)name.count,value,&size,nullptr,0) || size!=sizeof(value) || !value[0])return false;
+ at=hostSeconds(value[0]);length=hostSeconds(value[1]);
+ if(fabs(length-refresh)>refresh*0.01)length=refresh;      // not measured yet
+ return true;
+}
+static bool takeRefresh(double refresh) {      // under gPaceLock
+ double at=0,length=refresh;const bool known=panelClock(refresh,at,length);
+ if(known)gPace.refresh(at,length);else gPace.noRefresh(refresh);
+ return known;
+}
+static std::atomic<int> gStartRule{StartOnGrid};
+static void setStartRule(int rule,double phase) {
+ // The methods are replaced at the first rule and stay; without one they answer as QuartzCore's own.
+ static bool installed,canAsk;
+ os_unfair_lock_lock(&gPaceLock);
+ gPace.phase=phase;
+ os_unfair_lock_unlock(&gPaceLock);
+ if(installed || rule==StartOnGrid) {
+  if(rule==StartSteady && !canAsk)rule=StartOnGrid;
+  gStartRule.store(rule,std::memory_order_relaxed);
+  fprintf(stderr,"T30MaliMetal: updates start %s (%.1f ms)\n",rule==StartSteady?"in steady slots":rule==StartFree?"freely":"on the grid",phase*1e3);
   return;
  }
- static const double refresh=1.0/60;
+ static const double refresh=panelRefresh();
  Class display=objc_getClass("CAWindowServerDisplay");
- static SEL wakeSel=sel_registerName("nextWakeupTime"),beginSel=sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
- Method wake=display?class_getInstanceMethod(display,wakeSel):nullptr,begin=display?class_getInstanceMethod(display,beginSel):nullptr;
+ static SEL wakeSel=sel_registerName("nextWakeupTime"),beginSel=sel_registerName("beginExternalUpdate:usingSoftwareRenderer:"),
+  canSel=sel_registerName("canUpdateWithFlags:"),deltaSel=sel_registerName("vblDelta");
+ Method wake=display?class_getInstanceMethod(display,wakeSel):nullptr,begin=display?class_getInstanceMethod(display,beginSel):nullptr,
+  can=display?class_getInstanceMethod(display,canSel):nullptr,delta=display?class_getInstanceMethod(display,deltaSel):nullptr;
  if(!wake || !begin || method_getTypeEncoding(wake)[0]!='d' || method_getNumberOfArguments(begin)!=4) {
   fprintf(stderr,"T30MaliMetal: free wakeup: CAWindowServerDisplay lacks %s\n",!wake?"nextWakeupTime":"beginExternalUpdate:usingSoftwareRenderer:");
   return;
@@ -525,13 +577,33 @@ static void setFreeWakeup(bool on) {
   // this, kc290): updates a refresh apart from there are a refresh apart here too.
   const uint64_t now=mach_absolute_time(),asked=gLastAsk.load(std::memory_order_relaxed);
   gUpdateBegan.store(asked && now-asked<hostTicks(0.003)?asked:now,std::memory_order_relaxed);
+  if(gStartRule.load(std::memory_order_relaxed)==StartSteady) {
+   os_unfair_lock_lock(&gPaceLock);
+   const bool known=takeRefresh(refresh);
+   gPace.begin(hostSeconds(now));
+   static int told=-1;
+   if(told!=known) {
+    told=known;
+    fprintf(stderr,"T30MaliMetal: the slots lie on %s\n",known?"the panel's own refresh":"QuartzCore's grid (no machdep.t30_refresh)");
+   }
+   os_unfair_lock_unlock(&gPaceLock);
+  }
   return beginOriginal(self,beginSel,update,software);
  }));
  method_setImplementation(wake,imp_implementationWithBlock(^double(id self) {
   const double grid=wakeGrid(self,wakeSel);
+  const int rule=gStartRule.load(std::memory_order_relaxed);
+  if(rule==StartSteady) {
+   os_unfair_lock_lock(&gPaceLock);
+   const double now=hostSeconds(mach_absolute_time());
+   if(gPace.panel && now-gPace.tick>1)takeRefresh(refresh);      // after a rest: a clock carried on for minutes is off by milliseconds
+   const double answer=gPace.answer(grid,now);
+   os_unfair_lock_unlock(&gPaceLock);
+   return answer;
+  }
   gLastAsk.store(mach_absolute_time(),std::memory_order_relaxed);
   const uint64_t began=gUpdateBegan.load(std::memory_order_relaxed);
-  if(grid<=0 || !began || !gFreeWakeup.load(std::memory_order_relaxed))return grid;
+  if(grid<=0 || !began || rule!=StartFree)return grid;
   const double now=hostSeconds(mach_absolute_time()),start=hostSeconds(began);
   if(now-start>1.0)return grid;
   // SkyLight (WS::Updater::UpdateDisplays) adds its updater delay (0.5 ms) to the answer and updates at once only when the last update
@@ -544,25 +616,59 @@ static void setFreeWakeup(bool on) {
   if(now<due)return due<grid?due:grid;
   return now>ahead?now:ahead;
  }));
+ const char *type=can?method_getTypeEncoding(can):nullptr;
+ if(type && (type[0]=='B' || type[0]=='c') && method_getNumberOfArguments(can)==3 && delta && method_getTypeEncoding(delta)[0]=='Q') {
+  static auto deltaOriginal=reinterpret_cast<uint64_t(*)(id,SEL)>(method_getImplementation(delta));
+  method_setImplementation(delta,imp_implementationWithBlock(^uint64_t(id self) {
+   const uint64_t length=deltaOriginal(self,deltaSel);
+   if(gStartRule.load(std::memory_order_relaxed)==StartSteady) {
+    os_unfair_lock_lock(&gPaceLock);
+    gPace.timing=hostSeconds(mach_absolute_time());
+    os_unfair_lock_unlock(&gPaceLock);
+   }
+   return length;
+  }));
+  static auto canOriginal=reinterpret_cast<BOOL(*)(id,SEL,uint32_t)>(method_getImplementation(can));
+  method_setImplementation(can,imp_implementationWithBlock(^BOOL(id self,uint32_t flags) {
+   const BOOL yes=canOriginal(self,canSel,flags);
+   if(gStartRule.load(std::memory_order_relaxed)==StartSteady) {
+    os_unfair_lock_lock(&gPaceLock);
+    gPace.canUpdate(yes,hostSeconds(mach_absolute_time()));
+    os_unfair_lock_unlock(&gPaceLock);
+   }
+   return yes;
+  }));
+  canAsk=true;
+ } else fprintf(stderr,"T30MaliMetal: CAWindowServerDisplay lacks canUpdateWithFlags: or vblDelta, no steady slots\n");
  installed=true;
- gFreeWakeup.store(true,std::memory_order_relaxed);
- fprintf(stderr,"T30MaliMetal: free wakeup on (%.2f ms)\n",refresh*1e3);
+ fprintf(stderr,"T30MaliMetal: a refresh is %.2f ms\n",refresh*1e3);
+ setStartRule(rule,phase);
 }
 
-// Both switches in WindowServer: from the boot arguments, or, where the root-owned file /private/var/t30metal/pace exists, from it ("triple" and
-// "wakeup", each on when named). The file is read again at the notification org.t30.metal.pace (notifyutil -p), so they change while the desktop runs.
+// The switches in WindowServer: from the boot arguments, or, where the root-owned file /private/var/t30metal/pace exists, from it ("triple", and one of
+// "wakeup" and "steady", each on when named; "steady" goes before "wakeup"). "steady9" puts the slots 9 ms after the panel's refresh; without a number
+// they lie at 14 ms, just after a finger's move has been taken in (kern.t30_touch_pace 12 ms and up to 2.4 ms of work). The file is read again at the notification org.t30.metal.pace (notifyutil -p), so they change while the desktop runs.
 static void applyPace() {
  char text[1024]={};size_t size=sizeof(text)-1;
- static int triple=0,wakeup=0;
- bool wantTriple=false,wantWakeup=false;
+ static int triple=0,rule=StartOnGrid;
+ static double phase=0.014;
+ bool wantTriple=false;
+ int wantRule=StartOnGrid;
+ double wantPhase=0.014;
  if(FILE *file=fopen("/private/var/t30metal/pace","r")) {
   text[fread(text,1,size,file)]=0;fclose(file);
-  wantTriple=strstr(text,"triple");wantWakeup=strstr(text,"wakeup");
+  wantTriple=strstr(text,"triple");
+  if(strstr(text,"wakeup"))wantRule=StartFree;
+  if(const char *word=strstr(text,"steady")) {
+   wantRule=StartSteady;
+   if(word[6]>='0' && word[6]<='9')wantPhase=atof(word+6)/1e3;
+  }
  } else if(!sysctlbyname("kern.bootargs",text,&size,nullptr,0)) {
-  wantTriple=strstr(text,"ca-triple-buffer=1");wantWakeup=strstr(text,"ca-free-wakeup=1");
+  wantTriple=strstr(text,"ca-triple-buffer=1");
+  if(strstr(text,"ca-free-wakeup=1"))wantRule=StartFree;
  }
  if(wantTriple!=triple)setTripleBuffer(triple=wantTriple);
- if(wantWakeup!=wakeup)setFreeWakeup(wakeup=wantWakeup);
+ if(wantRule!=rule || wantPhase!=phase)setStartRule(rule=wantRule,phase=wantPhase);
 }
 __attribute__((constructor)) static void paceFromSettings() {
  if(strcmp(getprogname(),"WindowServer"))return;

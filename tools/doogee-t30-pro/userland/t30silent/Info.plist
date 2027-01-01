@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>T30Silent</string>
+<key>CFBundleIdentifier</key><string>local.t30.silent-output</string>
+<key>CFBundleName</key><string>T30Silent</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+<key>CFPlugInFactories</key><dict><key>7B0B6A8E-3D0F-4C63-9B52-5D2E4E1F3A30</key><string>T30Silent_Create</string></dict>
+<key>CFPlugInTypes</key><dict><key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key><array><string>7B0B6A8E-3D0F-4C63-9B52-5D2E4E1F3A30</string></array></dict>
+</dict></plist>

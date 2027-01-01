@@ -1,9 +1,10 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: BSD-2-Clause-Patent AND GPL-2.0-only
+// GPL-2.0-only: the I2C timing (acTiming, timing), a port of Linux's drivers/i2c/busses/i2c-mt65xx.c, Copyright (c) 2014 MediaTek Inc., Author: Xudong Chen. The rest: BSD-2-Clause-Patent.
 // The tablet's battery and charger. The primary charger is the MT6375 (USB-C port controller, charger, ADC) at address 0x34 on I2C bus 5
 // (device tree: i2c@11017000, mt6375@34, its chg node chg_name "primary_chg"); a second charger, an SC8989x at 0x6a on I2C bus 6, is
 // switched by GPIO 48 and only read here. The battery gauge proper is in the MT6366 PMIC (mt6358-gauge, behind the PMIC wrapper): read
 // with t30-battery-gauge (below) for the battery current both ways, a coulomb counter and the battery temperature; the charge itself is
-// still estimated from the battery voltage with the cell's own 25 C curve from Android's device tree (T30BatteryOcv.h).
+// counted by that gauge and slowly pulled to what the voltage says on the cell's own 25 C curve from Android's device tree (T30BatteryCharge.h).
 //   t30-battery=1   measure and report, change no charger setting: the chip ID, the charger's settings and state, the USB-C port's state,
 //                   ADC one-shot conversions (battery voltage and charge current, input voltage and current, system voltage, die
 //                   temperature); a T30BATT| line at start, on every change of state and every minute; the battery for macOS (below)
@@ -46,6 +47,8 @@
 //                        counter, the battery voltage and the battery temperature; macOS's battery then gets Amperage and Temperature
 //                        from here. The GPU driver's PMIC reads at its start go first (the wrapper has one software channel)
 //   t30-battery-fake=1   (QEMU, no such hardware) no registers: made-up readings (charging from 40 %), to test the macOS side
+//   t30-powerkey=N       the power button at the start: 0 (default) not read, 1 read and logged, 2 a short press asks for display sleep (= lock), a press in
+//                        the dark wakes. sysctl kern.t30_powerkey changes it at any time (keyRun below, T30PowerKey.h). Needs the gauge's start check
 // Register facts: the MT6375 drivers of a MT6789 Android kernel (OnePlusOSS android_kernel_oneplus_mt6789: mfd/mt6375.c for the
 // addressing, power/supply/mt6375-charger.c for fields and ranges, iio/adc/mt6375-adc.c for the ADC) and the bootloader's
 // (Gigaset-dev lk2 platform/mediatek/common/charger/mt6375_charger.c); TCPCI 2.0 for the port controller's CC_STATUS;
@@ -63,6 +66,9 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/thread_call.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -72,9 +78,13 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include "T30BatteryOcv.h"
+#include "T30BatteryCharge.h"
 #include "T30Rtc.h"
+#include "T30Pmic.h"
+#include "T30PowerKey.h"
+#include "DockSupply.h"
 #include <sys/sysctl.h>
+#include <sys/kauth.h>
 #include <kern/clock.h>
 extern "C" void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);      // osfmk/kern/clock.c; settimeofday uses it
 
@@ -148,7 +158,7 @@ bool timing(Timing &t, uint32_t parent, uint32_t speed)
 constexpr uint8_t kPmu = 0x34, kTcpc = 0x4e, kSc8989x = 0x6a;
 enum : uint16_t {
   DEV_INFO = 0x100, CHG_TOP1 = 0x120, CHG_TOP2 = 0x121, CHG_AICR = 0x122, CHG_MIVR = 0x123, CHG_VCHG = 0x125, CHG_ICHG = 0x126,
-  CHG_TMR = 0x127, CHG_EOC = 0x128, CHG_WDT = 0x12a, CHG_STAT = 0x134, BC12_STAT = 0x151, ADC_CFG1 = 0x1a4, ADC_CFG3 = 0x1a6,
+  CHG_TMR = 0x127, CHG_EOC = 0x128, CHG_WDT = 0x12a, CHG_STAT = 0x134, BC12_FUNC = 0x150, BC12_STAT = 0x151, ADC_CFG1 = 0x1a4, ADC_CFG3 = 0x1a6,
   ADC_CH1RPTH = 0x1aa, CHG_STAT0 = 0x1e0, CHG_STAT1 = 0x1e1, CHRDET_STAT = 0x1e4,
   TCPC_VID = 0x000, TCPC_ROLE = 0x01a, TCPC_CC = 0x01d, TCPC_POWER = 0x01e,
 };
@@ -171,24 +181,6 @@ struct Sample {
   uint32_t vbat = 0, ibat = 0, vbus = 0, ibus = 0, vsys = 0, aicr = 0, ichg = 0, cv = 0, mivr = 0;
   int32_t die = 0;
 };
-
-uint32_t socFromOcv(uint32_t ocvMv, uint32_t *rMilliOhm)      // percent, from the 25 C curve; also the cell resistance there
-{
-  using namespace t30battery;
-  const uint32_t v = ocvMv * 10, qmax = kOcv25[kOcvRows - 1].dod;
-  uint32_t dod;
-  if (v >= kOcv25[0].ocv) { dod = 0; *rMilliOhm = kOcv25[0].r / 10; }
-  else if (v <= kOcv25[kOcvRows - 1].ocv) { dod = qmax; *rMilliOhm = kOcv25[kOcvRows - 1].r / 10; }
-  else {
-    unsigned i = 1;
-    while (i < kOcvRows - 1 && kOcv25[i].ocv > v) i++;
-    const OcvRow &a = kOcv25[i - 1], &b = kOcv25[i];
-    const uint32_t span = a.ocv - b.ocv;
-    dod = span ? a.dod + static_cast<uint32_t>(uint64_t(b.dod - a.dod) * (a.ocv - v) / span) : b.dod;
-    *rMilliOhm = b.r / 10;
-  }
-  return (qmax - dod) * 100 / qmax;
-}
 
 // ---- MT6366 fuel gauge facts (mt6358-gauge.c, mt635x-auxadc.c; PMIC register addresses) ----
 enum : uint16_t {
@@ -328,15 +320,19 @@ OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 class T30Battery;
 void offerClock(T30Battery *);
 int clockSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
+int keySwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
+int keyWaitSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
+int keyStateSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
 class T30Battery : public IOService {
   OSDeclareDefaultStructors(T30Battery)
 public:
   bool start(IOService *provider) override;
+  IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) override;      // T30Pmic.h
 private:
   Area top, infra, wrap, gpio, i2c5, i2c6, pwrap;
   Area *bus = nullptr;
   uint8_t level = 0, gaugeLevel = 0;      // gaugeLevel: t30-battery-gauge, lowered to 1 (read only) when a check or a write fails
-  bool gaugeOk = false;
+  bool gaugeOk = false, gpuStarted = false;      // gpuStarted: T30Gpu's reads at its start, which take no lock, are over
   GaugeSample gauge;
   unsigned pmicErrors = 0, pmicWrites = 0, gaugeFailures = 0;
   int64_t lastHour = 0;
@@ -349,7 +345,7 @@ private:
   bool fake = false, cvWarned = false, ledOk = false;
   uint8_t ledShown = 0xff;      // 0 off, 1 red, 2 green
   AppleSmartBattery *battery = nullptr;
-  uint32_t socSmooth = 0;      // percent x 16
+  t30battery::Charge charge;
   Sample last;
   uint64_t lastLine = 0;
   unsigned writes = 0, i2cErrors = 0, tcpcMisses = 0;
@@ -377,17 +373,41 @@ private:
   bool pmicIdle();
   bool auxadc(unsigned channel, uint16_t out, unsigned bits, unsigned averages, uint16_t *raw);
   void gaugeStart();
+  void gaugeFirst();
   void clock(bool first);      // the power chip's real-time clock
   int setClock(int64_t seconds);
   bool clockWrite(uint16_t adr, uint16_t v);
   bool pmicPut(uint16_t adr, uint16_t v);
   friend int clockSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
-  IOLock *pmicLock = nullptr;      // the wrapper's one channel: this driver's loop and the clock command
+  IOLock *pmicLock = nullptr;      // the wrapper's one channel: this driver's loop, the clock command and the radio's driver (T30Pmic.h)
   uint32_t clockLevel = 0;         // t30-rtc: 0 only read and log, 1 macOS's clock starts from the chip, 2 also the command kern.t30_rtc
   uint16_t fakeClock[8] = { 5, 30, 11, 23, 0, 12, 58, 0 };      // t30-battery-fake: 2026-12-23 11:30:05
   int64_t chipSeconds = 0; uint64_t chipAt = 0;
   int64_t startSeconds = 0; uint64_t startAt = 0;      // the first reading, for startClock
   void startClock();
+  // the power button (T30PowerKey.h). keyLock guards all of these; it is never held together with pmicLock
+  friend int keySwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  friend int keyWaitSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  friend int keyStateSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *);
+  t30powerkey::Core key;
+  t30powerkey::Desk desk;      // the switch and the request for the helper
+  IOLock *keyLock = nullptr;
+  thread_call_t keyWaker = nullptr;      // asks macOS to wake the display, on a thread of its own: if macOS hangs there, the button is still read
+  void keyStart();
+  void keyRun();
+  // The keyboard case (DockSupply.h): readings and the BC1.2 bit for T30Usb, only while it asks. All of it on this driver's own thread, which alone uses the charger's bus
+  struct DockBus {
+    T30Battery &o;
+    int read(uint16_t reg, uint8_t *to, unsigned bytes) { return o.read(reg, to, bytes); }
+    int write(uint16_t reg, uint8_t v) { return o.write(reg, v); }
+    void wait(unsigned us) { if (us < 1000) IODelay(us); else IOSleep(us / 1000 + 1); }
+    uint64_t now() { return microseconds(); }
+    bool fake() { return o.fake; }
+    __attribute__((format(printf, 2, 3))) void note(const char *format, ...) { char line[120]; va_list list; va_start(list, format); vsnprintf(line, sizeof(line), format, list); va_end(list); ::note("%s", line); }
+  } dockBus = {*this};
+  t30usb::Charger<DockBus> dockCharger{dockBus};
+  t30usb::Desk dockDesk;
+  void dockRest(uint32_t ms, uint32_t percent, bool good);
   bool gaugeRead(GaugeSample &g);
   void gaugeLine(const char *why, const GaugeSample &g);
 };
@@ -441,6 +461,12 @@ bool T30Battery::adc(Adc channel, uint32_t *raw)      // mt6375_adc_read_channel
   return true;
 }
 
+// Instead of IOSleep(ms) between two rounds. The second charger is not read here: its bus, i2c6, is T30Audio's since the start
+void T30Battery::dockRest(uint32_t ms, uint32_t percent, bool good)
+{
+  for (const uint64_t until = microseconds() + ms * 1000ull; microseconds() < until; IOSleep(80)) dockCharger.serve(dockDesk, static_cast<uint8_t>(percent), good);      // with the 15 ms of a reading about every 100 ms
+}
+
 bool T30Battery::measure(Sample &s)
 {
   s = Sample();
@@ -483,16 +509,19 @@ void T30Battery::fakeSample(Sample &s, unsigned round)      // QEMU: charging fr
   s.vbat = 3800 + (round * 5 > 500 ? 500 : round * 5); s.ibat = 1000; s.vbus = 5000; s.ibus = 1200; s.vsys = s.vbat + 100; s.die = 35;
 }
 
-uint32_t T30Battery::estimate(const Sample &s)      // open-circuit voltage = terminal voltage less the charge current's drop in the cell
+uint32_t T30Battery::estimate(const Sample &s)      // T30BatteryCharge.h. After gaugeRead() in the same round
 {
-  uint32_t r = 0; socFromOcv(s.vbat, &r);
-  const uint32_t drop = s.charging ? s.ibat * r / 1000 : 0, ocv = s.vbat > drop ? s.vbat - drop : 0;
-  const uint32_t now = socFromOcv(ocv, &r) * 16;
-  socSmooth = socSmooth ? (socSmooth * 3 + now) / 4 : now;
+  t30battery::Reading r;
+  const bool live = gauge.ok && gaugeLevel >= 2;      // read only, the gauge's registers stand still at their last latched values: then the charger's readings count
+  r.gauge = live; r.at = microseconds();
+  // The gauge's own voltage reading belongs to its current; the charger's are for the time before the gauge runs, or without it. Its charge current is too low (about half, 1 Jan 2027).
+  if (live) { r.mv = int32_t(gauge.adcOk ? gauge.vbat : s.vbat); r.ua = gauge.ua; r.uah = gauge.uah; }
+  else { r.mv = int32_t(s.vbat); r.ua = s.charging ? int64_t(s.ibat) * 1000 : 0; }
   // Only a charge that ended at Android's own charge voltage for this battery (dtbo fragment 40: battery_cv 4400000 uV) is the
   // curve's 100 %; ended at the bootloader's 4350 mV the cell is at about 97 %, and the voltage estimate says so.
-  if (s.done && s.cv >= 4400) socSmooth = 100 * 16;
-  return (socSmooth + 8) / 16;
+  r.full = s.done && s.cv >= 4400;
+  charge.step(r);
+  return charge.percent();
 }
 
 void T30Battery::line(const char *why, const Sample &s, uint32_t percent)
@@ -714,6 +743,53 @@ bool T30Battery::pmicPut(uint16_t adr, uint16_t v)
   return pmicIdle();
 }
 
+// For T30Conn and T30Audio. gaugeOk: the wrapper is set up and the chip is an MT6366. gaugeLevel does not matter: other registers, other lists, and switching a supply OFF must always work.
+IOReturn T30Battery::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4)
+{
+  const bool asks = name && name->isEqualTo(kT30PmicRead), puts = name && name->isEqualTo(kT30PmicWrite);
+  // For T30Audio: one register of the codec, with its own list. No line in the log for each: a start of the speakers is over 200 of them. The waits between them
+  // are the caller's and lie outside the lock, so the gauge and the radio are held up by one register at a time.
+  const bool hears = name && name->isEqualTo(kT30PmicSoundRead), tunes = name && name->isEqualTo(kT30PmicSoundUpdate);
+  if (hears || tunes) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(p1), mask = tunes ? reinterpret_cast<uintptr_t>(p2) : 0, value = tunes ? reinterpret_cast<uintptr_t>(p3) : 0;
+    if (at > 0xffff || mask > 0xffff || value > 0xffff || (hears ? !p2 || !t30pmic::soundMayRead(uint32_t(at)) : !t30pmic::soundMayUpdate(uint32_t(at), uint32_t(mask), uint32_t(value)))) {
+      static uint32_t refused = 0;
+      if (__atomic_fetch_add(&refused, 1, __ATOMIC_RELAXED) < 8) note("PMIC: for the speakers: %s %#lx (mask %#lx, value %#lx) REFUSED", hears ? "read of" : "change of", at, mask, value);
+      return kIOReturnNotPermitted;
+    }
+    if (!pmicLock) return kIOReturnNotReady;
+    IOReturn done = kIOReturnNotReady;
+    IOLockLock(pmicLock);
+    if (gaugeOk && gpuStarted) {
+      const int32_t is = tunes && t30pmic::soundWritesPlain(uint32_t(at), uint32_t(mask)) ? 0 : pmicRead(uint16_t(at));
+      if (hears) *static_cast<int32_t *>(p2) = is;
+      if (is < 0) done = kIOReturnTimeout;      // nothing is written: -1 would switch on every bit outside the mask
+      else if (hears) done = kIOReturnSuccess;
+      else done = pmicPut(uint16_t(at), uint16_t((uint32_t(is) & ~uint32_t(mask)) | uint32_t(value))) ? kIOReturnSuccess : kIOReturnTimeout;
+    }
+    IOLockUnlock(pmicLock);
+    return done;
+  }
+  if (name && name->isEqualTo(kT30DockDesk) && p1) { *static_cast<t30usb::Desk **>(p1) = &dockDesk; return kIOReturnSuccess; }
+  if (!asks && !puts) return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+  const uintptr_t a = reinterpret_cast<uintptr_t>(p1), v = reinterpret_cast<uintptr_t>(p2);
+  if (a > 0xffff || !t30pmic::radioMayRead(uint32_t(a)) || (asks && !p2) || (puts && v > 0xffff)) { note("PMIC: for the radio: %s %#lx REFUSED", puts ? "write to" : "read of", a); return kIOReturnNotPermitted; }
+  if (!pmicLock) return kIOReturnNotReady;
+  IOReturn r = kIOReturnNotReady;
+  IOLockLock(pmicLock);
+  if (gaugeOk && gpuStarted) {
+    if (asks) {
+      const int32_t is = pmicRead(uint16_t(a));
+      *static_cast<int32_t *>(p2) = is;
+      r = is < 0 ? kIOReturnTimeout : kIOReturnSuccess;
+    } else if (!t30pmic::radioMayWrite(uint32_t(a), uint32_t(v), a == 0x1e28 ? pmicRead(uint16_t(a)) : 0)) r = kIOReturnNotPermitted;
+    else r = pmicPut(uint16_t(a), uint16_t(v)) ? kIOReturnSuccess : kIOReturnTimeout;
+  }
+  IOLockUnlock(pmicLock);
+  if (puts) note("PMIC: for the radio: %#lx to %#lx: %s", v, a, r == kIOReturnSuccess ? "written" : r == kIOReturnNotPermitted ? "REFUSED" : r == kIOReturnNotReady ? "not ready" : "FAILED");
+  return r;
+}
+
 bool T30Battery::auxadc(unsigned channel, uint16_t out, unsigned bits, unsigned averages, uint16_t *raw)      // get_auxadc_out (mt635x-auxadc.c)
 {
   if (!pmicWrite(AUX_RQST0, uint16_t(1u << channel))) return false;
@@ -784,11 +860,11 @@ const char *milli(char *b, size_t n, int64_t micro)      // micro units as "+123
 void T30Battery::gaugeLine(const char *why, const GaugeSample &g)
 {
   char i[16], a[16], q[20], t[12];
-  const int32_t at = g.temp < 0 ? -g.temp : g.temp;
+  const int32_t at = g.temp < 0 ? -g.temp : g.temp; const uint32_t v = uint32_t(charge.byVoltage * 1000 / t30battery::kFullUah);
   if (g.tempOk) snprintf(t, sizeof(t), "%s%d.%d", g.temp < 0 ? "-" : "", at / 10, at % 10); else snprintf(t, sizeof(t), "?");
-  note("T30GAUGE| %s: current %s mA, average %s mA%s, counter %s mAh; battery %u mV, NTC %u of %u mV = %s C; raw CUR %#x CAR %#x IAVG %#x:%04x "
+  note("T30GAUGE| %s: current %s mA, average %s mA%s, counter %s mAh; charge %u.%u %%, by voltage %u.%u %%; battery %u mV, NTC %u of %u mV = %s C; raw CUR %#x CAR %#x IAVG %#x:%04x "
        "ADC %#x %#x %#x", why, milli(i, sizeof(i), g.ua), milli(a, sizeof(a), g.avgUa), g.avgValid ? "" : " (not valid)", milli(q, sizeof(q), g.uah),
-       g.vbat, g.ntc, g.vbif, t, g.cur, g.car, g.iavgHi, g.iavgLo, g.rawVbat, g.rawNtc, g.rawVbif);
+       charge.tenths() / 10, charge.tenths() % 10, v / 10, v % 10, g.vbat, g.ntc, g.vbif, t, g.cur, g.car, g.iavgHi, g.iavgLo, g.rawVbat, g.rawNtc, g.rawVbif);
 }
 
 // kern.t30_rtc (root only, with t30-rtc=2): the power chip's time in seconds since 1970, UTC; writing it sets the chip, not macOS's clock.
@@ -824,10 +900,19 @@ void T30Battery::gaugeStart()
   if (!gaugeLevel) return;
   if (OSDictionary *m = IOService::serviceMatching("T30Gpu")) {      // T30Gpu reads the PMIC at its start, on the same software channel
     IOService *gpu = IOService::waitForMatchingService(m, 60000000000ull);
+    gpuStarted = gpu != nullptr;
     note("GAUGE: %s", gpu ? "T30Gpu has started (its PMIC reads are done)" : "no T30Gpu after 60 s: going on");
     OSSafeReleaseNULL(gpu);
     m->release();
   }
+  IOLockLock(pmicLock);
+  gaugeFirst();
+  IOLockUnlock(pmicLock);
+  keyStart();
+}
+
+void T30Battery::gaugeFirst()      // with pmicLock held
+{
   const uint32_t st = pwrap.read(0x8a8);
   if (!(st & 0x8000)) { note("GAUGE: PMIC wrapper not set up by the bootloader (0x8A8 %#x): no gauge", st); gaugeLevel = 0; return; }
   const int32_t sw = pmicRead(PMIC_SWCID), hw = pmicRead(PMIC_HWCID), con0 = pmicRead(FG_CON0), con1 = pmicRead(FG_CON1), rst = pmicRead(FG_RST_CON0),
@@ -911,6 +996,150 @@ void T30Battery::startClock()
        int64_t(now), up / 1000000, up / 1000 % 1000, startAt / 1000000, startAt / 1000 % 1000);
 }
 
+// ---- the power button ----
+// Only READ in the power chip: 0x28 (its debounced level), and once at the start the button's other registers for the log. 0x14c (the forced restart after a long hold) is
+// never written; no write goes to the chip from here at all. (As with every read, the wrapper in front of the chip gets a command and a clear.)
+// This asks for DISPLAY sleep only, never for system sleep. The kernel has no call for display sleep, so a helper does it (userland/t30powerkey): it sits in
+// kern.t30_powerkey_wait and runs `pmset displaysleepnow`. Without the helper a short press does nothing. Waking needs no helper.
+T30Battery *keyOwner;
+int keySwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  T30Battery *b = keyOwner;
+  int v = int(__atomic_load_n(&b->desk.mode, __ATOMIC_RELAXED));
+  const int error = sysctl_handle_int(oidp, &v, 0, req);
+  if (error || !req->newptr) return error;
+  if (v < 0 || v > 3) return EINVAL;
+  IOLockLock(b->keyLock);
+  const bool done = b->desk.set(v);
+  IOLockWakeup(b->keyLock, &b->desk.mode, false);
+  IOLockUnlock(b->keyLock);
+  note("POWERKEY: kern.t30_powerkey=%d%s", v, done ? "" : ": refused, it is off");
+  return done ? 0 : EAGAIN;
+}
+
+// Waits up to 60 s for something to do: 1 display sleep, 2 wake the display, 0 nothing came. For the helper alone, because an answer goes to one caller and coming back means
+// "my command has ended": root only, a second caller gets EBUSY, and CTLFLAG_MASKED keeps it out of `sysctl -a`, which would sit here.
+int keyWaitSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  T30Battery *b = keyOwner;
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  int what = 0, error = 0;
+  if (!req->oldptr) return SYSCTL_OUT(req, nullptr, sizeof(what));      // sysctl(8) asks for the size first
+  if (req->oldlen < sizeof(what)) return ENOMEM;
+  uint64_t until;
+  clock_interval_to_deadline(60, kSecondScale, &until);
+  IOLockLock(b->keyLock);
+  if (!b->desk.enter(microseconds() / 1000)) { IOLockUnlock(b->keyLock); return EBUSY; }
+  while (!(what = b->desk.take(microseconds() / 1000))) {
+    const int r = IOLockSleepDeadline(b->keyLock, &b->desk.ask, until, THREAD_ABORTSAFE);
+    if (r == THREAD_TIMED_OUT) break;
+    if (r != THREAD_AWAKENED) { error = EINTR; break; }
+  }
+  b->desk.leave();
+  IOLockUnlock(b->keyLock);
+  return error ? error : SYSCTL_OUT(req, &what, sizeof(what));
+}
+
+int keyStateSwitch(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  T30Battery *b = keyOwner;
+  char s[384];
+  IOLockLock(b->keyLock);
+  const t30powerkey::Desk &d = b->desk;
+  const t30powerkey::Core &k = b->key;      // counts read while the thread may change them: each is one word
+  snprintf(s, sizeof(s), "v1 mode=%u button=%s presses=%u sleep=%u wake=%u wake-again=%u long=%u ignored=%u relit=%u gaps=%u held-ms=%u helper=%u sleeping=%u taken=%u stale=%u cancelled=%u outages=%u errors=%u case=%u", d.mode,
+           !d.mode ? "off" : k.broken() ? "not-readable" : !k.ready() ? "not-ready" : k.down() ? "down" : "up", k.presses, k.sleeps, k.wakes, k.wakesAgain, k.longs, k.ignored, k.relit, k.gaps, k.heldMs,
+           unsigned(d.waiting), unsigned(d.sleeping(microseconds() / 1000)), d.taken, d.stale, d.cancelled, k.outages, b->pmicErrors, d.lent);
+  IOLockUnlock(b->keyLock);
+  return SYSCTL_OUT(req, s, strlen(s) + 1);
+}
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_powerkey, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, keySwitch, "I", "power button: 0 not read, 1 only logged, 2 display sleep and wake; 3 makes up one short press");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_powerkey_wait, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED, nullptr, 0, keyWaitSwitch, "I", "power button, for the helper: waits up to 60 s; 1 display sleep, 2 wake, 0 nothing");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_powerkey_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, keyStateSwitch, "A", "power button: state and counts since the start");
+
+void T30Battery::keyStart()      // after the gauge's check, or with the made-up battery
+{
+  if (keyOwner) return;
+  if (!fake && !(gaugeOk && gpuStarted)) { note("POWERKEY: not offered, the power chip was not checked"); return; }
+  if (!(keyLock = IOLockAlloc())) return;
+  keyWaker = thread_call_allocate_with_options([](thread_call_param_t me, thread_call_param_t) {
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(static_cast<T30Battery *>(me), "power button");      // powerd declares the user active and the display comes on
+  }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+  if (!keyWaker) return;
+  desk.mode = number("t30-powerkey", 0) > 2 ? 0 : number("t30-powerkey", 0);
+  keyOwner = this;
+  thread_t t;
+  retain();
+  if (kernel_thread_start([](void *me, wait_result_t) { static_cast<T30Battery *>(me)->keyRun(); }, this, &t) != KERN_SUCCESS) { release(); note("POWERKEY: no thread"); return; }
+  thread_deallocate(t);
+  sysctl_register_oid(&sysctl__kern_t30_powerkey); sysctl_register_oid(&sysctl__kern_t30_powerkey_wait); sysctl_register_oid(&sysctl__kern_t30_powerkey_state);
+}
+
+void T30Battery::keyRun()
+{
+  using namespace t30powerkey;
+  if (!fake) {
+    IOLockLock(pmicLock);
+    const int32_t now = pmicRead(kLevelRegister), restart = pmicRead(0x14c), enable = pmicRead(0x910), mask = pmicRead(0x916), latched = pmicRead(0x91c);
+    IOLockUnlock(pmicLock);
+    IOLockLock(keyLock); const uint32_t mode = desk.mode; IOLockUnlock(keyLock);
+    note("POWERKEY: level %#x (bit 1 clear = pressed), forced restart %#x (bit 9 = on), interrupts enabled %#x masked %#x latched %#x; mode %u", now, restart, enable, mask, latched, mode);
+  }
+  IOService *display = nullptr, *light = nullptr;
+  uint64_t lookAt = 0;
+  for (;;) {
+    IOLockLock(keyLock);
+    if (!desk.mode) { key.reset(); while (!desk.mode) IOLockSleep(keyLock, &desk.mode, THREAD_UNINT); desk.lend(__atomic_load_n(&dockDesk.powerKeys, __ATOMIC_ACQUIRE), false); }      // what the case's key did meanwhile is forgotten
+    const uint32_t mode = desk.mode;
+    IOLockUnlock(keyLock);
+
+    int32_t reg = int32_t(kPressedMask);
+    if (!fake) { IOLockLock(pmicLock); reg = pmicRead(kLevelRegister); IOLockUnlock(pmicLock); }
+    const uint64_t ms = microseconds() / 1000;
+    if ((!display || !light) && ms >= lookAt) {      // they come later than this driver, and then stay; an image without T30Light works as well
+      lookAt = ms + 1000;
+      const auto find = [](const char *name) { OSDictionary *m = IOService::serviceMatching(name); IOService *s = m ? IOService::copyMatchingService(m) : nullptr; OSSafeReleaseNULL(m); return s; };
+      if (!display) display = find("NativeGopDisplay");
+      if (!light) light = find("T30Light");
+    }
+    Display lit = Display::Unknown;
+    if (display) {
+      OSObject *p = display->copyProperty("sm8750-display-power");
+      if (OSBoolean *b = OSDynamicCast(OSBoolean, p)) lit = b->isTrue() ? Display::On : Display::Off;
+      OSSafeReleaseNULL(p);
+    }
+
+    IOLockLock(keyLock);
+    desk.lend(__atomic_load_n(&dockDesk.powerKeys, __ATOMIC_ACQUIRE), key.ready());      // the keyboard case's power key (DockSupply.h)
+    reg = desk.reading(reg, key.ready());
+    const Act act = key.sample(ms, t30powerkey::level(reg), lit, desk.sleeping(ms));
+    const bool wake = desk.after(act, ms, lit);
+    if (desk.ask) IOLockWakeup(keyLock, &desk.ask, true);
+    IOLockUnlock(keyLock);
+    if (wake) {      // no lock is held here. The panel first: that needs nothing of macOS, so it works even if macOS hangs (T30Light.h: press; it does nothing unless machdep.t30_light is 2)
+      if (light) light->callPlatformFunction("t30-light-press", false, nullptr, nullptr, nullptr, nullptr);
+      thread_call_enter(keyWaker);
+    }
+    const char *what = nullptr;
+    switch (key.said) {
+      case Said::Short: what = "short press: display sleep"; break;
+      case Said::Long: what = "long press: nothing"; break;
+      case Said::WakePress: what = lit == Display::Off ? "pressed in the dark: wake" : "pressed, display state not known: wake"; break;
+      case Said::Repeated: what = "pressed again too soon: nothing"; break;
+      case Said::DarkMeanwhile: what = "display went off meanwhile: nothing"; break;
+      case Said::LateSleep: what = "an older display sleep came after the wake press: lit again"; break;
+      case Said::Stuck: what = "reads as pressed for 30 s: read only four times a second until it is released"; break;
+      case Said::Failing: what = "20 readings failed in a row: read only every 2 s until the chip answers again"; break;
+      case Said::Working: what = "the chip answers again"; break;
+      default: break;
+    }
+    if (act == Act::WakeAgain && !what) what = "still dark after 1 s: the helper is asked to wake it";
+    const bool outage = key.said == Said::Failing || key.said == Said::Working;
+    if (what && (outage ? key.outages <= 20 || key.outages % 50 == 0 : key.presses <= 200 || key.presses % 50 == 0)) note("POWERKEY: %s%s (press %u, the last one that ended took %u ms)", mode < 2 ? "only logged: " : "", what, key.presses, key.heldMs);
+    IOSleep(key.pause());
+  }
+}
+
 void T30Battery::run()
 {
   const uint32_t period = number("t30-battery-ms", 10000) < 1000 ? 1000 : number("t30-battery-ms", 10000);
@@ -920,11 +1149,11 @@ void T30Battery::run()
     for (unsigned round = 0;; round++) {
       fakeSample(s, round);
       const uint32_t p = estimate(s);
-      if (!round) { line("start", s, p); note("BATTEST: PASSED (fake)"); ledSetUp(); clock(true); offerClock(this); if (clockLevel >= 2) { setClock(1800000000); clock(false); } }
+      if (!round) { line("start", s, p); note("BATTEST: PASSED (fake)"); ledSetUp(); clock(true); offerClock(this); if (clockLevel >= 2) { setClock(1800000000); clock(false); } keyStart(); }
       else if (microseconds() - lastLine > 60000000) line("minute", s, p);
       led(s);
       publish(s, p);
-      IOSleep(period);
+      dockRest(period, p, true);
     }
   }
   const uint32_t sel = top.read(0xb0), pseudo = infra.read(0x90), gate = wrap.read(0xe00);
@@ -939,6 +1168,9 @@ void T30Battery::run()
   note("MT6375 revision %u; port controller vendor %#x; TOP2 %#x, TMR %#x, EOC %#x, WDT %#x, STAT1 %#x, CHRDET %#x, ROLE %#x, POWER %#x, ADC_CFG1 %#x",
        id & 0xf, tv[1] << 8 | tv[0], byte(CHG_TOP2), byte(CHG_TMR), byte(CHG_EOC), byte(CHG_WDT), byte(CHG_STAT1), byte(CHRDET_STAT),
        byte(TCPC_ROLE), byte(TCPC_POWER), byte(ADC_CFG1));
+  // Only read and logged, never written: does the charger's own detection (F_BC12_EN, bit 7; Android's cust_set_bc12_en) still have a claim on D+/D-?
+  uint8_t detects = 0; unsigned detectsLines = 0; const int detectsRc = read(BC12_FUNC, &detects);
+  note("BC1.2: enable register 0x150 is %#x, detection %s, rc %d", detects, detectsRc ? "UNKNOWN" : detects >> 7 ? "ENABLED" : "off", detectsRc);
   const uint8_t cfg1 = byte(ADC_CFG1);
   if (!(cfg1 & 0x80)) { const int w = write(ADC_CFG1, cfg1 | 0x80); note("ADC was off: switched on (as Linux's mt6375_adc_reset), rc %d", w); }
   secondary();
@@ -957,7 +1189,7 @@ void T30Battery::run()
   last = s;
   gaugeStart();
   for (unsigned failures = 0;;) {
-    IOSleep(period);
+    dockRest(period, p, !failures);
     if (!measure(s)) {
       if (s.powerKnown) led(s);      // the power-ready bit was read: the LED need not wait for the rest
       if (++failures == 1 || failures % 60 == 0)
@@ -966,6 +1198,7 @@ void T30Battery::run()
       continue;
     }
     failures = 0;
+    if (uint8_t v = 0; !read(BC12_FUNC, &v) && v != detects) { if (detectsLines++ < 100) note("BC1.2: enable register 0x150 %#x -> %#x, detection %s", detects, v, v >> 7 ? "ENABLED" : "off"); detects = v; }
     IOLockLock(pmicLock);
     if (gaugeOk) clock(false);
     const bool gaugeRight = !gaugeOk || gaugeRead(gauge);

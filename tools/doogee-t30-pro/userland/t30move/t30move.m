@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 // t30move [SECONDS=10] [WIDTH=1000] [HEIGHT=700]   moves a window of its own in a circle, one step per tick of the display, then ends:
 // the same picture every time, to compare how many frames a second the desktop shows. Prints the ticks it got. Touches no other window.
-// t30move at DWELL X,Y[,W,H] ...   stays DWELL seconds near each place (top left corner in points, as t30wins shows it), swinging by 6 points, and prints
+// t30move at DWELL X,Y[,W,H] ...   stays DWELL seconds near each place (top left corner in points, as t30wins shows it), swinging by T30_SWING=RADIUS,SPEED (points, radians a second; 20,6), and prints
 // the machine time of each stay: what a frame costs depends on what the window covers (work with the display driver's timeline).
+// A window sits on whole points: with the 6,9 of before 2026-12-28 it stood still in 8.6 % of the refreshes, so no more than 53.7 pictures a second could be shown.
 // t30move ptr X,Y   puts the mouse pointer there and prints where it was, where it is, and the part of the screen the Dock and the menu bar leave free.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <mach/mach_time.h>
 @interface Mover : NSObject
 @property NSWindow *window; @property double seconds, start; @property long ticks; @property NSPoint middle; @property double rx, ry;
-@property double dwell; @property NSArray<NSValue *> *places; @property NSInteger at; @property uint64_t since;
+@property double dwell, radius, speed; @property long still; @property NSPoint last; @property NSArray<NSValue *> *places; @property NSInteger at; @property uint64_t since;
 @end
 @implementation Mover
 - (void)tick:(CADisplayLink *)link
@@ -22,11 +23,14 @@
         const NSInteger n = (NSInteger)(t / self.dwell);
         if (n != self.at || self.ticks == 1) {
             if (self.ticks > 1) { const NSRect p = self.places[self.at].rectValue; printf("t30move: at %.0f,%.0f,%.0f,%.0f from %llu to %llu\n", p.origin.x, p.origin.y, p.size.width, p.size.height, self.since, mach_absolute_time()); fflush(stdout); }
-            if (n >= (NSInteger)self.places.count) exit(0);
+            if (n >= (NSInteger)self.places.count) { printf("t30move: %ld ticks in %.2f s, %.1f a second, %ld without a move\n", self.ticks, t, self.ticks / t, self.still); exit(0); }
             self.at = n; self.since = mach_absolute_time();
         }
         const NSRect p = self.places[n].rectValue; const double top = NSMaxY(NSScreen.mainScreen.frame);
-        [self.window setFrame:NSMakeRect(p.origin.x + 6 * cos(t * 9), top - p.origin.y - p.size.height + 6 * sin(t * 9), p.size.width, p.size.height) display:NO];
+        const NSRect f = NSMakeRect(p.origin.x + self.radius * cos(t * self.speed), top - p.origin.y - p.size.height + self.radius * sin(t * self.speed), p.size.width, p.size.height);
+        if (NSEqualSizes(self.window.frame.size, f.size)) [self.window setFrameOrigin:f.origin]; else [self.window setFrame:f display:NO];
+        if (NSEqualPoints(self.window.frame.origin, self.last)) self.still++;
+        self.last = self.window.frame.origin;
         return;
     }
     [self.window setFrameOrigin:NSMakePoint(self.middle.x + self.rx * cos(t * 2.5), self.middle.y + self.ry * sin(t * 2.5))];
@@ -72,6 +76,7 @@ int main(int argc, char **argv)
         if (still) {
             NSMutableArray *a = [NSMutableArray array];
             for (int i = 3; i < argc; i++) { double x = 0, y = 0, pw = W, ph = H; if (sscanf(argv[i], "%lf,%lf,%lf,%lf", &x, &y, &pw, &ph) < 2) { fprintf(stderr, "t30move: X,Y[,W,H] wanted\n"); return 2; } [a addObject:[NSValue valueWithRect:NSMakeRect(x, y, pw, ph)]]; }
+            m.radius = 20; m.speed = 6; double sr, sw; const char *swing = getenv("T30_SWING"); if (swing && sscanf(swing, "%lf,%lf", &sr, &sw) == 2) { m.radius = MIN(MAX(sr, 1), 200); m.speed = MIN(MAX(sw, .5), 30); }
             m.places = a; m.dwell = MIN(MAX(atof(argv[2]), .5), 20);
         }
         [win orderFrontRegardless];

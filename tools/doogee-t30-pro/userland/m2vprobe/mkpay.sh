@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# mkpay.sh NAME [PANVK_STAGE]   the translator device probe as a boot payload (nas): build/m2vprobe/pay-NAME.tar (tar | xz, padded to
+# mkpay.sh NAME [PANVK_STAGE]   the translator device probe as a boot payload (build host): build/m2vprobe/pay-NAME.tar (tar | xz, padded to
 # 4 KiB, the boot image's RAM disk) + pay-NAME.tar.tc (build/ufs/full2.tc + the payload's CDHashes). The Data volume's org.t30.payload
 # job runs its run.sh. PanVK is the dylib of panvk/PANVK_STAGE (default stage-vk14: Mesa b8a5c4e8309, the tablet's checked build).
 # The probe runs against the version PanVK really reports (v9: Vulkan 1.0): no MESA_VK_VERSION_OVERRIDE, never a faked version.

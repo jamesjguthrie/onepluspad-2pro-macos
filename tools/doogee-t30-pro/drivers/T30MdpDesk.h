@@ -49,7 +49,8 @@ public:
     p.source += L::kWindow + n * L::kSlotBytes; p.opaque = true;
     unit.assumeSign();
     if (unit.tables() != mine()) unit.translate(mine(), memory.base() + L::kSpare);
-    bool good = unit.on(speed, true, false) && unit.turn(p, mostUs);
+    bool good = unit.on(speed, true, false, p.larger());
+    if (good && !unit.turn(p, mostUs)) { good = false; if (p.larger()) unit.giveUp(); }
     if (unit.faults(false)) good = false;
     return unit.off() && good;
   }

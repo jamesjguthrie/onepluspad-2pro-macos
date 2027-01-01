@@ -12,7 +12,8 @@
 //     thread is drawing, and the rules that close the race of 2026-11-11: by default a swap completes only once its own job is done
 //     (the family hands the surface the swap replaces back to WindowServer at the completion, and WindowServer draws its next frame
 //     into it at once; no read of it is left by then); with native-gop-display-defer=1 only a swap that takes a surface off the
-//     screen while the copy thread reads it waits. A refresh copy in the way stops at its next row.
+//     screen while the copy thread reads it waits. A refresh copy in the way stops at its next row. T30: native-gop-display-defer=3 is
+//     1 with a second waiting place, so that a frame WindowServer finishes early is shown after the one before, not instead of it.
 //   - The fence rule: a job is drawn only once the GPU retired the fence of its swap (never a frame still being drawn: the previous
 //     one stays on the panel); a frame whose fence did not retire (the GPU lost or not there) is retried on the next ticks.
 //   - The panel (copy thread): flipped or not, whether the boot framebuffer holds the composition, where the cursor was drawn; the
@@ -449,6 +450,12 @@ struct Job {
   Kind kind = kNone;
   bool refresh = false;   // a refresh copy (no swap waits for it)
   bool last = false;      // the countdown's last refresh (tick 30): it runs even after a fence-covered frame
+  bool frame = false;     // T30: it brings a picture not drawn yet (a refresh merged with a cursor change is a full job without one)
+  // T30: a swap handed over with kDeferTwoWaiting is in it. That swap may be complete long before, and the tick asleep (GopRefresh.h
+  // VsyncGate): left undrawn with no swap waiting, the job itself has to wake the work loop, or the old picture stays until the next
+  // swap. With 2 the swap waits; 0 and 1 stay as they were. A refresh never has it: it is the retry, and the two threads would wake
+  // each other until the fence passes.
+  bool wakes = false;
   bool fenced = false;    // wait for the GPU's fence first
   uint32_t fence = 0;
   bool flip = false;      // flip mode: a full job may be shown by the DPU itself
@@ -535,7 +542,11 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   if (older.kind > j.kind) j.kind = older.kind;
   j.refresh = older.refresh && newer.refresh;
   j.last = j.refresh && (older.last || newer.last);
-  if (!newer.fenced && older.fenced) {
+  j.frame = older.frame || newer.frame;
+  j.wakes = older.wakes || newer.wakes;
+  // The later of the two fences: two threads can hand swaps over at once, and a pointer's swap that noted its fence first may be queued
+  // behind the picture it is merged with. Its own fence is then the older one, and the picture would be read unfinished.
+  if (older.fenced && (!newer.fenced || int32_t(older.fence - newer.fence) > 0)) {
     j.fenced = true;
     j.fence = older.fence;
   }
@@ -545,14 +556,17 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   if (older.holdWatermark > j.holdWatermark) j.holdWatermark = older.holdWatermark;
   return j;
 }
-struct Slot {   // the copy thread's one waiting job (under the caller's lock)
+struct Slot {   // the copy thread's waiting jobs (under the caller's lock)
   bool busy = false;
-  Job job;
+  Job job;              // the newest: whatever is merged goes into this one
+  bool ahead = false;   // T30, kDeferTwoWaiting: front, an older frame, waits before it (only while busy)
+  Job front;
 };
 enum class Offer : uint8_t {Taken, Merged, Dropped};
 // A refresh never displaces a swap's job (that job draws a newer state anyway); anything else is merged into what waits. Merged: the
-// waiting job's references are the caller's to drop (*displaced); Dropped: the new job's.
-inline Offer offer(Slot &slot, const Job &job, Job *displaced)
+// waiting job's references are the caller's to drop (*displaced); Dropped: the new job's. two: a frame behind a waiting frame takes the
+// second place; only a third one is merged, into the second.
+inline Offer offer(Slot &slot, const Job &job, Job *displaced, bool two = false)
 {
   if (!slot.busy) {
     slot.busy = true;
@@ -560,6 +574,12 @@ inline Offer offer(Slot &slot, const Job &job, Job *displaced)
     return Offer::Taken;
   }
   if (job.refresh && !slot.job.refresh) return Offer::Dropped;
+  if (two && !slot.ahead && slot.job.frame && job.frame) {
+    slot.front = slot.job;
+    slot.ahead = true;
+    slot.job = job;
+    return Offer::Taken;
+  }
   *displaced = slot.job;
   slot.job = mergeJobs(slot.job, job);
   return Offer::Merged;
@@ -570,7 +590,7 @@ struct Busy {   // the job the copy thread is drawing (under the caller's lock)
   bool refresh = false;  // a refresh copy: it may stop at the next row (abortBusy)
 };
 // Whether completing the swap now would hand a surface back to WindowServer that the copy thread is reading.
-inline bool readsReleased(const Busy &busy, const LayerChange &change)
+template <typename Reader> inline bool readsReleased(const Reader &busy, const LayerChange &change)   // Busy, or a waiting Job
 {
   if (!busy.serial) return false;
   for (unsigned i = 0; i < kLayers; i++)
@@ -582,6 +602,7 @@ enum DeferMode : uint32_t {
   kDeferNever = 0,    // at once (before 2026-11-12): the copy thread may still read a surface WindowServer is drawing again
   kDeferWhenRead = 1, // at once, unless the copy thread is reading a surface the swap takes off the screen: then once that read is done
   kDeferAlways = 2,   // (default) once the swap's own job is done (flip mode: the replaced surface is free once the new one latched)
+  kDeferTwoWaiting = 3,   // T30: as 1, but the read may still be waiting: two frames wait in order, none displaces the one before it
 };
 struct Admission {
   bool hadJob = false;
@@ -593,17 +614,20 @@ struct Admission {
 };
 // A swap's job into the slot and its completion rule in one step under the caller's lock, so the copy thread cannot take a waiting
 // job (that may read a surface this swap releases) between the check and the offer: the offer merges it into this swap's job, whose
-// snapshot holds only the surfaces on screen after the swap.
+// snapshot holds only the surfaces on screen after the swap. A frame waiting ahead of it is not merged, so it counts like the busy one;
+// in every mode, because defer may have changed since that frame came.
 inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const LayerChange &change, uint32_t defer)
 {
   Admission a;
   if (job.kind != Job::kNone) {
     a.hadJob = true;
-    a.offer = offer(slot, job, &a.displaced);
+    a.offer = offer(slot, job, &a.displaced, defer == kDeferTwoWaiting);
+    slot.job.wakes |= defer == kDeferTwoWaiting;   // a swap's job is never dropped: it is, or is in, the newest one
   }
   if (defer == kDeferNever) return a;
   if (defer == kDeferAlways && a.hadJob) a.waitSerial = job.serial;
   if (readsReleased(busy, change) && busy.serial > a.waitSerial) a.waitSerial = busy.serial;
+  if (slot.ahead && readsReleased(slot.front, change) && slot.front.serial > a.waitSerial) a.waitSerial = slot.front.serial;
   a.abortBusy = busy.refresh && a.waitSerial && a.waitSerial >= busy.serial;
   return a;
 }
@@ -636,13 +660,21 @@ struct InFlight {
     return true;
   }
 };
-// The copy thread takes the waiting job (under the lock) and is busy with it until finishJob.
-inline bool takeJob(Slot &slot, Busy &busy, Job *job)
+// The waiting jobs one by one, the oldest first (under the lock).
+inline bool popJob(Slot &slot, Job *job)
 {
   if (!slot.busy) return false;
-  *job = slot.job;
-  slot.busy = false;
-  slot.job = Job();
+  bool &place = slot.ahead ? slot.ahead : slot.busy;
+  Job &from = slot.ahead ? slot.front : slot.job;
+  *job = from;
+  place = false;
+  from = Job();
+  return true;
+}
+// The copy thread takes the oldest waiting job (under the lock) and is busy with it until finishJob.
+inline bool takeJob(Slot &slot, Busy &busy, Job *job)
+{
+  if (!popJob(slot, job)) return false;
   busy.serial = job->serial;
   busy.base = job->base;
   busy.overlay = job->overlay;
@@ -896,6 +928,7 @@ struct Pipeline {
     Job job;
     if (change->base || change->baseOff) {
       job.kind = Job::kFull;
+      job.frame = true;
       job.frameAll = !(change->base && damage && swap.dirty.known && !afterOff);
       if (!job.frameAll) job.frameDamage = swap.dirty.rect;
       afterOff = change->baseOff;

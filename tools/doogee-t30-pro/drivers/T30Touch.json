@@ -26,6 +26,33 @@
       "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
       "IOClass": "IOHIDEventDriver",
       "IOProviderClass": "IOHIDInterface",
+      "VendorID": 10248,
+      "ProductID": 33283,
+      "DeviceUsagePairs": [
+        {
+          "DeviceUsagePage": 13,
+          "DeviceUsage": 4
+        },
+        {
+          "DeviceUsagePage": 1,
+          "DeviceUsage": 2
+        }
+      ],
+      "IOProbeScore": 200,
+      "HIDScrollResolutionX": 6291456,
+      "HIDScrollResolutionY": 6291456,
+      "HIDScrollResolutionZ": 6291456,
+      "HIDScrollAccelCurves": [
+        {
+          "HIDAccelIndex": 0,
+          "HIDAccelGainLinear": 65529
+        }
+      ]
+    },
+    "Other pointers and touch screens": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
       "DeviceUsagePairs": [
         {
           "DeviceUsagePage": 13,

@@ -58,6 +58,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <libkern/crypto/sha2.h>
 #include <libkern/libkern.h>
@@ -1247,6 +1248,11 @@ void T30Ufs::publish()
   if (protocol && kind && in && protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, kind) &&
       protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, in)) setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
   OSSafeReleaseNULL(protocol); OSSafeReleaseNULL(kind); OSSafeReleaseNULL(in);
+  // Flash, not a rotating disk: without this, macOS makes low-priority reads wait 40 to 200 ms (5 to 25 ms on flash) whenever anything else reads
+  OSDictionary *device = OSDictionary::withCapacity(1);
+  const OSSymbol *medium = OSSymbol::withCString(kIOPropertyMediumTypeSolidStateKey);
+  if (device && medium && device->setObject(kIOPropertyMediumTypeKey, medium)) setProperty(kIOPropertyDeviceCharacteristicsKey, device);
+  OSSafeReleaseNULL(device); OSSafeReleaseNULL(medium);
   registerService();
   faultArmed = true;      // the test faults count from here
   if (windowAt) nameRoot(nullptr, THREAD_AWAKENED);      // a system disk of ours

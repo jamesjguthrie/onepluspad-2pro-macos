@@ -29,6 +29,7 @@ if name == 'SoftwareAES':      # upstream's software IOAESAccelerator: AppleImag
     crypto = Path('/project/drivers/common/crypto')      # starts, launchd's libignition waits in security.mac.img4.ignition_blob
     sources, includes, defines, descriptor = [crypto / 'NativeAES.cpp'], [include.parent, crypto], defines + ['NATIVE_AES_DARWIN26=1'], crypto / 'SoftwareAES.json'
 if name == 'T30KeyStore': sources = [here / 'keystore/KeyStoreStandIn.cpp']      # upstream's software AppleKeyStore with its own key material (keystore/FROM-UPSTREAM)
+if name == 'T30Audio': sources, defines = [here / 'T30Audio.cpp', here / 'T30AudioDevice.cpp'], defines + ['T30_AUDIO_REAL=1']      # the shell and macOS's audio device, with the sound hardware
 D['_compile_objects'](name, [*sources, D['GLUE']], out / name, includes=includes, defines=defines)
 objects = [o.replace(str(work / 'out/k27'), '/k') for o in json.loads((out / name / 'objects.json').read_text())]
 (out / name / 'objects.json').write_text(json.dumps(objects))

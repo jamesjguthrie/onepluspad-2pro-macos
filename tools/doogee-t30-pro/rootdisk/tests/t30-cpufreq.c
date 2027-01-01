@@ -12,7 +12,7 @@
 // Output: "CPUFREQ| ..." lines, per phase and CPU: count, min/median/max MHz; last "CPUFREQ: cluster C (cpus ...): N MHz".
 // Exit 0 if every phase measured something, 1 otherwise.
 //
-// Build (nas, panvk-host image): clang -target arm64e-apple-macos14.0 -mcpu=cortex-a55+pauth -isysroot /sdk -O2 -Wall
+// Build (build host, panvk-host image): clang -target arm64e-apple-macos14.0 -mcpu=cortex-a55+pauth -isysroot /sdk -O2 -Wall
 //        -o t30-cpufreq t30-cpufreq.c, then rcodesign sign; its CDHash goes into the payload's trust cache.
 #include <mach/mach_time.h>
 #include <pthread.h>

@@ -3,6 +3,7 @@
 //   vtcheck [-4] [-h | -s] [-f FPS] [-n PICTURES] [-p FILE.md5] [-c COUNT] [-d] [-y] STREAM...
 //   -h only a hardware decoder, -s only a software one; -f: paced like a player; -p: MD5 of every picture in order of display, as t30dec writes them;
 //   -k: leave out the first COUNT units (start in the middle); -r: jump back to the first unit after COUNT of them, once;
+//   -w: as Safari does: asynchronous, but the next picture only when the last one has come back; -g COUNT: keep the newest COUNT pictures, as a player's queue does;
 //   -c: COUNT sessions at the same time; -d: what the first picture is (format, attachments); -y: one picture after the other (not asynchronous)
 #include <VideoToolbox/VideoToolbox.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -27,9 +28,9 @@ static int ours; static OSStatus counted(FourCharCode c, CFAllocatorRef a, VTVid
 #endif
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"      // MD5: to compare
 static double now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return double(t.tv_sec) + double(t.tv_nsec) / 1e9; }
-static bool describeFirst, wantMd5;
+static bool describeFirst, wantMd5, lockstep; static size_t keep;
 struct Run {
-  std::map<int64_t, std::string> shown; pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; uint32_t pictures = 0, dropped = 0, errors = 0; OSStatus last = 0; bool described = false; std::vector<uint8_t> flat; double first = 0;
+  std::map<int64_t, std::string> shown; pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; uint32_t pictures = 0, dropped = 0, errors = 0; OSStatus last = 0; bool described = false; std::vector<uint8_t> flat; std::vector<CVPixelBufferRef> held; double first = 0; ~Run() { for (CVPixelBufferRef b : held) CVPixelBufferRelease(b); }
   static void got(void *me, void *, OSStatus e, VTDecodeInfoFlags f, CVImageBufferRef b, CMTime pts, CMTime) { static_cast<Run *>(me)->one(e, f, b, pts); }
   void one(OSStatus e, VTDecodeInfoFlags f, CVImageBufferRef b, CMTime pts)
   {
@@ -38,6 +39,7 @@ struct Run {
       if (!pictures++) first = now();
       if (describeFirst && !described) { described = true; const OSType t = CVPixelBufferGetPixelFormatType(b); printf("  picture '%c%c%c%c' %zux%zu, rows of %zu, IOSurface %s, flags %#x\n", int(t >> 24), int(t >> 16 & 255), int(t >> 8 & 255), int(t & 255), CVPixelBufferGetWidth(b), CVPixelBufferGetHeight(b), CVPixelBufferGetBytesPerRowOfPlane(b, 0), CVPixelBufferGetIOSurface(b) ? "yes" : "no", f);
         if (CFDictionaryRef a = CVBufferCopyAttachments(b, kCVAttachmentMode_ShouldPropagate)) { CFShow(a); CFRelease(a); } }
+      if (keep) { held.push_back(CVPixelBufferRetain(b)); if (held.size() > keep) { CVPixelBufferRelease(held.front()); held.erase(held.begin()); } }
       if (wantMd5) shown[pts.value] = md5(b);
     }
     pthread_mutex_unlock(&lock);
@@ -56,13 +58,14 @@ struct Piece { size_t from, to; int64_t pts; };
 int main(int argc, char **argv)
 {
   int kind = 0, count = 1; size_t skip = 0, back = 0; bool avc = false; double fps = 0; long most = -1; bool sync = false; const char *md5s = nullptr; std::vector<const char *> files;
-  for (int i = 1; i < argc; i++) { const std::string a = argv[i]; const bool more = i + 1 < argc; if (a == "-4") avc = true; else if (a == "-k" && more) skip = size_t(atol(argv[++i])); else if (a == "-r" && more) back = size_t(atol(argv[++i])); else if (a == "-h") kind = 1; else if (a == "-s") kind = 2; else if (a == "-d") describeFirst = true; else if (a == "-y") sync = true; else if (a == "-f" && more) fps = atof(argv[++i]); else if (a == "-n" && more) most = atol(argv[++i]); else if (a == "-p" && more) md5s = argv[++i]; else if (a == "-c" && more) count = atoi(argv[++i]); else files.push_back(argv[i]); }
+  for (int i = 1; i < argc; i++) { const std::string a = argv[i]; const bool more = i + 1 < argc; if (a == "-4") avc = true; else if (a == "-w") lockstep = true; else if (a == "-g" && more) keep = size_t(atol(argv[++i])); else if (a == "-k" && more) skip = size_t(atol(argv[++i])); else if (a == "-r" && more) back = size_t(atol(argv[++i])); else if (a == "-h") kind = 1; else if (a == "-s") kind = 2; else if (a == "-d") describeFirst = true; else if (a == "-y") sync = true; else if (a == "-f" && more) fps = atof(argv[++i]); else if (a == "-n" && more) most = atol(argv[++i]); else if (a == "-p" && more) md5s = argv[++i]; else if (a == "-c" && more) count = atoi(argv[++i]); else files.push_back(argv[i]); }
   if (files.empty() || count < 1 || count > 8) { fprintf(stderr, "vtcheck [-4] [-h|-s] [-f FPS] [-n PICTURES] [-p FILE.md5] [-c COUNT] [-d] [-y] STREAM...\n"); return 2; }
 #ifdef T30VT_INSIDE
   CFMutableDictionaryRef how = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);      // as the bundle's Info.plist says it
   if (getenv("T30VT_RATING")) { const int32_t v = atoi(getenv("T30VT_RATING")); CFNumberRef n = CFNumberCreate(nullptr, kCFNumberSInt32Type, &v); CFDictionarySetValue(how, CFSTR("VTRating"), n); CFDictionarySetValue(how, CFSTR("VTIsHardwareAccelerated"), kCFBooleanTrue); CFRelease(n); }
   if (kind != 2) if (const OSStatus e = VTRegisterVideoDecoderWithInfo(T30VT_INSIDE, how, counted)) { printf("registering: %d\n", int(e)); return 1; }
 #endif
+  if (lockstep) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   wantMd5 = md5s; FILE *fm = md5s ? fopen(md5s, "w") : nullptr; int wrong = 0;
   for (const char *name : files) {
     const char *base = strrchr(name, '/'); base = base ? base + 1 : name; std::vector<uint8_t> d; static uint8_t part[1 << 20]; size_t n; FILE *f = fopen(name, "rb"); if (!f) { perror(name); wrong++; continue; } while ((n = fread(part, 1, sizeof part, f))) d.insert(d.end(), part, part + n); fclose(f);
@@ -114,7 +117,7 @@ int main(int argc, char **argv)
         CMBlockBufferRef b = nullptr; CMSampleBufferRef sb = nullptr; CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, u.size(), nullptr, nullptr, 0, u.size(), kCMBlockBufferAssureMemoryNowFlag, &b); CMBlockBufferReplaceDataBytes(u.data(), b, 0, u.size());
         const size_t size = u.size(); CMSampleTimingInfo ti = { kCMTimeInvalid, CMTimeMake(p.pts, 30), kCMTimeInvalid }; CMSampleBufferCreateReady(nullptr, b, fd, 1, 1, &ti, 1, &size, &sb);
         if (jump) CMSetAttachment(sb, kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding, kCFBooleanTrue, kCMAttachmentMode_ShouldPropagate);      // as a player does after a seek
-        VTDecodeInfoFlags info = 0; const OSStatus r = VTDecompressionSessionDecodeFrame(s, sb, sync ? 0 : kVTDecodeFrame_EnableAsynchronousDecompression, nullptr, &info); if (r && e != r) { printf("%s: decode call: %d\n", base, int(r)); e = r; }
+        VTDecodeInfoFlags info = 0; const OSStatus r = VTDecompressionSessionDecodeFrame(s, sb, sync ? 0 : kVTDecodeFrame_EnableAsynchronousDecompression, nullptr, &info); if (lockstep) VTDecompressionSessionWaitForAsynchronousFrames(s); if (r && e != r) { printf("%s: decode call: %d\n", base, int(r)); e = r; }
         CFRelease(sb); CFRelease(b); }
     }
     for (VTDecompressionSessionRef s : ses) { VTDecompressionSessionFinishDelayedFrames(s); VTDecompressionSessionWaitForAsynchronousFrames(s); VTDecompressionSessionInvalidate(s); CFRelease(s); }

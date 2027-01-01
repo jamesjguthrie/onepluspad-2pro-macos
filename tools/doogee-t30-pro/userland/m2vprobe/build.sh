@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build the translator device probe on the build host (nas, ~/doogee-macos). usage: build.sh host|darwin
+# Build the translator device probe on the build host (~/doogee-macos). usage: build.sh host|darwin
 #   host:   x86_64 Linux probe + entry library in build/m2vprobe/host (for PanVK's Linux build on the drm-shim's fake G57)
 #   darwin: arm64e macOS probe + entry library in build/m2vprobe/out (ad-hoc signed; their CDHashes go into the payload's trust cache)
 # Needs: ~/doogee-macos/rust (rustup home with upstream's nightly + rust-src), ~/doogee-macos/m2v-t30 (metal2vulkan 46e7cc96 with

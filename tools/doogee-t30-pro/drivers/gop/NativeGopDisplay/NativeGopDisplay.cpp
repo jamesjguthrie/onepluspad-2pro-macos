@@ -49,6 +49,7 @@
 #include "../Sm8750Dpu/DpuHw.h"
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
 #include "GopScale.h"
+#include "T30Enlarged.h"
 #include "GopDensity.h"
 #include "GopFence.h"
 #include "GopPanelPower.h"
@@ -143,7 +144,9 @@ static void t30ReleaseScreenTrace()
 #include "CopyRows.h"
 #include "T30Rotate.h"
 #include "../../T30MaliDisplay.h"            // T30: the GPU turns the frames (t30-turn)
+#include "../../T30TouchPace.h"              // T30: the touch driver goes by the panel's refresh
 #include "DisplayHold.h"
+#include "T30LightDriver.h"                 // T30: the panel's light goes off with the display (machdep.t30_light)
 #include "FrameTrace.h"                       // the frame timeline ring (machdep.erhai_trace_display_on, off by default)
 
 using gopcompose::Job;
@@ -173,6 +176,7 @@ static int nativeGopCopyThreadsSysctl(struct sysctl_oid *oidp, void *, int, stru
 // T30: who turns a landscape frame onto the portrait panel. 0: the CPU (T30Rotate.h). 1: the GPU (T30Mali), into the buffer the panel
 // shows. 2: the GPU, into the other one of two panel buffers, which the display then shows from its next refresh on (no tearing).
 // 3: as 2, but by the chip's picture unit (T30Mdp), so that the GPU can draw the next frame meanwhile; what it does not take, the GPU does.
+// 4: as 3, and the picture unit also enlarges the frames of a smaller desktop (1920x1200); what it does not take of those, the CPU does.
 // Boot-arg t30-turn, at run time machdep.t30_turn. Whatever the GPU way cannot do (another format or size, a scaled frame, the first
 // frames, an error) the CPU does as before.
 static volatile uint32_t gT30Turn = 0;
@@ -183,7 +187,7 @@ static int t30TurnSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr)
         return err;
-    if (value < 0 || value > 3)
+    if (value < 0 || value > 4)
         return EINVAL;
     __atomic_store_n(&gT30Turn, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
     return 0;
@@ -191,7 +195,8 @@ static int t30TurnSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req
 
 // T30: when a frame counts as complete for WindowServer, which starts the next one only then (gopcompose::DeferMode). 2: once it is on the
 // panel. 1: as soon as nothing reads the surface WindowServer gets back for it, so that it prepares a frame while the last one is still
-// drawn and turned. 0 (at once, whoever reads) is not offered. Boot-arg native-gop-display-defer, at run time machdep.t30_defer.
+// drawn and turned. 3: the same with two frames waiting in order (with 1 and display holds every second one was displaced unseen).
+// 0 (at once, whoever reads) is not offered. Boot-arg native-gop-display-defer, at run time machdep.t30_defer.
 static volatile uint32_t gT30Defer = gopcompose::kDeferAlways;
 static struct sysctl_oid gT30DeferOid;
 static int t30DeferSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -200,10 +205,39 @@ static int t30DeferSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_re
     const int err = sysctl_handle_int(oidp, &value, 0, req);
     if (err || !req->newptr)
         return err;
-    if (value != int(gopcompose::kDeferWhenRead) && value != int(gopcompose::kDeferAlways))
+    if (value < int(gopcompose::kDeferWhenRead) || value > int(gopcompose::kDeferTwoWaiting))
         return EINVAL;
     __atomic_store_n(&gT30Defer, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
     return 0;
+}
+
+// T30: macOS's display tick. 1: the panel's own refreshes; 0: a timer at the ADT's rate, whose phase drifts against the panel's (a frame is
+// lost or late each time). At run time machdep.t30_vsync.
+static volatile uint32_t gT30Vsync = 1;
+static struct sysctl_oid gT30VsyncOid;
+static int t30VsyncSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(__atomic_load_n(&gT30Vsync, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (value < 0 || value > 1)
+        return EINVAL;
+    __atomic_store_n(&gT30Vsync, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
+// T30: the panel's last refresh and the measured length of one, both in mach_absolute_time (0: not known yet), for the Metal plug-in, which starts
+// WindowServer's updates at a fixed place in the refresh (pace word "steady", T30Pace.h). Read only: machdep.t30_refresh.
+static const volatile uint64_t *gT30RefreshAt = nullptr;
+static const uint64_t *gT30RefreshLength = nullptr;
+static struct sysctl_oid gT30RefreshOid;
+static int t30RefreshSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    const uint64_t value[2] = {__atomic_load_n(gT30RefreshAt, __ATOMIC_ACQUIRE), __atomic_load_n(gT30RefreshLength, __ATOMIC_ACQUIRE)};
+    return SYSCTL_OUT(req, value, sizeof value);
 }
 
 static void registerNativeGopCopyThreadsSysctl()
@@ -228,7 +262,7 @@ static void registerNativeGopCopyThreadsSysctl()
     gT30TurnOid.oid_version = SYSCTL_OID_VERSION;
     gT30TurnOid.oid_name = "t30_turn";
     gT30TurnOid.oid_handler = t30TurnSysctl;
-    gT30TurnOid.oid_descr = "who turns the frames onto the panel: 0 CPU, 1 GPU, 2 GPU with two buffers, 3 picture unit with two buffers";
+    gT30TurnOid.oid_descr = "who turns the frames onto the panel: 0 CPU, 1 GPU, 2 GPU with two buffers, 3 picture unit with two buffers, 4 the same and it enlarges";
     sysctl_register_oid(&gT30TurnOid);
     bzero(&gT30DeferOid, sizeof gT30DeferOid);
     gT30DeferOid.oid_parent = &sysctl__machdep_children;
@@ -238,8 +272,28 @@ static void registerNativeGopCopyThreadsSysctl()
     gT30DeferOid.oid_version = SYSCTL_OID_VERSION;
     gT30DeferOid.oid_name = "t30_defer";
     gT30DeferOid.oid_handler = t30DeferSysctl;
-    gT30DeferOid.oid_descr = "a frame is complete for WindowServer: 2 once on the panel, 1 as soon as the surface it gives back is not read";
+    gT30DeferOid.oid_descr = "a frame is complete for WindowServer: 2 once on the panel, 1 as soon as the surface it gives back is not read, 3 as 1 with two frames waiting";
     sysctl_register_oid(&gT30DeferOid);
+    bzero(&gT30VsyncOid, sizeof gT30VsyncOid);
+    gT30VsyncOid.oid_parent = &sysctl__machdep_children;
+    gT30VsyncOid.oid_number = OID_AUTO;
+    gT30VsyncOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gT30VsyncOid.oid_fmt = "I";
+    gT30VsyncOid.oid_version = SYSCTL_OID_VERSION;
+    gT30VsyncOid.oid_name = "t30_vsync";
+    gT30VsyncOid.oid_handler = t30VsyncSysctl;
+    gT30VsyncOid.oid_descr = "the display tick: 0 a timer at the nominal rate, 1 the panel's own refreshes";
+    sysctl_register_oid(&gT30VsyncOid);
+    bzero(&gT30RefreshOid, sizeof gT30RefreshOid);
+    gT30RefreshOid.oid_parent = &sysctl__machdep_children;
+    gT30RefreshOid.oid_number = OID_AUTO;
+    gT30RefreshOid.oid_kind = int(CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gT30RefreshOid.oid_fmt = "S";
+    gT30RefreshOid.oid_version = SYSCTL_OID_VERSION;
+    gT30RefreshOid.oid_name = "t30_refresh";
+    gT30RefreshOid.oid_handler = t30RefreshSysctl;
+    gT30RefreshOid.oid_descr = "the panel's last refresh and the length of one, mach_absolute_time";
+    sysctl_register_oid(&gT30RefreshOid);
     gCopyThreadsRegistered = true;
 }
 
@@ -247,6 +301,7 @@ static void unregisterNativeGopCopyThreadsSysctl()
 {
     if (!gCopyThreadsRegistered)
         return;
+    sysctl_unregister_oid(&gT30RefreshOid);   // waits for a reader: the times lie in the display object
     sysctl_unregister_oid(&gT30DeferOid);
     sysctl_unregister_oid(&gT30TurnOid);
     sysctl_unregister_oid(&gCopyThreadsOid);
@@ -487,6 +542,7 @@ private:
     // The rate the panel scans out at (the board's first mode), told through every interface WindowServer reads
     // (GopRefresh.h): the timing element, get_timing_attributes_gated, IOMFBDisplayRefresh and the VBL tick's grid.
     uint32_t fRefreshHz;
+    uint64_t fPeriodNs = 16666666;   // one refresh; the ADT's refresh-period-ns where the rate is no whole number of Hz
     mutable uint32_t fTimingAttributeCalls = 0;
     // The panel's physical size (ADT panel-width-mm / panel-height-mm, boot-arg native-gop-display-mm=WIDTHxHEIGHT; default piano's
     // 239x163 mm, about 340 dpi at 3200x2136). macOS offers its HiDPI ("looks like" half the pixels) modes by the density these give.
@@ -573,21 +629,26 @@ private:
     uint64_t fPanelRowBytes = 0;
     uint32_t fPanelW = 0, fPanelH = 0, fRotate = 0;
     // t30-turn: the panel's buffers (0 the bootloader's, 1 the one behind it, t30-panel2), the overlay layer that shows them
-    struct T30Panel { uint8_t *bytes; uint64_t phys; unsigned checked[2]; };   // by the GPU, by the picture unit
+    struct T30Panel { uint8_t *bytes; uint64_t phys; unsigned checked[2]; unsigned enlarged = 0, tries = 0; };   // by the GPU, by the picture unit; enlarged: judged, looked at
     T30Panel fPanels[2] = {};
     unsigned fPanelFront = 0;
     volatile uint32_t *fLayerAddress = nullptr, *fLayerStatus = nullptr;   // its ADDR and its engine's INTSTA
     bool fFlipLooked = false, fFlipWaiting = false, fFlipAnswered = false, fShadowStale = false;
-    const OSSymbol *fTurnSymbol = nullptr, *fUnitSymbol = nullptr;
+    const OSSymbol *fTurnSymbol = nullptr, *fUnitSymbol = nullptr, *fEnlargeSymbol = nullptr;
+    t30touch::Clock fTouchClock = {};
+    bool fTouchTold = false;
+    uint64_t fTouchLookupNext = 0;
     IOService *fUnit = nullptr;   // T30Mdp, retained once found; copy thread only, as all below
-    uint64_t fUnitLookupNext = 0, fTurnsByUnit = 0, fUnitRefused = 0;
+    uint64_t fUnitLookupNext = 0, fTurnsByUnit = 0, fUnitRefused = 0, fEnlarged = 0, fEnlargeRefused = 0;
+    unsigned fScaledShown = 0, fEnlargeSaid = 0;
     IOService *t30Unit();
     unsigned t30TurnWrong(const Mapped &mapped, const gopcompose::RowSource &base, unsigned to, unsigned *points);
     uint64_t fTurns = 0, fTurnNs = 0, fTurnGpuNs = 0, fTurnMaxNs = 0, fTurnRefused = 0, fPanelFlips = 0, fFlipWaitNs = 0, fFlipWaitMaxNs = 0, fFlipLate = 0;
     bool t30FlipReady();
     void t30WaitFlip();
+    bool t30EnlargedWrong(const Mapped &mapped, const gopcompose::RowSource &base, const gopscale::BaseGeometry &g, unsigned to, uint32_t fresh, uint64_t ns);
     bool t30Turn(const Job &job, const Mapped &mapped, const gopcompose::RowSource &base, const gopcompose::RowSource &cursor, bool haveCursor,
-                 const gopcompose::Overlay &o, const Rect &onPanel);
+                 const gopcompose::Overlay &o, const Rect &onPanel, const gopscale::BaseGeometry &geometry, bool scaled);
     uint32_t fRotateTiled = 1;   // t30-rotate-tiled=0: the old pixel-at-a-time turn (T30Rotate.h: 16x16 tiles, 64-byte row runs)
     void rotateRect(int32_t x0, int32_t x1, int32_t y0, int32_t y1);
     bool fShotEnabled, fShotRegistered, fShotDiagnostics;
@@ -672,7 +733,7 @@ private:
     // wait for its job (native-gop-display-defer) leaves the family's current slot for fInFlight, so the swaps behind it are
     // programmed into the same next commit; it completes from the work loop (fJobDone) once that job is done.
     IOLock *fCopyLock;
-    gopcompose::Slot fSlot;           // fCopyLock: the waiting job (its base and overlay retained)
+    gopcompose::Slot fSlot;           // fCopyLock: the waiting job, with defer 3 two (their bases and overlays retained)
     gopcompose::Busy fBusy;           // fCopyLock: the job the thread draws
     uint64_t fDoneSerial;             // fCopyLock: the last job done
     uint64_t fWaitSerial;             // fCopyLock: the job the oldest swap in flight needs done (0: none waits)
@@ -691,6 +752,7 @@ private:
     bool fNeedFenced;                 // copy thread: the fence the panel's state needs (the newest swap job's), when it has one
     uint32_t fNeedFence;
     volatile bool fUnfinished;        // copy thread -> work loop: a swap's job was left undrawn (its fence had not passed): retry
+    bool fUndrawnWake;                // fCopyLock: fJobDone was raised for such a job, no swap waits for it (Job::wakes)
     volatile uint64_t fAbortSerial;   // work loop -> copy thread: the refresh with this serial stops at its next row
     uint64_t fUnfinishedJobs, fRetries, fRefreshAborts;
     uint64_t fDeferred, fDeferNs, fDeferMaxNs;
@@ -864,6 +926,15 @@ private:
     void dpuVsyncActivity();
     void dpuVsyncDisable();
     static void vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq);
+    volatile uint32_t *fT30Rdma = nullptr;   // disp_rdma0, once its interrupt is attached
+    IOSimpleLock *fT30VsyncLock = nullptr;
+    goprefresh::VsyncGate fT30Gate{};
+    uint64_t fT30Refreshes = 0;
+    bool fT30VsyncLooked = false;
+    void t30VsyncStart();
+    void t30TellTouch();
+    void t30VsyncWanted(bool on);
+    static void t30VsyncLine(void *context);
     static void vsyncAction(OSObject *, IOInterruptEventSource *, int);
     IOLock *fSwapWaitLock = nullptr;
     gopswap::SwapChainTimeline fSwapTimeline{};
@@ -1038,7 +1109,10 @@ bool NativeGopDisplay::start(IOService *provider)
     uint64_t number = 0;
     // Linux lists the panel's modes preferred first (panel-novatek-nt36536.c novatek_get_modes); the boot chain scans that one out.
     fRefreshHz = sm8750dpu::kModes[0].hz;
-    if (adtNumber(node, "refresh-hz", &number) && number >= 30 && number <= 240) fRefreshHz = static_cast<uint32_t>(number);      // T30 port: the ADT's rate (60 Hz panel)
+    if (adtNumber(node, "refresh-hz", &number) && number >= 30 && number <= 240) fRefreshHz = static_cast<uint32_t>(number);      // T30 port: the ADT's rate
+    fPeriodNs = goprefresh::periodNs(fRefreshHz);
+    if (adtNumber(node, "refresh-period-ns", &number) && number >= 4000000 && number <= 34000000)
+        fPeriodNs = number;
     uint32_t builtin = 0;
     PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
     fBuiltin = builtin == 1;
@@ -1070,10 +1144,10 @@ bool NativeGopDisplay::start(IOService *provider)
         fRefreshPolicy = gopcompose::kRefreshUncovered;
     // native-gop-display-defer: 0 a swap completes at once (before 2026-11-12), 1 at once unless the copy thread reads a surface it
     // takes off the screen, 2 (default) once its own job is done (flip mode's rule): a surface goes back to WindowServer only after
-    // the copy of the frame that replaced it.
+    // the copy of the frame that replaced it. 3 (T30): 1 with a second waiting place.
     fDefer = gopcompose::kDeferAlways;
     PE_parse_boot_argn("native-gop-display-defer", &fDefer, sizeof(fDefer));
-    if (fDefer > gopcompose::kDeferAlways)
+    if (fDefer > gopcompose::kDeferTwoWaiting)
         fDefer = gopcompose::kDeferAlways;
     if (fDefer)
         __atomic_store_n(&gT30Defer, fDefer, __ATOMIC_RELEASE);
@@ -1099,6 +1173,8 @@ bool NativeGopDisplay::start(IOService *provider)
     if (fCopyThreads < 1 || fCopyThreads > 6)
         fCopyThreads = 6;
     __atomic_store_n(&gCopyThreads, fCopyThreads, __ATOMIC_RELEASE);
+    gT30RefreshAt = &fVsyncAbs;
+    gT30RefreshLength = &fCalibratedPeriodAbs;
     registerNativeGopCopyThreadsSysctl();
     fCopyThreadsSysctl = true;
     fTrace = &gDisplayTrace;
@@ -1198,9 +1274,10 @@ bool NativeGopDisplay::start(IOService *provider)
             GOPLOG("flip mode: machdep.native_gop_flip_lossless=%u (root writes 0/1: copied or flipped '&BGA' frames)\n", lossless ? 1u : 0u);
         }
     }
-    static const char *const deferNames[3] = {"at once (native-gop-display-defer=0)",
+    static const char *const deferNames[4] = {"at once (native-gop-display-defer=0)",
                                               "at once unless the copy thread reads a surface it takes off the screen",
-                                              "once its frame or cursor is on the panel"};
+                                              "once its frame or cursor is on the panel",
+                                              "once no job reads a surface it takes off the screen (two frames may wait)"};
     static const char *const refreshNames[3] = {"none", "after frames no GPU fence covered (the last only after covered ones)",
                                                 "after every frame"};
     GOPLOG("composition: layer 0 the frame, layer 1 the cursor %s; a swap completes %s; refresh copies %s; a frame is copied only "
@@ -1249,7 +1326,8 @@ bool NativeGopDisplay::start(IOService *provider)
             PE_parse_boot_argn("t30-turn", &turn, sizeof(turn));
             fTurnSymbol = OSSymbol::withCStringNoCopy(kT30MaliTurnFunction);
             fUnitSymbol = OSSymbol::withCStringNoCopy(kT30MdpTurnFunction);
-            __atomic_store_n(&gT30Turn, turn <= 3 ? turn : 0, __ATOMIC_RELEASE);
+            fEnlargeSymbol = OSSymbol::withCStringNoCopy(kT30MdpEnlargeFunction);
+            __atomic_store_n(&gT30Turn, turn <= 4 ? turn : 0, __ATOMIC_RELEASE);
             fScanout = static_cast<uint8_t *>(fShadow->getBytesNoCopy());
             fVideo.v_width = width;
             fVideo.v_height = height;
@@ -1343,6 +1421,7 @@ bool NativeGopDisplay::start(IOService *provider)
     }
     if (fShotEnabled)
         registerShot();
+    t30LightStart(this);
     GOPLOG("started, display %ux%u at %u Hz, %ux%u mm, %s copies, thumbnail %s%u s (at most %u, 0: no limit)\n",
           display_width(), display_height(), fRefreshHz, fWidthMM, fHeightMM, fRefreshPolicy ? "with refresh" : "no refresh",
           fThumbPeriod ? "every " : "off: ", fThumbPeriod, fThumbLimit);
@@ -1399,6 +1478,7 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fGpu);
     OSSafeReleaseNULL(fTurnSymbol);
     OSSafeReleaseNULL(fUnitSymbol);
+    OSSafeReleaseNULL(fEnlargeSymbol);
     OSSafeReleaseNULL(fUnit);
     OSSafeReleaseNULL(fGpuFenceSymbol);
     OSSafeReleaseNULL(fGpuHoldSymbol);
@@ -1621,6 +1701,11 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fReportNext = reportNow + tenSeconds;
         GOPSTATUS("period %llu ms: %llu VBL ticks, %llu times the tick stopped while nothing moved%s\n", periodNs / 1000000, fTickRuns,
               fIdleStops, fVblIdleStop || fFlipMode ? "" : " (native-gop-display-vbl < 2: it runs while the display is on)");
+        if (fT30Rdma) {
+            uint64_t panelNs = 0;
+            absolutetime_to_nanoseconds(effectivePeriodAbs(), &panelNs);
+            GOPSTATUS("t30-vsync: %llu ticks by the panel's refreshes so far, tick now: %s, one refresh %llu ns\n", fHwVsyncTicks, fHwVsyncLive ? "panel" : "timer", panelNs);
+        }
         fTickRuns = fIdleStops = 0;
         if (fDamageMode) {
             const uint64_t damageFrames = fDamageCopies + fDamageNothing + fWholeNoRegion + fWholeUncovered + fWholePeriodic + fWholeOther;
@@ -1697,6 +1782,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             fTurnsByUnit = 0;
             fTurns = fTurnNs = fTurnGpuNs = fTurnMaxNs = fPanelFlips = fFlipWaitNs = fFlipWaitMaxNs = 0;
         }
+        if (fEnlarged || fEnlargeRefused) {
+            GOPSTATUS("turn %u: %llu of them enlarged by the picture unit; %llu smaller frames left to the CPU\n", gT30Turn, fEnlarged, fEnlargeRefused);
+            fEnlarged = fEnlargeRefused = 0;
+        }
         if (fCopyAB) {
             GOPSTATUS("copy A/B: uncached %llu copies, read mean %llu us, copy mean %llu us; cached %llu copies, read mean %llu us, "
                   "copy mean %llu us; %llu switches; next period %s\n", fAbReads[0], fAbReads[0] ? fAbReadNs[0] / fAbReads[0] / 1000 : 0,
@@ -1752,7 +1841,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         return fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
     }
     uint64_t period;
-    nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
+    nanoseconds_to_absolutetime(fPeriodNs, &period);
     fVBLDue = goprefresh::nextDeadline(fVBLDue, mach_absolute_time(), period);   // a submission mid-period keeps the phase
     return fVBL->wakeAtTime(fVBLDue);
 }
@@ -1774,7 +1863,7 @@ uint64_t NativeGopDisplay::effectivePeriodAbs() const
     if (calibrated)
         return calibrated;
     uint64_t nominal = 0;
-    nanoseconds_to_absolutetime(1000000000ULL / (fRefreshHz ? fRefreshHz : 60u), &nominal);
+    nanoseconds_to_absolutetime(fPeriodNs, &nominal);
     return nominal;
 }
 
@@ -1840,6 +1929,71 @@ IOService *NativeGopDisplay::lookupDpuForVsync(bool allowThrottle)
     return dpu ? dpu : __atomic_load_n(&fDpu, __ATOMIC_ACQUIRE);
 }
 
+extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
+
+// T30: disp_rdma0 reads the picture for the panel. INTEN 0x0, INTSTA 0x4 (a 0 clears its bit), bit 1 frame start: from there on the overlay
+// scans out the address written last. Copy thread, once, when the panel is known to take flips (never in the emulator).
+void NativeGopDisplay::t30VsyncStart()
+{
+    static constexpr uint32_t kRdma0Intid = 321;   // disp_rdma0@14007000: SPI 0x121
+    if (fT30VsyncLooked)
+        return;
+    fT30VsyncLooked = true;
+    if (!fVsyncEvent || !armcpu_spi_attach || !(fT30VsyncLock = IOSimpleLockAlloc()))
+        return;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(0x14007000ull, 0x1000, kIODirectionInOut);
+    IOMemoryMap *m = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache) : nullptr;   // kept for the boot
+    OSSafeReleaseNULL(md);
+    if (!m)
+        return;
+    volatile uint32_t *regs = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+    const uint32_t left = regs[0];
+    regs[0] = 0;
+    __atomic_store_n(&fT30Rdma, regs, __ATOMIC_RELEASE);
+    uint32_t readback = 0;
+    uint64_t router = 0;
+    const IOReturn rc = armcpu_spi_attach(kRdma0Intid, false, t30VsyncLine, this, &readback, &router);
+    GOPLOG("t30-vsync: interrupt %u %s (%#x, readback %#x, route %#llx; INTEN was %#x)\n", kRdma0Intid, rc == kIOReturnSuccess ? "attached" : "NOT attached", rc,
+           readback, router, left);
+    if (rc != kIOReturnSuccess)
+        __atomic_store_n(&fT30Rdma, static_cast<volatile uint32_t *>(nullptr), __ATOMIC_RELEASE);
+}
+
+void NativeGopDisplay::t30VsyncWanted(bool on)
+{
+    volatile uint32_t *const regs = __atomic_load_n(&fT30Rdma, __ATOMIC_ACQUIRE);
+    if (!regs)
+        return;
+    const bool use = __atomic_load_n(&gT30Vsync, __ATOMIC_ACQUIRE) != 0;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(fT30VsyncLock);
+    if (fT30Gate.wanted(on && use)) {
+        regs[1] = ~2u;   // a refresh that began while it was off is not one now
+        regs[0] = fT30Gate.on ? 2 : 0;
+    }
+    IOSimpleLockUnlockEnableInterrupt(fT30VsyncLock, state);
+    if (!use)
+        fHwVsyncLive = false;   // the timer again; the first interrupt sets it (vsyncAction)
+}
+
+// Interrupt context.
+void NativeGopDisplay::t30VsyncLine(void *context)
+{
+    auto *self = static_cast<NativeGopDisplay *>(context);
+    const uint64_t now = mach_absolute_time();
+    volatile uint32_t *const regs = self->fT30Rdma;
+    const uint32_t status = regs[1] & 2;
+    regs[1] = ~status;
+    if (!status)
+        return;
+    IOSimpleLockLock(self->fT30VsyncLock);
+    const bool counted = self->fT30Gate.on;
+    if (!self->fT30Gate.refreshed())
+        regs[0] = 0;
+    IOSimpleLockUnlock(self->fT30VsyncLock);
+    if (counted)
+        vsyncIrqCallback(self, now, ++self->fT30Refreshes);
+}
+
 void NativeGopDisplay::ensureDpuVsync()
 {
     if (!fDpuVsyncSymbol || !fVsyncEvent)
@@ -1868,6 +2022,7 @@ void NativeGopDisplay::ensureDpuVsync()
 
 void NativeGopDisplay::dpuVsyncActivity()
 {
+    t30VsyncWanted(true);
     if (!fDpuVsyncSymbol)
         return;
     IOService *dpu = lookupDpuForVsync(true);
@@ -1884,6 +2039,7 @@ void NativeGopDisplay::dpuVsyncActivity()
 
 void NativeGopDisplay::dpuVsyncDisable()
 {
+    t30VsyncWanted(false);
     if (!fDpuVsyncSymbol)
         return;
     IOService *dpu = lookupDpuForVsync(false);
@@ -1920,13 +2076,15 @@ void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, in
     const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
     const uint64_t edgeSeq = __atomic_load_n(&display->fVsyncSeq, __ATOMIC_ACQUIRE);
     uint64_t nominalAbs = 0;
-    nanoseconds_to_absolutetime(1000000000ULL / (display->fRefreshHz ? display->fRefreshHz : 60u), &nominalAbs);
+    nanoseconds_to_absolutetime(display->fPeriodNs, &nominalAbs);
     if (edgeAbs && display->fPeriodTracker.record(edgeAbs, nominalAbs))
         __atomic_store_n(&display->fCalibratedPeriodAbs, display->fPeriodTracker.periodAbs, __ATOMIC_RELEASE);
     display->dispatchVsyncNotify(edgeAbs, display->effectivePeriodAbs());
     display->recordVblankEdge(edgeAbs, edgeSeq);
     display->fTickRuns++;
     display->fHwVsyncTicks++;
+    if (display->fT30Rdma)
+        display->fHwVsyncLive = __atomic_load_n(&gT30Vsync, __ATOMIC_ACQUIRE) != 0;
     display->swap_begin_gated();
 }
 
@@ -2215,6 +2373,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     fDisplayOn = on;
     __atomic_store_n(&at<uint32_t>(this, kHardwarePowered), uint32_t(on), __ATOMIC_RELEASE);
     GOPLOG("display %s\n", on ? "on" : "off");
+    t30LightDisplay(on);
     if (!on)
         wakeSwapWaiters();
     if (!on) {
@@ -2408,8 +2567,8 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
 // the composition (GopCompose.h, since 2026-11-12): layer 0 the frame at (0, 0), layer 1 WindowServer's cursor at its origin (it swaps
 // the cursor as a layer of its own, also alone: 'swap layers 0x2: 1: 128x128'), layers 2 and 3 only logged (no position is known for
 // them; none was seen with a surface). The swap completes at once, unless the copy thread is reading a surface it takes off the screen
-// (native-gop-display-defer=1), in flip mode until its own job is done, or swaps programmed before it still wait: then it waits in
-// fInFlight and jobDoneAction completes it.
+// (native-gop-display-defer=1; with 3 also when a frame that waits will read it), in flip mode until its own job is done, or swaps
+// programmed before it still wait: then it waits in fInFlight and jobDoneAction completes it.
 void NativeGopDisplay::program_hardware_gated()
 {
     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
@@ -2682,20 +2841,23 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
 }
 
 // On the work loop: a job swaps wait for is done (their read of the surfaces they take off the screen is over; in flip mode their state
-// is on the panel), or the panel woke. The swaps it covers complete in the order they were programmed, then the queue is taken again.
+// is on the panel), a job no swap waits for was left undrawn (defer 3), or the panel woke. The swaps it covers complete in the order they
+// were programmed, then the queue is taken again.
 void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
     IOLockLock(display->fCopyLock);
     const bool wake = display->fPanelPower.wakeComplete;
     display->fPanelPower.wakeComplete = false;
+    const bool undrawn = display->fUndrawnWake;
+    display->fUndrawnWake = false;
     IOLockUnlock(display->fCopyLock);
     if (wake) {
         display->publishDisplayPower(true);
         if (display->fBacklightCallout)
             display->backlightCallout(true);
     }
-    if (display->completeInFlight() || wake)
+    if (display->completeInFlight() || wake || undrawn)
         display->swap_begin_gated();
 }
 
@@ -2856,6 +3018,7 @@ bool NativeGopDisplay::overlayOf(IOSurface *surface, int32_t x, int32_t y, gopco
 // framebuffer put back).
 void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *flipped)
 {
+    const uint32_t lightEpoch = t30LightEpoch();
     *flipped = false;
     if (job.kind == Job::kFull && !job.refresh)
         fFrameCovered = covered;
@@ -2999,6 +3162,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     if ((latched || copied) && job.content && job.content != fPresentedContent) {
         fPresentedContent = job.content;
         ++fPresented;
+        t30LightPicture(lightEpoch);
         uint64_t latchAbs = 0;
         if ((*flipped && latched && request.latchTimeAbs) || (copied && plan.bootBack && request.latchTimeAbs)) {
             latchAbs = request.latchTimeAbs;
@@ -3154,7 +3318,7 @@ void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)
 }
 
 // The copy thread: takes the waiting job (busy with it under the lock, so a swap that takes its surfaces off the screen waits), waits
-// for its GPU fence, draws it, and when a swap waits for it tells the work loop.
+// for its GPU fence, draws it, and when a swap waits for it (with defer 3 also when it was left undrawn) tells the work loop.
 void NativeGopDisplay::copyLoop()
 {
     IOLockLock(fCopyLock);
@@ -3256,10 +3420,12 @@ void NativeGopDisplay::copyLoop()
         IOLockLock(fCopyLock);
         uint64_t done = 0;
         const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial);
+        const bool undrawn = !signal && job.wakes && __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE);
+        fUndrawnWake |= undrawn;
         fDoneSerial = done;
         IOLockUnlock(fCopyLock);
         releaseJob(job);
-        if (signal && fJobDone)
+        if ((signal || undrawn) && fJobDone)
             fJobDone->interruptOccurred(nullptr, nullptr, 0);
         IOLockLock(fCopyLock);
     }
@@ -3508,11 +3674,10 @@ void NativeGopDisplay::stopCopies()
     IOLockWakeup(fCopyLock, &fSlot, true);
     while (!fCopyThreadDone)
         IOLockSleep(fCopyLock, &fCopyThreadDone, THREAD_UNINT);
-    const bool left = fSlot.busy;
-    const Job job = fSlot.job;
+    gopcompose::Slot left = fSlot;
     fSlot = gopcompose::Slot();
     IOLockUnlock(fCopyLock);
-    if (left)
+    for (Job job; gopcompose::popJob(left, &job);)
         releaseJob(job);
     setFlippedSurface(nullptr, {});
     IOLockFree(fCopyLock);
@@ -3664,6 +3829,7 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
         return;
     }
     uint64_t mark = mach_absolute_time();
+    int32_t composed = r.y;   // rows r.y .. composed - 1 of fScanout hold this frame
     for (int32_t y = r.y; y < r.bottom(); y++) {
         if (r.empty()) break;
         if (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial) {
@@ -3691,13 +3857,16 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
         result->convertNs += ns;
         mark = now;
         memcpy(fScanout + uint64_t(y) * fVideo.v_rowBytes + uint64_t(r.x) * 4, line + r.x, static_cast<size_t>(r.w) * 4);
+        composed = y + 1;
         now = mach_absolute_time();
         absolutetime_to_nanoseconds(now - mark, &ns);
         result->writeNs += ns;
         mark = now;
     }
     if (fPortrait && !r.empty()) {   // t30-rotate: this band onto the portrait panel (bands are disjoint rows here, columns there)
-        rotateRect(r.x, static_cast<int32_t>(r.right()), r.y, static_cast<int32_t>(r.bottom()));
+        // Only the rows of this frame: after a refresh that a swap cut short the rest of fScanout may hold a picture from long ago (the
+        // frames that the picture unit or the GPU turned never came through it).
+        rotateRect(r.x, static_cast<int32_t>(r.right()), r.y, composed);
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - mark, &ns);
         result->writeNs += ns;
@@ -3802,8 +3971,30 @@ bool NativeGopDisplay::t30FlipReady()
         return false;
     fLayerStatus = status;
     fLayerAddress = address;
+    t30VsyncStart();
     GOPLOG("t30-turn: two panel buffers, %#llx and %#llx; the overlay's address is changed for each frame\n", fPanels[0].phys, fPanels[1].phys);
     return true;
+}
+
+// T30Touch sends a finger's moves once a refresh: it gets the place where the time of the last one stands. Copy thread, once a second until told.
+void NativeGopDisplay::t30TellTouch()
+{
+    const uint64_t now = mach_absolute_time();
+    if (fTouchTold || !fT30Rdma || now < fTouchLookupNext)
+        return;
+    uint64_t second = 0;
+    nanoseconds_to_absolutetime(1000000000ull, &second);
+    fTouchLookupNext = now + second;
+    OSDictionary *match = IOService::serviceMatching("T30Touch");
+    IOService *touch = match ? IOService::copyMatchingService(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (!touch)
+        return;
+    fTouchClock = {const_cast<const uint64_t *>(&fVsyncAbs), fPeriodNs};
+    const IOReturn rc = touch->callPlatformFunction(t30touch::kClockFunction, false, &fTouchClock, nullptr, nullptr, nullptr);
+    GOPLOG("t30-vsync: the touch driver has the refresh clock (%#x)\n", rc);
+    fTouchTold = true;
+    touch->release();
 }
 
 // Until the display has finished the refresh that may still read the buffer the last flip took off the panel: the overlay engine's
@@ -3867,16 +4058,52 @@ unsigned NativeGopDisplay::t30TurnWrong(const Mapped &mapped, const gopcompose::
     return wrong;
 }
 
+// The same for a frame the unit has enlarged, at the points where the frame is even (T30Enlarged.h). The first frames into each buffer, and those from
+// memory it had to look up; a screen on which nothing can be judged is not looked at for ever. True: it is wrong.
+bool NativeGopDisplay::t30EnlargedWrong(const Mapped &mapped, const gopcompose::RowSource &base, const gopscale::BaseGeometry &g, unsigned to, uint32_t fresh, uint64_t ns)
+{
+    T30Panel &panel = fPanels[to];
+    if (panel.enlarged >= 4 && !fresh)
+        return false;
+    if (panel.tries >= t30enlarged::kTries && !fresh)
+        return false;
+    panel.tries++;
+    if (mapped.cached) {
+        invalidateRows(base, 0, base.width, 0, base.height);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    const t30enlarged::Found f = t30enlarged::compare(
+        g, int32_t(fVideo.v_width), int32_t(fVideo.v_height),
+        [&](int32_t x, int32_t y) { return reinterpret_cast<const uint32_t *>(base.bytes + uint64_t(y) * base.rowBytes)[x]; },
+        [&](int32_t x, int32_t y) { return reinterpret_cast<const volatile uint32_t *>(panel.bytes + uint64_t(x) * fPanelRowBytes)[fPanelW - 1 - uint32_t(y)]; });
+    const bool judged = f.usable >= t30enlarged::kEnough, wrong = f.wrong > t30enlarged::kAllowed;   // few points are not enough to call it right, but to call it wrong
+    if (panel.enlarged < 4 || wrong)
+        GOPLOG("t30-turn: enlarged frame into panel buffer %u: %u of %u even points wrong%s, %llu us\n", to, f.wrong, f.usable, judged ? "" : " (too few to say)", ns / 1000);
+    if (judged)
+        panel.enlarged++;
+    return wrong;
+}
+
 // T30: a whole landscape frame onto the portrait panel by the picture unit or the GPU (T30Mali's turn job), the cursor drawn over it by the
 // CPU. False: nothing was shown, the CPU has to do it. Copy thread, the frame's fence retired, its surface open.
 bool NativeGopDisplay::t30Turn(const Job &job, const Mapped &mapped, const gopcompose::RowSource &base, const gopcompose::RowSource &cursor,
-                               bool haveCursor, const gopcompose::Overlay &o, const Rect &onPanel)
+                               bool haveCursor, const gopcompose::Overlay &o, const Rect &onPanel, const gopscale::BaseGeometry &geometry, bool scaled)
 {
     const uint32_t mode = __atomic_load_n(&gT30Turn, __ATOMIC_ACQUIRE);
     if (!mode || !fTurnSymbol || !fPortrait || fRotate != 90 || !fFirstLitLogged || !fFrameCovered || !mapped.memory ||
-        base.format != gopcompose::kFormatBGRA || base.width != fVideo.v_width || base.height != fVideo.v_height || base.rowBytes > 65536)
+        base.format != gopcompose::kFormatBGRA || base.rowBytes > 65536)
         return false;
-    IOService *const turners[2] = {__atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), mode == 3 ? t30Unit() : nullptr};
+    if (scaled) {   // the unit alone, a whole smaller frame onto the whole display, no pointer to draw over it (it would be the CPU's, in another size)
+        const Rect whole = gopcompose::panelRect(uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+        if (mode != 4 || haveCursor || !(geometry.destination == whole) || geometry.source.x || geometry.source.y || geometry.source.w <= 0 || geometry.source.h <= 0 ||
+            uint32_t(geometry.source.w) > base.width || uint32_t(geometry.source.h) > base.height)
+            return false;
+    } else if (base.width != fVideo.v_width || base.height != fVideo.v_height) {
+        return false;
+    }
+    // never the GPU for a smaller frame: its turn does not enlarge
+    t30TellTouch();
+    IOService *const turners[2] = {scaled ? nullptr : __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), mode >= 3 ? t30Unit() : nullptr};
     if (!turners[0] && !turners[1])
         return false;
     const uint64_t began = mach_absolute_time();
@@ -3887,21 +4114,45 @@ bool NativeGopDisplay::t30Turn(const Job &job, const Mapped &mapped, const gopco
         t30WaitFlip();
         flip = fLayerAddress != nullptr;
     }
+    if (scaled && !flip)
+        return false;   // only into the buffer that is not shown: it is looked at before it is
     const unsigned to = flip ? 1 - fPanelFront : fPanelFront;
-    T30MaliTurnRequest q = {};
+    T30MdpEnlargeRequest record = {};
+    T30MaliTurnRequest &q = record.turn;
     bool turned = false;
     for (int by = 1; by >= 0 && !turned; by--) {   // the unit first, then the GPU
         if (!turners[by])
             continue;
-        q = {};
-        q.size = sizeof(q);
+        record = {};
+        q.size = scaled ? uint32_t(sizeof(record)) : uint32_t(sizeof(q));
         q.rowBytes = uint32_t(base.rowBytes);
         q.memory = mapped.memory;
         q.offset = mapped.offset;
-        q.width = base.width;
-        q.height = base.height;
+        q.width = scaled ? uint32_t(geometry.source.w) : base.width;
+        q.height = scaled ? uint32_t(geometry.source.h) : base.height;
         q.panel = fPanels[to].phys;
         q.panelRowBytes = uint32_t(fPanelRowBytes);
+        if (scaled) {
+            record.outWidth = uint32_t(fVideo.v_width);
+            record.outHeight = uint32_t(fVideo.v_height);
+            const IOReturn rc = turners[by]->callPlatformFunction(fEnlargeSymbol, false, &record, nullptr, nullptr, nullptr);
+            if (rc != kIOReturnSuccess) {
+                if (fEnlargeSaid < 4 && ++fEnlargeSaid)
+                    GOPLOG("t30-turn: the picture unit did not enlarge a frame (%#x): left to the CPU\n", rc);
+                return false;
+            }
+            if (t30EnlargedWrong(mapped, base, geometry, to, q.fresh, q.ns)) {
+                uint32_t was = 4;   // frames of the full size stay with the unit
+                __atomic_compare_exchange_n(&gT30Turn, &was, 3u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                GOPLOG("t30-turn: enlarging switched off, the CPU enlarges the frames\n");
+                fPanels[to].enlarged = fPanels[to].tries = 0;
+                return false;
+            }
+            turned = true;
+            fTurnsByUnit++;
+            fEnlarged++;
+            continue;
+        }
         const IOReturn rc = turners[by]->callPlatformFunction(by ? fUnitSymbol : fTurnSymbol, false, &q, nullptr, nullptr, nullptr);
         if (rc != kIOReturnSuccess) {
             if ((by ? fUnitRefused : fTurnRefused)++ < 4)
@@ -3996,8 +4247,14 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
                                                         uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
     lap(prepareNs);
     // T30: a whole frame the GPU has finished is turned by the GPU; not one a thumbnail is due from (the CPU's copy samples it)
-    if (full && haveBase && !scaled && !(fThumbPeriod && (fThumbNext ? mach_absolute_time() >= fThumbNext : !refresh)) &&
-        t30Turn(job, baseMap, baseRows, cursorRows, haveCursor, o, onPanel)) {
+    if (full && haveBase && scaled && fScaledShown < 3) {
+        fScaledShown++;
+        GOPLOG("t30-turn: a frame of another size: %ux%u, %llu bytes a row, at %llu of its memory; from %lld,%lld %lldx%lld to %lld,%lld %lldx%lld\n", baseRows.width, baseRows.height,
+               uint64_t(baseRows.rowBytes), uint64_t(baseMap.offset), int64_t(geometry.source.x), int64_t(geometry.source.y), int64_t(geometry.source.w), int64_t(geometry.source.h),
+               int64_t(geometry.destination.x), int64_t(geometry.destination.y), int64_t(geometry.destination.w), int64_t(geometry.destination.h));
+    }
+    if (full && haveBase && !(fThumbPeriod && (fThumbNext ? mach_absolute_time() >= fThumbNext : !refresh)) &&
+        t30Turn(job, baseMap, baseRows, cursorRows, haveCursor, o, onPanel, geometry, scaled)) {
         uint64_t turned = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - began, &turned);
         fCopies++;
@@ -4007,6 +4264,8 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         *copied = true;
         return false;
     }
+    if (full && haveBase && scaled && __atomic_load_n(&gT30Turn, __ATOMIC_RELAXED) == 4)
+        fEnlargeRefused++;   // for whatever reason
     if (full)
         fShadowStale = false;
     if (baseMap.cached || cursorMap.cached) {   // native-gop-display-copy bit 1: the rows about to be read, from memory
@@ -4511,7 +4770,7 @@ static OSDictionary *point(uint32_t x, uint32_t y)
 }
 
 // IOAVTiming describes the full uncompressed raster.
-static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_t width, uint32_t height, unsigned hz,
+static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_t width, uint32_t height, uint64_t periodNs,
                          const sm8750dpu::Mode *mode)
 {
     const uint32_t hsync = mode ? mode->hsync : 32, hbp = mode ? mode->hbp : 80, hfp = mode ? mode->hfp : 48;
@@ -4529,8 +4788,8 @@ static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_
     at<uint32_t>(data, 44) = vsync;
     at<uint32_t>(data, 48) = vbp;
     at<uint32_t>(data, 52) = vfp;
-    at<uint32_t>(data, 56) = hz << 16;
-    at<uint32_t>(data, 68) = htotal * vtotal * hz;
+    at<uint32_t>(data, 56) = goprefresh::rateFixed(periodNs);
+    at<uint32_t>(data, 68) = static_cast<uint32_t>(uint64_t(htotal) * vtotal * 1000000000ull / periodNs);
     OSObject *timing = ioavTimingWithData(data, 2, 4);
     if (!timing)
         return false;
@@ -4569,7 +4828,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         if (!colors->setObject(color) || !timingColors->setObject(color))
             break;
         const sm8750dpu::Mode *mode = &sm8750dpu::kModes[0];
-        if (!appendTiming(timings, timingColors, kTimingID, width, height, fRefreshHz, mode))
+        if (!appendTiming(timings, timingColors, kTimingID, width, height, fPeriodNs, mode))
             break;
         // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
         // vendor code of the three letters ("XMI": 24 << 10 | 13 << 5 | 9 = 0x61a9), what a panel's EDID gives IOMFB and what
@@ -4582,7 +4841,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         if (!(appendString(product, "ManufacturerID", "OPL") && appendNumber(product, "LegacyManufacturerID", 0x3e0c) &&
               appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
               appendNumber(product, "SerialNumber", width << 16 | height) &&
-              appendString(product, "ProductName", "OnePlus Pad 2 Pro") &&
+              appendString(product, "ProductName", "Doogee T30 Pro") &&
               appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
             break;
         if (!(appendDictionary(chromaticity, "Red", point(41943, 21627)) && appendDictionary(chromaticity, "Green", point(19661, 39322)) &&
@@ -4681,7 +4940,7 @@ bool NativeGopDisplay::createDisplayAttributes()
 IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *attributes, bool fixed) const
 {
     uint64_t *words = reinterpret_cast<uint64_t *>(attributes);
-    if (!words || !goprefresh::fixedAttributes(fRefreshHz, [](uint64_t ns) {uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;},
+    if (!words || !goprefresh::fixedAttributes(fRefreshHz, fPeriodNs, [](uint64_t ns) {uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;},
                                                words))
         return 0;
     if (++fTimingAttributeCalls <= 3)

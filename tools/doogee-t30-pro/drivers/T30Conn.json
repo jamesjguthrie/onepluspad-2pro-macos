@@ -1,0 +1,45 @@
+{
+  "name": "T30Conn",
+  "bundle": "org.t30.driver.T30Conn",
+  "version": "1.0.0",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IONetworkingFamily": "1.0.0b1",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "T30Conn": {
+      "CFBundleIdentifier": "org.t30.driver.T30Conn",
+      "IOClass": "T30Conn",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOProbeScore": 1000,
+      "IOMatchCategory": "T30Conn"
+    },
+    "T30WifiNet": {
+      "CFBundleIdentifier": "org.t30.driver.T30Conn",
+      "IOClass": "T30WifiNet",
+      "IOProviderClass": "T30WifiPort",
+      "IOMatchCategory": "T30WifiNet"
+    },
+    "T30Wifi80211": {
+      "CFBundleIdentifier": "org.t30.driver.T30Conn",
+      "IOClass": "T30Wifi80211",
+      "IOProviderClass": "T30WifiPort",
+      "IOMatchCategory": "T30WifiNet",
+      "IOProbeScore": 1000
+    }
+  },
+  "vtable": [
+    { "class": "T30WifiNet", "base": "IOEthernetController", "base_kext": "com.apple.iokit.IONetworkingFamily", "slots": 400, "ignore_slots": [16] },
+    { "class": "T30WifiEthernet", "base": "IOEthernetController", "base_kext": "com.apple.iokit.IONetworkingFamily", "slots": 400, "ignore_slots": [16] },
+    { "class": "T30Wifi80211", "base": "IOEthernetController", "base_kext": "com.apple.iokit.IONetworkingFamily", "slots": 400, "ignore_slots": [16] }
+  ],
+  "copyright": "BSD-2-Clause-Patent"
+}

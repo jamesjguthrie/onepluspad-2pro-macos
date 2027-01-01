@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// T30VdecABI.h   the video decoder's user client (service T30Vdec; root and VideoToolbox's decoder service only). Several clients at a time, each with
+// T30VdecABI.h   the video decoder's user client (service T30Vdec; root, VideoToolbox's decoder service and Safari's graphics process only, T30VdecWho.h). Several clients at a time, each with
 // its own piece of the decoder's memory: bits 0-15 of the connection type are its size in MB (0: all that is left), bits 16-23 the codec (T30VdecCodec). Pictures of all clients are decoded in turn. The client hands over one access unit after
 // the other (Annex B: start codes, parameter sets included when they change) and gets at most one picture for each, in decoding order.
 // H.264: both fields of a frame belong in one unit; if they come in two, the picture is there with the second one.

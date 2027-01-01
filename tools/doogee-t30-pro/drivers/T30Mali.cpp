@@ -9,8 +9,10 @@
 //     spaces when a chain starts and taken back from idle ones least recently used first (panfrost_mmu_as_get)
 //   - BOs: pageable zero-filled write-combined descriptors, wired; GPU addresses from [32 MiB, 4 GiB) (panfrost's drm_mm range),
 //     executable BOs below 4 GiB - 16 MiB (panfrost_drm_mm_color_adjust)
-//   - jobs: one chain at a time on slot 0 (fragment) and slot 1 (everything else), FIFO per slot, fence waits before start; a
-//     fault or a 2 s timeout fails the chain and resets the GPU (soft reset, cores on again, all slots unbound)
+//   - jobs: slot 0 (fragment) and slot 1 (everything else), FIFO per slot, fence waits before start; a fault or a 2 s timeout fails
+//     the chain and resets the GPU (soft reset, cores on again, all slots unbound). kern.t30_gpu_queue=0: one chain at a time on a slot,
+//     the next one starts when the work loop has dealt with the end of the one before; =1: a second one waits in the slot's NEXT
+//     registers and the GPU begins it by itself (see "a chain in NEXT" below)
 //   - power stays on (no runtime power management yet); heap BOs get their memory in 2 MiB chunks when the GPU first touches them
 // t30-gpu=6 also runs a self-test through the same calls the user client makes (GPUTEST lines).
 // t30-metal=1 also publishes the Metal accelerator (AGXAccelerator below): the service Metal's discovery looks for, naming the Metal
@@ -29,8 +31,13 @@
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include "T30MaliABI.h"
+#include "T30MaliChains.h"
 #include "T30MaliDisplay.h"
+#include "T30MaliFaults.h"
+#include "T30MaliListLook.h"
 #include "T30MaliHold.h"
+#include "T30MaliPerf.h"
+#include "T30MaliTune.h"
 #include "T30MaliTurn.h"
 extern "C" int proc_selfpid(void);
 extern "C" void proc_selfname(char *buf, int size);
@@ -108,6 +115,7 @@ constexpr uint32_t kIntGpu = 428, kIntMmu = 429, kIntJob = 430;
 constexpr uint64_t kVaStart = 32ull << 20, kVaEnd = 4ull << 30, kExecEnd = kVaEnd - (16ull << 20);
 constexpr uint64_t kMaxBo = 512ull << 20, kBoAlign = 16384, kPaMask = 0xfffffff000ull;      // PA bits 40 (MMU_FEATURES 0x2830)
 constexpr unsigned kRing = 256, kSlots = 2, kAs = 8;
+constexpr uint64_t kMostKept = 256ull << 20;      // freed buffers of one address space that wait for chains (letGo)
 // The longest a chain may run before a hard stop and reset: t30-gpu-timeout-ms (default 2000, panfrost's 500 ms x 4). WindowServer's
 // first big jobs (metal5: after a 3840x2160 surface upload) passed 2 s, and the translator treats the reset as a lost device.
 static uint64_t kTimeoutNs = 2000000000ull;
@@ -118,18 +126,23 @@ static bool gStats;
 struct SlotStats { uint64_t chains, busyNs, maxNs, waitNs; };
 static SlotStats gSlotStats[2];
 static uint64_t gStatsStart;
+static T30MaliSlotCounts gCounts[2], gCountsNow[2];      // since the start or the last write of kern.t30_gpu_counts; since the last stats line
+static uint64_t gCountsStart;
 constexpr uint64_t kChunk = 2ull << 20;      // heap BOs grow by this much per fault, as panfrost's
 static uint64_t gHeapBytes, gHeapGrown;      // heap memory in use now, chunks handed out since boot (under the gate)
 // GPU registers (panfrost_regs.h)
 enum : uint32_t {
   GPU_IRQ_RAWSTAT = 0x20, GPU_IRQ_CLEAR = 0x24, GPU_IRQ_MASK = 0x28, GPU_IRQ_STATUS = 0x2c, GPU_COMMAND = 0x30, GPU_STATUS = 0x34,
-  GPU_FAULT_STATUS = 0x3c, GPU_FAULT_ADDRESS_LO = 0x40, GPU_TIMESTAMP_OFFSET_LO = 0x88, GPU_CYCLE_COUNT_LO = 0x90, GPU_TIMESTAMP_LO = 0x98,
-  JOB_INT_CLEAR = 0x1004, JOB_INT_MASK = 0x1008, JOB_INT_STAT = 0x100c,
+  GPU_LATEST_FLUSH_ID = 0x38, GPU_FAULT_STATUS = 0x3c, GPU_FAULT_ADDRESS_LO = 0x40, GPU_TIMESTAMP_OFFSET_LO = 0x88, GPU_CYCLE_COUNT_LO = 0x90, GPU_TIMESTAMP_LO = 0x98,
+  JOB_INT_RAWSTAT = 0x1000, JOB_INT_JS_STATE = 0x1010, JOB_INT_CLEAR = 0x1004, JOB_INT_MASK = 0x1008, JOB_INT_STAT = 0x100c,
   MMU_INT_CLEAR = 0x2004, MMU_INT_MASK = 0x2008, MMU_INT_STAT = 0x200c,
 };
-inline uint32_t js(unsigned n, uint32_t reg) { return 0x1800 + n * 0x80 + reg; }      // HEAD 0, TAIL 8, STATUS 0x24, *_NEXT 0x40..0x60
+inline uint32_t js(unsigned n, uint32_t reg) { return 0x1800 + n * 0x80 + reg; }      // HEAD 0, TAIL 8, COMMAND 0x20, STATUS 0x24, *_NEXT: HEAD 0x40,
+                                                                                       // AFFINITY 0x50, CONFIG 0x58, COMMAND 0x60, FLUSH_ID 0x70
+constexpr uint32_t kJobBits = 0x00030003u;      // done (bit n) and failed (bit n + 16) of slots 0 and 1
 inline uint32_t as(unsigned n, uint32_t reg) { return 0x2400 + n * 0x40 + reg; }      // TRANSTAB 0, MEMATTR 8, LOCKADDR 0x10, COMMAND 0x18,
                                                                                        // FAULTSTATUS 0x1c, FAULTADDRESS 0x20, STATUS 0x28, TRANSCFG 0x30
+inline uint64_t nowNs() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
 inline unsigned fls64(uint64_t x) { return x ? 64 - __builtin_clzll(x) : 0; }
 
 // io-pgtable-arm's MAIR (NC, WBRWA, DEVICE, INC_OCACHE) through panfrost's mair_to_memattr for a non-coherent GPU
@@ -256,6 +269,31 @@ static int holdCounts(struct sysctl_oid *oidp, void *, int, struct sysctl_req *r
 // MANUAL: a driver adds them after startup (as in T30Usb). Only root can write them.
 SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, holdSwitch, "I", "display holds: 1 commits return before submission, 0 they wait");
 SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_hold_counts, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, holdCounts, "A", "display holds: counts; a write starts them anew");
+// The GPU's counters for each chain (T30MaliPerf.h). MANUAL and root as above.
+static int perfSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+static int perfRead(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_perf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, perfSwitch, "I", "GPU counters: 1 chains run one at a time and each is counted, 0 off");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_perf_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, perfRead, "S,T30MaliPerf", "GPU counters: header and newest records");
+// The GPU's configuration registers and a read-only look at clocks and memory (T30MaliTune.h). MANUAL and root as above.
+static int tuneSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+static int peekSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_gpu_tune, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, tuneSwitch, "A", "GPU configuration registers: start>now; write f0c=HEX, f0c=- or -");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_peek, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, peekSwitch, "Q", "write an address (clocks, memory controller): reads give the 32 bits there");
+// How chains follow each other (below, "a chain in NEXT" and "cache flushes"). MANUAL and root as above; the
+// log can be read by root alone, the other values by everybody.
+static int queueSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+static int flushSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+static int queueCounts(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+static int chainsSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+static int chainsRead(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_gpu_queue, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, queueSwitch, "I", "GPU chains: 0 one at a time on a slot, 1 a second one waits in the hardware");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_gpu_flush, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, flushSwitch, "I", "GPU cache flushes: 0 all before and after each chain, 1 not before if one came since the submit, 2 trial");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_gpu_counts, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, queueCounts, "A", "GPU chains: pauses and hand-overs; a write starts them anew");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_chains, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, chainsSwitch, "I", "GPU chains: 1 keep a record of the newest ones, 0 off");
+// The chains that failed (T30MaliFaults.h): root alone, it names processes and their addresses
+static int faultsRead(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req);
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_gpu_faults, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, faultsRead, "A", "GPU chains that failed: the first 8 and the last 8 since the start");
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, t30_chains_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, chainsRead, "S,T30MaliChains", "GPU chains: header and newest records");
 // The plugin opens the accelerator once more for its holds, with this type
 constexpr uint32_t kHoldType = 0x4148, kHoldSelector = 17;
 
@@ -272,16 +310,21 @@ public:
   int slot = -1;
   bool faulty = false;
   uint32_t active = 0;      // chains on the GPU
+  uint64_t lastFence = 0;      // the newest chain handed in for it
+  uint64_t keptBytes = 0;      // of its buffers in T30Mali::limbo
   uint64_t lru = 0, faults = 0;
   class T30MaliBo *heaps = nullptr;      // the heap BOs in this address space
   Range *ranges = nullptr;
   unsigned count = 0, cap = 0;
+  uint32_t id = 0;      // its own for good, unlike its address (T30MaliFaults.h)
+  char who[17] = {};      // the process, for the same
   static T30MaliVm *create(T30Mali *dev);
   void free() override;
   bool reserve(uint64_t bytes, bool exec, uint64_t *va);
   void unreserve(uint64_t va);
   bool map(uint64_t va, IOMemoryDescriptor *mem, uint64_t bytes, bool exec);
   void unmap(uint64_t va, uint64_t bytes);
+  bool word(uint64_t va, uint32_t *w) const;
 };
 OSDefineMetaClassAndStructors(T30MaliVm, OSObject)
 
@@ -294,7 +337,11 @@ public:
   unsigned spanCount = 0;
   uint64_t bytes = 0, va = 0, lastFence = 0;
   uint32_t flags = 0;
+  int32_t pid = 0;      // whose
+  T30MaliBo *nextLimbo = nullptr;      // T30Mali::limbo
+  uint64_t keptFor = 0, freedAt = 0;      // the fence it waits for there; when its owner let go of it
   bool mapped = false;
+  uint32_t kind() const { return spans ? T30KindImport : chunks ? T30KindHeap : flags & T30MaliBoNoExec ? T30KindPlain : T30KindCode; }
   // A heap BO (T30MaliBoHeap) has no mem: chunk i backs [i * kChunk, (i + 1) * kChunk) once the GPU has touched it
   IOBufferMemoryDescriptor **chunks = nullptr;
   unsigned chunkCount = 0, stale = 0;
@@ -354,10 +401,21 @@ public:
     T30MaliBo **bos;
     uint64_t waits[T30MaliMaxWaitFences];
     bool urgent;      // the display's: before every other queued chain of its slot
+    bool counted;      // started alone with the counters cleared (kern.t30_perf)
+    uint64_t startCycles;
+    uint64_t ready;      // T30MaliChains.h
+    uint64_t ended;
+    Job *after;      // the next one in `dead`
+    int32_t pid;
+    uint32_t picture, flushId;
+    uint64_t heap;      // the tiler heap among its buffers: address space's id << 32 | its address there. 0: none (the first, should it list several)
+    bool tagged;      // flushId (and submitted) can say which flushes came after the CPU's last write for it
+    uint8_t marks, readySlot;      // T30Chain*
   };
   enum { Free = 0, Queued, Running, Done, Failed };
 
   Area regs;
+  T30MaliTuneT<Area> tune;
   IOWorkLoop *loop = nullptr;
   IOCommandGate *gate = nullptr;
   IOInterruptEventSource *irq = nullptr;
@@ -366,9 +424,27 @@ public:
   volatile uint32_t pendGpu = 0, pendMmu = 0, pendJob = 0;
   T30MaliVm *owner[kAs] = {};
   uint32_t faultyMask = 0;
-  Job *ring = nullptr;      // kRing entries
+  Job *ring = nullptr;      // kRing entries; a waiter sleeps on its chain's place, or on retireWaiters for all up to a fence
+  uint32_t retireWaiters = 0;      // gated, as the lowest fence they wait for
+  uint64_t retireAt = ~0ull;
   uint64_t nextFence = 1, lruClock = 0, resets = 0;
   uint64_t running[kSlots] = {};
+  uint64_t next[kSlots] = {};      // in the slot's NEXT registers behind running (its state is Running too)
+  uint64_t firstOpen = 1;      // every fence below it is done or failed
+  uint64_t lastEnd[kSlots] = {};
+  Job *dead = nullptr;      // ended, their BOs and waiters not seen to yet (settle)
+  T30MaliBo *limbo = nullptr, **limboEnd = &limbo;      // freed, but mapped until the chains handed in before that have ended (letGo)
+  uint64_t limboTotal = 0, limboEarly = 0;      // since the start: how many were kept, how many were not or not to the end
+  uint32_t queueOn = 0, queueWant = 0;      // kern.t30_gpu_queue; jobLine reads queueOn without the gate
+  volatile uint32_t lineBusy = 0;      // jobLine is at work
+  volatile uint64_t lineAt[kSlots] = {}, lineFrom[kSlots] = {};      // when jobLine last saw the slot's bits, and when it went to look
+  uint64_t clearedAt[kSlots] = {};      // when collect() last cleared them
+  uint32_t flushWay = 0;      // kern.t30_gpu_flush
+  uint64_t flushSince = 0;      // the newest fence when it changed
+  uint64_t fullAt[kSlots] = {};      // when a chain that begins with a full flush was last handed to the slot
+  bool timerSet = false;
+  unsigned oddLogged = 0;
+  T30MaliChainLog chains;
   bool counting = false;      // GPU_STATUS CYCLE_COUNT_ACTIVE seen after the last CYCLE_COUNT_START
 
   // interrupts
@@ -388,13 +464,58 @@ public:
   void vmFreed(T30MaliVm *vm);
   // jobs
   int fenceState(uint64_t fence);
-  void schedule();
-  void finish(unsigned slot, bool ok);
-  void reset(const char *why);
-  bool powerOn();
+  void schedule() { place(); settle(); }
+  void place();
+  void settle();
+  void letGo(T30MaliBo *bo, bool closing = false);
+  bool letGoEarly(T30MaliVm *vm);
+  bool reserve(T30MaliVm *vm, uint64_t bytes, bool exec, uint64_t *va) { return vm->reserve(bytes, exec, va) || (letGoEarly(vm) && vm->reserve(bytes, exec, va)); }
+  Job *oldest(unsigned slot);
+  void standing(const Job &j, uint64_t before, bool *ready, bool *dependencyFailed);
+  void hand(Job &j, unsigned slot, bool behind);
+  void handNext(unsigned slot);
+  bool takeBack(unsigned slot);
+  void begins(Job &j, unsigned slot, uint64_t at);
+  bool heapInUse(const Job &j, uint64_t at) const;
+  const char *collect();
+  void lineQuiet();
+  void queueFlip();
+  uint32_t flushes(Job &j, unsigned slot);
+  uint64_t lineTime(unsigned slot, const Job &j, uint64_t now);
+  void finish(unsigned slot, bool ok, bool lineKnows = false);
+  void reset(const char *why, bool failure = true);      // failure: not one of our own wishes
+  // chains that failed (T30MaliFaults.h)
+  T30MaliFaultLog faults;
+  T30MaliUnmapRing unmaps;
+  uint32_t vmIds = 0;
+  T30MaliFaultLook mmuSeen[kAs] = {};      // the newest fault that turned the address space off, until a reset
+  T30MaliPast past[2][T30MaliListsSeen::kPast] = {};
+  unsigned pastAt[2] = {};
+  void listsLook(const T30MaliVm *vm, const T30ListLook &l, uint64_t fault);
+  T30MaliJobLook jobSeen[kSlots] = {};      // the registers of the slot's chain that failed, while it is dealt with
+  uint64_t hung = 0;      // the chain whose time ran out
+  const char *resetWhy = nullptr;      // in reset, once what had ended by itself is dealt with
+  bool resetBlames = false;
+  void mmuFault(unsigned n, uint32_t status, uint64_t address, bool bus);
+  void failure(const Job &j, unsigned slot, uint64_t now);
+  bool powerOn(bool *fresh = nullptr);
   uint64_t counter(uint32_t lo);      // a 64-bit GPU counter (LO, HI = LO + 4) read high, low, high
   void contextClosed(T30MaliContext *ctx);
   void armTimer();
+  // the GPU's counters (T30MaliPerf.h)
+  struct Perf {
+    bool on, armed;      // armed: the counter registers are set, their address space has its slot
+    T30MaliContext *ctx;      // the dump buffer's, kept once made
+    T30MaliAbiBoCreateReply dump;
+    IOMemoryMap *map;
+    T30MaliPerfLog log;
+  } perf = {};
+  using PerfUnit = T30MaliPerfUnit<Area>;
+  volatile uint32_t *perfDump() const { return reinterpret_cast<volatile uint32_t *>(perf.map->getVirtualAddress()); }
+  int perfSet(bool on);
+  void perfStop(const char *why);
+  void perfBefore(Job &j);
+  void perfAfter(Job &j, bool ok);
   // the display's turn (T30MaliDisplay.h)
   struct Turner;
   Turner *turner = nullptr;
@@ -413,6 +534,7 @@ public:
   }
 };
 OSDefineMetaClassAndStructors(T30Mali, IOService)
+static_assert(sizeof(T30Mali) <= 16384, "the kernel makes no larger objects");
 
 class AGXDeviceUserClient : public IOUserClient {
   OSDeclareDefaultStructors(AGXDeviceUserClient)
@@ -480,7 +602,7 @@ T30MaliVm *T30MaliVm::create(T30Mali *dev)
 {
   T30MaliVm *vm = new T30MaliVm;
   if (!vm || !vm->init()) { OSSafeReleaseNULL(vm); return nullptr; }
-  vm->dev = dev;
+  vm->dev = dev; vm->id = ++dev->vmIds;
   vm->root = newTable();
   if (!vm->root) { vm->release(); return nullptr; }
   return vm;
@@ -568,12 +690,27 @@ void T30MaliVm::unmap(uint64_t va, uint64_t bytes)
   dev->flush(this, va, bytes);
 }
 
+// The word at a GPU address, from memory; false: nothing is mapped there. For the look after a fault, once the GPU's caches are written back
+bool T30MaliVm::word(uint64_t va, uint32_t *w) const
+{
+  if (va >> 48 || (va & 3)) return false;
+  const Table *t = root;
+  for (unsigned level = 0; t && level < 3; level++) t = t->child[(va >> (39 - 9 * level)) & 511];
+  if (!t) return false;
+  const uint64_t entry = t->hw[(va >> 12) & 511], page = entry & kPaMask;
+  if ((entry & 3) != 3 || !pmap_valid_address(page)) return false;
+  const volatile uint32_t *p = reinterpret_cast<const volatile uint32_t *>(phystokv(page) + (va & 4095));
+  cleanInvalidate(p, 4);      // the CPU's own old copy, if it has one (clean: see backing())
+  *w = *p;
+  return true;
+}
+
 void T30MaliBo::free()
 {
   if (vm && chunks)
     for (T30MaliBo **b = &vm->heaps; *b; b = &(*b)->nextHeap) if (*b == this) { *b = nextHeap; break; }
   if (vm) {
-    if (mapped) vm->unmap(va, bytes);
+    if (mapped) { vm->unmap(va, bytes); vm->dev->unmaps.add(va, bytes, vm->id, pid, kind(), nowNs(), freedAt); }
     if (va) vm->unreserve(va);
     vm->release();
   }
@@ -790,9 +927,19 @@ void T30Mali::mmuLine(void *c)
 void T30Mali::jobLine(void *c)
 {
   T30Mali *d = static_cast<T30Mali *>(c);
+  __atomic_fetch_add(&d->lineBusy, 1, __ATOMIC_SEQ_CST);
+  __asm__ volatile("dsb sy" ::: "memory");      // lineQuiet: seen before our look at the GPU, and our writes there before the end
+  const uint64_t from = nowNs();      // before the look: what it shows had not been cleared by then (lineTime)
   const uint32_t st = d->regs.read(JOB_INT_STAT);
-  d->regs.write(JOB_INT_CLEAR, st);
-  __atomic_fetch_or(&d->pendJob, st, __ATOMIC_RELEASE);
+  const uint64_t now = nowNs();
+  for (unsigned s = 0; s < kSlots; s++) if (st & (0x10001u << s)) { __atomic_store_n(&d->lineFrom[s], from, __ATOMIC_RELAXED); __atomic_store_n(&d->lineAt[s], now, __ATOMIC_RELEASE); }
+  if (__atomic_load_n(&d->queueOn, __ATOMIC_SEQ_CST)) d->regs.write(JOB_INT_MASK, 0);      // quiet until the work loop has looked (collect)
+  else {
+    d->regs.write(JOB_INT_CLEAR, st);
+    __atomic_fetch_or(&d->pendJob, st, __ATOMIC_RELEASE);
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  __atomic_fetch_sub(&d->lineBusy, 1, __ATOMIC_SEQ_CST);
   d->irq->interruptOccurred(nullptr, nullptr, 0);
 }
 
@@ -803,6 +950,7 @@ void T30Mali::handle(OSObject *o, IOInterruptEventSource *, int)
   const uint32_t job = __atomic_exchange_n(&d->pendJob, 0, __ATOMIC_ACQ_REL);
   const uint32_t gpu = __atomic_exchange_n(&d->pendGpu, 0, __ATOMIC_ACQ_REL);
   const char *needReset = nullptr;
+  d->faults.begin();
   for (unsigned n = 0; n < kAs; n++) {      // panfrost_mmu_irq_handler_thread: a translation fault in a heap BO gets it memory, any other is terminal
     const uint32_t bits = (1u << n) | (1u << (n + 16));
     if (!(mmu & bits)) continue;
@@ -813,16 +961,33 @@ void T30Mali::handle(OSObject *o, IOInterruptEventSource *, int)
             mmu & (1u << (n + 16)) ? ", bus error" : "");
     d->faultyMask |= bits;
     d->regs.write(MMU_INT_MASK, ~d->faultyMask & 0x00ff00ffu);
+    for (unsigned s = 0; s < kSlots; s++) if (d->next[s] && d->ring[d->next[s] % kRing].vm == d->owner[n]) d->takeBack(s);      // it would begin without its memory
     d->unbind(n);      // the chain on it now faults and ends with an error
+    if (const T30MaliVm *vm = d->owner[n]; vm && d->running[0] && d->ring[d->running[0] % kRing].vm == vm) {      // a fragment chain: was it the tile lists?
+      const bool both = d->running[1] && d->ring[d->running[1] % kRing].vm == vm;
+      const T30ListLook l = T30ListLook::look(d->regs.read(js(0, 0x00)), fa, both ? d->regs.read(js(1, 0x00)) : 0, [vm](uint64_t va, uint32_t *w) { return vm->word(va, w); });
+      if (l.why != T30ListLook::NotLists) {
+        d->listsLook(vm, l, fa);      // before the log lines, which take long
+        d->note("tile lists: %s; chain %llu, slot 1 has %llu%s", T30ListLook::text(l.why), d->running[0], both ? d->running[1] : 0, l.shared ? " IN THE SAME HEAP" : "");
+        d->note("tile lists: context %#llx %ux%u levels %#x list %#llx, heap %#llx bottom %#llx top %#llx, header %#llx + %#x: %08x %08x %08x %08x %08x %08x %08x %08x", l.context, l.width, l.height,
+                l.mask, l.list, l.base, l.bottom, l.top, l.header, l.added, l.words[0], l.words[1], l.words[2], l.words[3], l.words[4], l.words[5], l.words[6], l.words[7]);
+      }
+    }
     if (T30MaliVm *vm = d->owner[n]) { vm->faulty = true; vm->faults++; }
+    d->mmuFault(n, fs, fa, mmu & (1u << (n + 16)));
   }
-  for (unsigned s = 0; s < kSlots; s++) {
+  if (d->queueOn) {
+    needReset = d->collect();
+    d->regs.write(JOB_INT_MASK, kJobBits);      // after jobLine's 0: that one's signal brings us here
+  } else for (unsigned s = 0; s < kSlots; s++) {
     if (job & (1u << (16 + s))) {
-      const uint32_t status = d->regs.read(js(s, 0x24));
-      d->note("job slot %u failed: status %#x, head %#x, tail %#x", s, status, d->regs.read(js(s, 0x00)), d->regs.read(js(s, 0x08)));
-      d->finish(s, false);
+      const uint32_t status = d->regs.read(js(s, 0x24)), head = d->regs.read(js(s, 0x00)), tail = d->regs.read(js(s, 0x08));
+      d->note("job slot %u failed: status %#x, head %#x, tail %#x", s, status, head, tail);
+      d->jobSeen[s] = {true, status, head, tail};
+      d->finish(s, false, true);
+      d->jobSeen[s].valid = false;
       if (status >= 0x40) needReset = "job fault";
-    } else if (job & (1u << s)) d->finish(s, true);
+    } else if (job & (1u << s)) d->finish(s, true, true);
   }
   if (gpu & (1u | (1u << 7))) {
     d->note("GPU fault: status %#x at %#llx", d->regs.read(GPU_FAULT_STATUS),
@@ -836,16 +1001,28 @@ void T30Mali::handle(OSObject *o, IOInterruptEventSource *, int)
 void T30Mali::timeout(OSObject *o, IOTimerEventSource *)
 {
   T30Mali *d = static_cast<T30Mali *>(o);
-  uint64_t now; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+  d->timerSet = false;
+  d->faults.begin();
+  if (d->queueOn) {      // what has ended by now counts first (also the way out should an interrupt ever be lost)
+    const char *needReset = d->collect();
+    d->regs.write(JOB_INT_MASK, kJobBits);
+    if (needReset) d->reset(needReset);
+    d->schedule();
+  }
+  const uint64_t now = nowNs();
   for (unsigned s = 0; s < kSlots; s++) {
     if (!d->running[s]) continue;
     const Job &j = d->ring[d->running[s] % kRing];
-    if (now - j.started >= kTimeoutNs) {
+    if (now >= j.started && now - j.started >= kTimeoutNs) {
+      // It ended this moment and the next one runs: the interrupt tells. But only if its bit stands: a GPU that answers zeros looks the same
+      if (d->next[s] && !d->takeBack(s) && (d->regs.read(JOB_INT_RAWSTAT) & (0x10001u << s))) continue;
       d->note("job slot %u: chain %llu still running after %llu ms (status %#x): hard stop and reset", s, j.fence, (now - j.started) / 1000000,
               d->regs.read(js(s, 0x24)));
       d->regs.write(js(s, 0x20), 3);      // HARD_STOP
       IODelay(100);
+      d->faults.begin(); d->hung = j.fence;
       d->reset("timeout");
+      d->hung = 0;
       d->schedule();
       return;
     }
@@ -855,10 +1032,19 @@ void T30Mali::timeout(OSObject *o, IOTimerEventSource *)
 
 void T30Mali::armTimer()
 {
-  for (unsigned s = 0; s < kSlots; s++) if (running[s]) { timer->setTimeoutMS(250); return; }
+  if (queueOn && timerSet) return;      // it looks every 250 ms anyway
+  for (unsigned s = 0; s < kSlots; s++) if (running[s]) { timer->setTimeoutMS(250); timerSet = true; return; }
 }
 
 // ---------------------------------------------------------------------------------------------------------------- jobs
+
+static void countsText(char *text, unsigned size, const T30MaliSlotCounts c[2])
+{
+  int n = 0;
+  for (unsigned s = 0; s < 2 && unsigned(n) < size; s++)
+    n += snprintf(text + n, size - unsigned(n), "%sslot %u: %llu chains, %llu from NEXT, %llu pauses %llu us, seen %llu us late, %llu two at once, %llu taken back", s ? "; " : "", s,
+                  c[s].chains, c[s].fromNext, c[s].gaps, c[s].gapNs / 1000, c[s].lateNs / 1000, c[s].together, c[s].takenBack);
+}
 
 int T30Mali::fenceState(uint64_t fence)
 {
@@ -868,8 +1054,54 @@ int T30Mali::fenceState(uint64_t fence)
   return int(j.state);
 }
 
-void T30Mali::schedule()
+// A chain in NEXT (kern.t30_gpu_queue=1). Each job slot has two sets of registers: the chain that runs, and *_NEXT with the one the GPU
+// begins by itself when that one has ended. What this rests on, facts about the hardware as the published job-manager drivers use them:
+//   - a chain that ends well makes way for the one in NEXT at once, whether its interrupt has been seen or not: two ends can stand behind
+//     one interrupt bit;
+//   - a chain that fails holds its slot until its interrupt bit is cleared: the one in NEXT has not begun by then and can be taken back;
+//   - NEXT is taken back by COMMAND_NEXT = 0. If HEAD_NEXT is still there after that, the chain never began; 0: the slot has it;
+//   - JS_STATE is a picture taken when JOB_INT_CLEAR is written: for the slots whose bits were cleared, bit n: a chain runs, bit n + 16:
+//     one waits in NEXT.
+// So how many chains have ended is what we handed over less what JS_STATE still shows, and that holds only if nothing is handed over between
+// the clear and the count. jobLine (any time, on any CPU) therefore clears nothing then: it masks the line, and collect() reads, clears and
+// counts under the gate, where chains are handed over too.
+// Only a chain of the same address space goes there, once everything it waits for has ended or is the very chain before it in the slot: a
+// chain of the other slot may fail, or take long. The counters (kern.t30_perf), new configuration registers and an address space that
+// faulted keep NEXT empty. An urgent chain (the display's) goes before all queued ones, but not before one that is in NEXT already: it waits
+// for that one more than without the switch.
+
+// PanVK relies on this order: the chains of slot 1 of one address space start in the order of their submission, also when a later one is
+// ready first. A draw's vertex chain names no fence for the dispatches, copies and events before it (panvk_vX_gpu_queue.c, PAN_EARLY_VERTEX).
+T30Mali::Job *T30Mali::oldest(unsigned s)      // the slot's next chain in its order
 {
+  Job *pick = nullptr;
+  for (uint64_t f = firstOpen; f < nextFence; f++) {
+    Job &j = ring[f % kRing];
+    if (j.fence != f || j.state != Queued || j.slot != s) continue;
+    if (!pick || j.urgent) pick = &j;
+    if (j.urgent) break;
+  }
+  return pick;
+}
+
+// before: a chain that need not have ended yet (the one that runs in the same slot)
+void T30Mali::standing(const Job &j, uint64_t before, bool *ready, bool *dependencyFailed)
+{
+  *ready = true; *dependencyFailed = false;
+  for (unsigned w = 0; w < j.waitCount; w++) {
+    const int st = fenceState(j.waits[w]);
+    if ((st == Queued || st == Running) && !(before && j.waits[w] == before)) *ready = false;
+    if (st == Failed) *dependencyFailed = true;
+  }
+}
+
+void T30Mali::place()
+{
+  if (tune.pending || queueWant != queueOn) {      // new configuration registers, or another way to hand over: nothing starts until the running
+    if (running[0] || running[1]) return;      // chains are through, then the GPU starts anew
+    if (queueWant != queueOn) queueFlip();
+    if (tune.pending) reset("configuration registers", false);
+  }
   // Failing a chain whose dependency failed can settle a chain of the other slot, which this pass may have looked at
   // already (a fragment chain waiting for the vertex chain failed here): pass again until nothing changes, or that
   // chain would stay queued with nothing left to call us.
@@ -877,21 +1109,11 @@ void T30Mali::schedule()
     again = false;
     for (unsigned s = 0; s < kSlots; s++) {
       while (!running[s]) {
-        Job *pick = nullptr;
-        const uint64_t first = nextFence > kRing ? nextFence - kRing : 1;
-        for (uint64_t f = first; f < nextFence; f++) {
-          Job &j = ring[f % kRing];
-          if (j.fence != f || j.state != Queued || j.slot != s) continue;
-          if (!pick || j.urgent) pick = &j;
-          if (j.urgent) break;
-        }
+        if (perf.on && (running[0] || running[1])) break;      // counted: one chain at a time, the next completion schedules again
+        Job *pick = oldest(s);
         if (!pick) break;
-        bool ready = true, dependencyFailed = false;
-        for (unsigned w = 0; w < pick->waitCount; w++) {
-          const int st = fenceState(pick->waits[w]);
-          if (st == Queued || st == Running) ready = false;
-          if (st == Failed) dependencyFailed = true;
-        }
+        bool ready, dependencyFailed;
+        standing(*pick, 0, &ready, &dependencyFailed);
         if (dependencyFailed) {      // drm_sched: a job whose dependency failed is not run
           running[s] = pick->fence;
           finish(s, false);
@@ -900,37 +1122,211 @@ void T30Mali::schedule()
         }
         if (!ready) break;
         if (!acquire(pick->vm)) break;      // every slot busy with running chains: the next completion schedules again
-        pick->vm->active++;
-        // panfrost_job_hw_submit: address space, thread priority 8, clean+invalidate before and after
-        const uint32_t cfg = uint32_t(pick->vm->slot) | (8u << 16) | (3u << 8) | (3u << 12);
-        regs.write(js(s, 0x40), uint32_t(pick->jc)); regs.write(js(s, 0x44), uint32_t(pick->jc >> 32));
-        regs.write(js(s, 0x50), uint32_t(params.shader_present)); regs.write(js(s, 0x54), uint32_t(params.shader_present >> 32));
-        regs.write(js(s, 0x58), cfg);
-        absolutetime_to_nanoseconds(mach_absolute_time(), &pick->started);
-        if (gStats && pick->submitted && pick->started > pick->submitted) gSlotStats[s].waitNs += pick->started - pick->submitted;
-        pick->state = Running;
-        running[s] = pick->fence;
-        regs.write(js(s, 0x60), 1);      // START
-        armTimer();
+        hand(*pick, s, false);
       }
+      if (queueOn && running[s] && !next[s] && !perf.on) handNext(s);
     }
   }
 }
 
-void T30Mali::finish(unsigned slot, bool ok)
+void T30Mali::hand(Job &j, unsigned s, bool behind)
+{
+  j.vm->active++;
+  // panfrost_job_hw_submit: address space, thread priority 8, cache flushes before and after
+  const uint32_t cfg = uint32_t(j.vm->slot) | (8u << 16) | flushes(j, s);
+  regs.write(js(s, 0x40), uint32_t(j.jc)); regs.write(js(s, 0x44), uint32_t(j.jc >> 32));
+  regs.write(js(s, 0x50), uint32_t(params.shader_present)); regs.write(js(s, 0x54), uint32_t(params.shader_present >> 32));
+  regs.write(js(s, 0x58), cfg);
+  if (perf.on) perfBefore(j);
+  j.state = Running;
+  if (behind) { next[s] = j.fence; j.vm->lru = ++lruClock; }
+  else { running[s] = j.fence; begins(j, s, nowNs()); }
+  regs.write(js(s, 0x60), 1);      // START
+  armTimer();
+}
+
+void T30Mali::handNext(unsigned s)
+{
+  Job *pick = oldest(s);
+  if (!pick || pick->vm != ring[running[s] % kRing].vm || pick->vm->slot < 0 || pick->vm->faulty) return;
+  bool ready, dependencyFailed;
+  standing(*pick, running[s], &ready, &dependencyFailed);
+  if (!ready || dependencyFailed) return;      // a failed one is dealt with when the slot is free
+  if (regs.read(JOB_INT_RAWSTAT) & (0x10001u << s)) return;      // the running one has ended, well or not: the work loop is on its way
+  for (unsigned i = 0; regs.read(js(s, 0x60)); i++) if (i == 100) return;      // the slot has not taken the one before out of NEXT yet: at the next look
+  hand(*pick, s, true);
+}
+
+// The chain in NEXT is queued again, unless the slot has begun it (false)
+bool T30Mali::takeBack(unsigned s)
+{
+  regs.write(js(s, 0x60), 0);      // NOP
+  if (!regs.read(js(s, 0x40)) && !regs.read(js(s, 0x44))) return false;
+  Job &j = ring[next[s] % kRing];
+  next[s] = 0;
+  j.state = Queued; j.marks |= T30ChainTakenBack;
+  j.vm->active--;
+  fullAt[s] = 0;      // a flush it was to begin with has not been
+  gCounts[s].takenBack++; gCountsNow[s].takenBack++;
+  return true;
+}
+
+void T30Mali::begins(Job &j, unsigned s, uint64_t at)
+{
+  j.started = at;
+  if (gStats && j.submitted && j.started > j.submitted) gSlotStats[s].waitNs += j.started - j.submitted;
+  j.ready = 0; j.readySlot = 255;
+  for (unsigned w = 0; w < j.waitCount; w++) {
+    const Job &k = ring[j.waits[w] % kRing];
+    if (k.fence == j.waits[w] && k.ended > j.ready) { j.ready = k.ended; j.readySlot = uint8_t(k.slot); }
+  }
+  T30MaliSlotCounts &c = gCounts[s], &n = gCountsNow[s];
+  if (s == 1 && j.heap && heapInUse(j, at)) { c.sameHeap++; n.sameHeap++; }
+  if (j.marks & T30ChainFromNext) { c.fromNext++; n.fromNext++; return; }
+  uint64_t could = j.submitted;
+  if (j.ready > could) could = j.ready;
+  if (lastEnd[s] > could) could = lastEnd[s];
+  if (at > could) { c.gaps++; n.gaps++; c.gapNs += at - could; n.gapNs += at - could; }
+}
+
+// A chain of slot 1 begins: does a fragment chain submitted before it, with lists in the same tiler heap, still wait or run? It may lose them. Counted
+// only. at: when it began. Seen late (out of NEXT), so a fragment chain that has ended since then counts too, if it is among the last ones
+bool T30Mali::heapInUse(const Job &j, uint64_t at) const
+{
+  for (uint64_t f = firstOpen; f < j.fence; f++) {
+    const Job &k = ring[f % kRing];
+    if (k.fence == f && !k.slot && k.heap == j.heap && (k.state == Queued || k.state == Running)) return true;
+  }
+  for (const T30MaliPast &p : past[0]) if (p.fence && p.fence < j.fence && p.ended > at && ring[p.fence % kRing].fence == p.fence && ring[p.fence % kRing].heap == j.heap) return true;
+  return false;
+}
+
+// The interrupt's time as the end of j. jobLine may still be busy with an end that collect() has already dealt with: a look
+// from before the last clear is not about j
+uint64_t T30Mali::lineTime(unsigned s, const Job &j, uint64_t now)
+{
+  const uint64_t at = __atomic_exchange_n(&lineAt[s], 0, __ATOMIC_ACQUIRE), from = __atomic_load_n(&lineFrom[s], __ATOMIC_RELAXED);      // good for one end
+  return from >= clearedAt[s] && at >= from && at >= j.started && at <= now ? at : now;
+}
+
+// kern.t30_gpu_queue=1: which chains have ended? Under the gate, the line masked or not. A reason for a reset, or none
+const char *T30Mali::collect()
+{
+  const char *needReset = nullptr;
+  for (unsigned turn = 0; const uint32_t raw = regs.read(JOB_INT_RAWSTAT) & kJobBits; turn++) {
+    if (turn == 8) return "the job interrupts do not clear";      // four chains at most are on the GPU: it does not answer as it should
+    uint32_t status[kSlots] = {};
+    for (unsigned s = 0; s < kSlots; s++) {
+      if (!(raw & (1u << (16 + s)))) continue;
+      status[s] = regs.read(js(s, 0x24));      // before the clear lets another chain into the slot
+      const uint32_t head = regs.read(js(s, 0x00)), tail = regs.read(js(s, 0x08));
+      note("job slot %u failed: status %#x, head %#x, tail %#x", s, status[s], head, tail);
+      jobSeen[s] = {true, status[s], head, tail};
+      if (next[s]) takeBack(s);      // refused: that is the one that failed, and the one before it ended well
+    }
+    regs.write(JOB_INT_CLEAR, raw);
+    const uint32_t state = regs.read(JOB_INT_JS_STATE);
+    const uint64_t cleared = nowNs();
+    for (unsigned s = 0; s < kSlots; s++) {
+      if (!(raw & (0x10001u << s))) continue;
+      const bool failed = raw >> (16 + s) & 1;
+      unsigned left = (state >> s & 1) + (state >> (16 + s) & 1);
+      // The slot is empty, and we cleared a good end alone: the second chain may have failed since the read of RAWSTAT. Its bit still stands
+      // and the next turn deals with it: not ended for this one. (JS_STATE still shows it in NEXT: it is in the count already)
+      if (!failed && !(state & (0x10001u << s)) && (regs.read(JOB_INT_RAWSTAT) >> (16 + s) & 1)) left++;
+      const unsigned had = (running[s] != 0) + (next[s] != 0);
+      if (left >= had) {
+        if (oddLogged++ < 20) note("job slot %u: interrupt %#x, but JS_STATE %#x shows all %u chains", s, raw, state, had);
+        continue;
+      }
+      const unsigned ended = had - left;
+      if (ended == 2) {
+        gCounts[s].together++; gCountsNow[s].together++;
+        ring[running[s] % kRing].marks |= T30ChainTogether; ring[next[s] % kRing].marks |= T30ChainTogether;
+      }
+      for (unsigned i = 0; i < ended; i++) finish(s, !failed || i + 1 < ended, !i);      // one that fails holds its slot: the first of two ended well
+      clearedAt[s] = cleared;
+      if (failed && status[s] >= 0x40) needReset = "job fault";
+    }
+    jobSeen[0].valid = jobSeen[1].valid = false;
+  }
+  return needReset;
+}
+
+// The line is masked or nothing runs: until a jobLine that is still at work on another CPU is through (a few register accesses), what it saw
+// would be taken for something about the chains to come
+void T30Mali::lineQuiet()
+{
+  __asm__ volatile("dsb sy" ::: "memory");
+  while (__atomic_load_n(&lineBusy, __ATOMIC_SEQ_CST)) { }
+  for (unsigned s = 0; s < kSlots; s++) __atomic_store_n(&lineAt[s], 0, __ATOMIC_RELAXED);
+}
+
+// The other way of handing over, nothing on the GPU. jobLine may still be at work with the old one (an interrupt more than there were ends)
+void T30Mali::queueFlip()
+{
+  __atomic_store_n(&queueOn, queueWant, __ATOMIC_SEQ_CST);
+  lineQuiet();
+  __atomic_store_n(&pendJob, 0, __ATOMIC_RELEASE);      // nothing runs: nothing in it is about a chain to come
+  regs.write(JOB_INT_MASK, kJobBits);
+  note("chains: %s", queueOn ? "a second one waits in the hardware" : "one at a time on a slot");
+}
+
+// Cache flushes (kern.t30_gpu_flush). This GPU does not snoop the CPU's caches nor they its; between the shader cores and the memory lie the
+// cores' own caches (textures, descriptors, code: read only; and a load/store cache) and the L2. The start and the end of a chain can clean
+// (write back) or clean and invalidate them all. What has to hold:
+//   (a) a fence that is done: everything the chain wrote is in memory, for the CPU and the display, which look there;
+//   (b) what the CPU wrote before a submit: no older copy of it is in any GPU cache when the chain begins;
+//   (c) what a chain wrote: no older copy in a core's own cache for the chain that waited for it. PanVK counts on it: its barrier is a new
+//       chain and nothing else.
+// 0: clean and invalidate before and after every chain. The end does (a) and (c), the start (b).
+// 1: the same, but the start's flush falls away if there has been a full one since the submit (the GPU compares the number of its newest
+//    one, LATEST_FLUSH_ID, with the one we read at the submit after the CPU's writes were in memory). (a) and (c) as before by the end's
+//    flush, (b) by whichever full flush came after the submit. This is what Linux' panfrost does on this very GPU.
+// 2, a trial: the end only cleans: (a). The start is a full flush, unless one has begun on this slot after the submit (b); then it
+//    invalidates the cores' read-only caches, which is (c) for textures. NOT covered: an old copy in a core's load/store cache of what another
+//    core wrote in an earlier chain. That can be anything a shader writes and a later chain reads as a buffer: storage buffers and images,
+//    copies made by shaders and read as uniforms or vertices, perhaps the vertex shaders' output (whether the cores read that through this
+//    cache is not known here). Arm's own driver ends chains with a clean alone on this GPU, but its user space may flush by jobs of its own,
+//    which PanVK does not. For measurements with a look at the pictures, so the boot argument does not take it.
+uint32_t T30Mali::flushes(Job &j, unsigned s)
+{
+  constexpr uint32_t kStartFull = 3u << 8, kStartShaderOther = 2u << 8, kEndFull = 3u << 12, kEndClean = 1u << 12, kReduce = 1u << 14;
+  if (flushWay == 1 && j.tagged) {
+    regs.write(js(s, 0x70), j.flushId);
+    return kStartFull | kEndFull | kReduce;
+  }
+  if (flushWay == 2) {
+    if (j.tagged && fullAt[s] > j.submitted) return kStartShaderOther | kEndClean;
+    fullAt[s] = nowNs();
+    return kStartFull | kEndClean;
+  }
+  return kStartFull | kEndFull;
+}
+
+// The slot's chain has ended; the one behind it, if there is one, runs. lineKnows: this end is the one jobLine saw
+void T30Mali::finish(unsigned slot, bool ok, bool lineKnows)
 {
   if (!running[slot]) return;
   Job &j = ring[running[slot] % kRing];
-  running[slot] = 0;
-  if (j.state == Running) {      // chains over 500 ms, the first 100: how long the slow ones take when they are let run
-    uint64_t now; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+  running[slot] = next[slot]; next[slot] = 0;
+  if (j.counted) perfAfter(j, ok);
+  const uint64_t now = nowNs();
+  const bool ran = j.state == Running;
+  j.ended = ran && lineKnows ? lineTime(slot, j, now) : now;
+  if (ran && slot < 2) past[slot][pastAt[slot]++ % T30MaliListsSeen::kPast] = {j.fence, j.jc, j.started, j.ended, uint32_t(j.heap), j.marks};
+  if (ran) {      // chains over 500 ms, the first 100: how long the slow ones take when they are let run
     if (now - j.started > 500000000ull && slowJobsLogged < 100) {
       slowJobsLogged++;
       note("job slot %u: chain %llu took %llu ms (%s)", slot, j.fence, (now - j.started) / 1000000, ok ? "done" : "failed");
     }
+    T30MaliSlotCounts &c = gCounts[slot], &n = gCountsNow[slot];
+    c.chains++; n.chains++;
+    c.lateNs += now - j.ended; n.lateNs += now - j.ended;
+    lastEnd[slot] = j.ended;
     if (gStats) {
       SlotStats &st = gSlotStats[slot];
-      const uint64_t ns = now - j.started;
+      const uint64_t ns = (running[slot] ? j.ended : now) - j.started;      // up to our look, or to where the next one's time begins
       st.chains++; st.busyNs += ns; if (ns > st.maxNs) st.maxNs = ns;
       if (!gStatsStart) gStatsStart = now;
       if (now - gStatsStart >= 10000000000ull) {
@@ -940,31 +1336,99 @@ void T30Mali::finish(unsigned slot, bool ok)
              "(%llu%%) mean %llu us max %llu ms wait %llu ms", span, a.chains, a.busyNs / 1000000, a.busyNs / 10000 / (span ? span : 1),
              a.chains ? a.busyNs / a.chains / 1000 : 0, a.maxNs / 1000000, a.waitNs / 1000000, b.chains, b.busyNs / 1000000,
              b.busyNs / 10000 / (span ? span : 1), b.chains ? b.busyNs / b.chains / 1000 : 0, b.maxNs / 1000000, b.waitNs / 1000000);
+        char text[270];
+        countsText(text, sizeof(text), gCountsNow);
+        note("queue %u flush %u: %s", queueOn, flushWay, text);
         note("heaps %llu MiB in use, %llu chunks since boot", gHeapBytes >> 20, gHeapGrown);
         const uint64_t syncs = __atomic_exchange_n(&gSyncs, 0, __ATOMIC_RELAXED), syncBytes = __atomic_exchange_n(&gSyncBytes, 0, __ATOMIC_RELAXED),
                        syncNs = __atomic_exchange_n(&gSyncNs, 0, __ATOMIC_RELAXED);
         note("imports %llu alive, %llu MiB; %llu cache syncs, %llu MiB, %llu ms", gImports, gImportBytes >> 20, syncs, syncBytes >> 20, syncNs / 1000000);
         gSlotStats[0] = gSlotStats[1] = SlotStats{};
+        gCountsNow[0] = gCountsNow[1] = T30MaliSlotCounts{};
         gStatsStart = now;
       }
     }
+    if (j.vm->active) j.vm->active--;
+    if (!ok) failure(j, slot, now);
   }
-  if (j.state == Running && j.vm->active) j.vm->active--;
+  if (chains.on) {
+    T30MaliChainRecord r = {j.fence, j.submitted, j.ready, j.started, j.ended, now, j.pid, j.picture, uint8_t(j.slot),
+                            uint8_t(j.marks | (ok ? T30ChainOk : 0) | (j.urgent ? T30ChainUrgent : 0) | (ran ? 0 : T30ChainNeverStarted)), j.readySlot, uint8_t(queueOn), flushWay};
+    chains.add(r);
+  }
   j.state = ok ? Done : Failed;
+  while (firstOpen < nextFence && ring[firstOpen % kRing].state != Queued && ring[firstOpen % kRing].state != Running) firstOpen++;
   if (j.ctx) { if (ok) j.ctx->done++; else j.ctx->failed++; }
-  for (unsigned i = 0; i < j.boCount; i++) j.bos[i]->release();
-  if (j.bos) IOFree(j.bos, j.boCount * sizeof(T30MaliBo *));
-  j.bos = nullptr; j.boCount = 0;
-  j.vm->release(); j.vm = nullptr;
-  gate->commandWakeup(ring, false);
+  if (running[slot]) {
+    Job &k = ring[running[slot] % kRing];
+    k.marks |= T30ChainFromNext;
+    begins(k, slot, j.ended);
+  }
+  j.after = dead; dead = &j;
+  if (!queueOn) settle();      // else after the next chains have started (schedule)
 }
 
-bool T30Mali::powerOn()      // panfrost_gpu_soft_reset + panfrost_gpu_power_on
+// What is left to do for chains that have ended. Letting go of BOs can mean unmapping and freeing them: the GPU need not wait for it
+void T30Mali::settle()
+{
+  if (!dead) return;
+  while (Job *j = dead) {
+    dead = j->after; j->after = nullptr;
+    for (unsigned i = 0; i < j->boCount; i++) j->bos[i]->release();
+    if (j->bos) IOFree(j->bos, j->boCount * sizeof(T30MaliBo *));
+    j->bos = nullptr; j->boCount = 0;
+    j->vm->release(); j->vm = nullptr;
+    gate->commandWakeup(j, false);      // only who waits for this chain: a picture is some 30 chains, and each used to wake every waiter
+  }
+  while (limbo && limbo->keptFor <= retiredFence()) {
+    T30MaliBo *bo = limbo;
+    limbo = bo->nextLimbo; bo->nextLimbo = nullptr;
+    if (!limbo) limboEnd = &limbo;
+    bo->vm->keptBytes -= bo->bytes;
+    bo->release();
+  }
+  if (retireWaiters && retiredFence() >= retireAt) { retireAt = ~0ull; gate->commandWakeup(&retireWaiters, false); }      // who is not through asks again
+}
+
+// A buffer's owner lets go of it. PanVK lists only some of what a chain reaches, so it stays mapped until every chain that its address space had
+// handed in by now has ended (settle), however they end. Nobody waits here. Only an open chain keeps a buffer in limbo, and its end comes by there:
+// with nothing left to do nothing is kept. A program that frees more than kMostKept meanwhile gets the rest back at once, as all did before; not at
+// a close: that is at most what it had, and nothing comes after it. In the order of time, so one may wait a little for another program's chain.
+void T30Mali::letGo(T30MaliBo *bo, bool closing)
+{
+  T30MaliVm *vm = bo->vm;
+  bo->freedAt = nowNs();
+  if (vm->lastFence <= retiredFence()) { bo->release(); return; }
+  if (!closing && vm->keptBytes + bo->bytes > kMostKept) { limboEarly++; bo->release(); return; }
+  bo->keptFor = vm->lastFence;
+  *limboEnd = bo; limboEnd = &bo->nextLimbo;
+  vm->keptBytes += bo->bytes; limboTotal++;
+}
+
+// No GPU addresses left: what is kept for this address space goes now, rather than refuse its owner a buffer it has made room for. false: there was nothing
+bool T30Mali::letGoEarly(T30MaliVm *vm)
+{
+  if (!vm->keptBytes) return false;
+  for (T30MaliBo **b = &limbo; *b;) {
+    T30MaliBo *bo = *b;
+    if (bo->vm != vm) { b = &bo->nextLimbo; continue; }
+    *b = bo->nextLimbo; bo->nextLimbo = nullptr;
+    vm->keptBytes -= bo->bytes; limboEarly++;
+    bo->release();
+  }
+  limboEnd = &limbo;
+  while (*limboEnd) limboEnd = &(*limboEnd)->nextLimbo;
+  return true;
+}
+
+bool T30Mali::powerOn(bool *fresh)      // panfrost_gpu_soft_reset + panfrost_gpu_power_on. fresh: the soft reset completed, whatever came of the rest
 {
   regs.write(GPU_IRQ_MASK, 0); regs.write(GPU_IRQ_CLEAR, 0xffffffff);
   regs.write(GPU_COMMAND, 1);
   if (!regs.wait(GPU_IRQ_RAWSTAT, 1u << 8, 1u << 8, 10000)) { note("soft reset did not complete (RAWSTAT %#x)", regs.read(GPU_IRQ_RAWSTAT)); return false; }
+  if (fresh) *fresh = true;
   regs.write(GPU_IRQ_CLEAR, 0xffffffff);
+  tune.apply(regs);
   const uint32_t part[][2] = {{0x120, 0x1a0}, {0x100, 0x180}, {0x110, 0x190}};      // L2, shader cores, tiler: PRESENT, PWRON; READY = PRESENT + 0x40
   for (auto &p : part) {
     const uint32_t present = regs.read(p[0]);
@@ -979,7 +1443,7 @@ bool T30Mali::powerOn()      // panfrost_gpu_soft_reset + panfrost_gpu_power_on
   if (!counting && (was || !resets)) note("CYCLE_COUNT_START: the counters did not start in 10 ms (GPU_STATUS %#x)", regs.read(GPU_STATUS));
   regs.write(GPU_IRQ_CLEAR, 0xffffffff); regs.write(JOB_INT_CLEAR, 0xffffffff); regs.write(MMU_INT_CLEAR, 0xffffffff);
   regs.write(GPU_IRQ_MASK, 1u | (1u << 7));      // GPU_FAULT, MULTIPLE_GPU_FAULTS
-  regs.write(JOB_INT_MASK, 0x00030003u);      // done and failed of slots 0 and 1
+  regs.write(JOB_INT_MASK, kJobBits);
   regs.write(MMU_INT_MASK, 0x00ff00ffu);
   return true;
 }
@@ -991,16 +1455,335 @@ uint64_t T30Mali::counter(uint32_t lo)
   return uint64_t(hi) << 32 | low;
 }
 
-void T30Mali::reset(const char *why)
+void T30Mali::reset(const char *why, bool failure)
 {
   regs.write(GPU_IRQ_MASK, 0); regs.write(JOB_INT_MASK, 0); regs.write(MMU_INT_MASK, 0);
-  for (unsigned s = 0; s < kSlots; s++) finish(s, false);
-  for (unsigned n = 0; n < kAs; n++) if (owner[n]) { owner[n]->slot = -1; owner[n]->faulty = false; owner[n] = nullptr; }
+  perf.armed = false;      // the reset clears the counters' registers; no dump of a chain that hangs
+  lineQuiet();
+  if (queueOn) {      // a chain in NEXT that has not begun runs after the reset; what has ended by now has ended well or not by itself
+    for (unsigned s = 0; s < kSlots; s++) if (next[s]) takeBack(s);
+    collect();
+  }
+  // What ends here was on the GPU. If no chain is known as the cause, each of them gets an entry in the table of failures
+  resetWhy = why; resetBlames = !faults.fresh() && !(hung && (running[0] == hung || running[1] == hung));
+  for (unsigned s = 0; s < kSlots; s++) while (running[s]) finish(s, false);
+  resetWhy = nullptr;
+  if (failure && !faults.fresh()) faults.add(nowNs())->why = why;
+  for (T30MaliFaultLook &m : mmuSeen) m.valid = false;
+  fullAt[0] = fullAt[1] = 0;
+  bool fresh = false;      // the soft reset took place
+  const bool ok = powerOn(&fresh);
+  // If it did not, a chain may still run. Its memory is let go of after this (settle, or when its client goes), and no address space has a
+  // slot by then, so nobody would unmap it for the GPU: they are taken from the GPU now, and that chain faults
+  for (unsigned n = 0; n < kAs; n++) if (owner[n]) { if (!fresh) unbind(n); owner[n]->slot = -1; owner[n]->faulty = false; owner[n] = nullptr; }
   faultyMask = 0;
-  const bool ok = powerOn();
   __atomic_store_n(&pendGpu, 0, __ATOMIC_RELEASE); __atomic_store_n(&pendMmu, 0, __ATOMIC_RELEASE); __atomic_store_n(&pendJob, 0, __ATOMIC_RELEASE);
   resets++;
+  if (failure) faults.close(resets, why, ok);
   note("GPU reset (%s) %s; resets so far %llu", why, ok ? "done" : "FAILED", resets);
+}
+
+// ---------------------------------------------------------------------------------------------------------------- failures
+
+// The address space n is off already: nothing here delays that. The buffers are searched only when the address is handed out
+void T30Mali::mmuFault(unsigned n, uint32_t status, uint64_t address, bool bus)
+{
+  T30MaliFaultLook &m = mmuSeen[n];
+  const uint32_t before = m.valid && owner[n] && m.vm == owner[n]->id ? m.count : 0;
+  m = {};
+  m.valid = true; m.count = before + 1; m.bus = bus; m.status = status; m.address = address; m.at = nowNs();
+  m.outside = address < kVaStart || address >= kVaEnd;
+  m.ringKept = unmaps.ring; m.unmaps = unmaps.kept(); m.since = unmaps.oldest();
+  T30MaliVm *vm = owner[n];
+  if (!vm) return;
+  m.vm = vm->id;
+  const uint64_t on[4] = {running[0], next[0], running[1], next[1]};      // a chain still in NEXT has begun: the others were taken back
+  for (unsigned i = 0; i < 4; i++) if (on[i] && ring[on[i] % kRing].vm == vm) m.chain[i] = on[i];
+  if (const T30MaliUnmap *u = unmaps.find(vm->id, address)) { m.unmapped = true; m.was = *u; }
+  for (unsigned i = 0; i < vm->count && !m.live; i++)
+    if (address >= vm->ranges[i].start && address < vm->ranges[i].end) { m.live = true; m.liveStart = vm->ranges[i].start; m.liveBytes = vm->ranges[i].end - m.liveStart; }
+  if (!m.live) return;
+  // Its buffer: in the table of a connection with chains here, or, freed by its handle, only kept for chains
+  const T30MaliBo *bo = nullptr;
+  for (const T30MaliBo *b = limbo; b && !bo; b = b->nextLimbo) if (b->vm == vm && b->va == m.liveStart) bo = b;
+  for (T30MaliBo *b = vm->heaps; b && !bo; b = b->nextHeap) if (b->va == m.liveStart) bo = b;
+  const T30MaliContext *looked = nullptr;
+  for (uint64_t f = firstOpen; f < nextFence && !bo; f++) {
+    const Job &j = ring[f % kRing];
+    if (j.fence != f || j.vm != vm) continue;
+    if (j.ctx && j.ctx != looked) {
+      looked = j.ctx;
+      for (unsigned i = 0; i < looked->count && !bo; i++) if (looked->table[i].bo && looked->table[i].bo->va == m.liveStart) bo = looked->table[i].bo;
+    }
+    for (unsigned i = 0; i < j.boCount && !bo; i++) if (j.bos[i]->va == m.liveStart) bo = j.bos[i];
+  }
+  if (!bo) return;
+  const uint64_t off = address - bo->va;
+  m.liveBytes = bo->bytes; m.liveFreed = bo->freedAt; m.liveKind = bo->kind(); m.pastEnd = off >= bo->bytes;
+  m.noMemory = bo->chunks && !m.pastEnd && !bo->chunks[off / kChunk];
+}
+
+// The chain on slot 0 has met a fault in its tile lists, its address space is off. Some 2,000 words are read, once for each such fault
+void T30Mali::listsLook(const T30MaliVm *vm, const T30ListLook &l, uint64_t fault)
+{
+  T30MaliListsSeen &t = faults.newLists();
+  t.fence = running[0]; t.look = l;
+  for (unsigned s = 0; s < 2; s++) { t.head[s] = regs.read(js(s, 0x00)); t.next[s] = regs.read(js(s, 0x40)); t.status[s] = regs.read(js(s, 0x24)); }
+  t.raw = regs.read(JOB_INT_RAWSTAT); t.state = regs.read(JOB_INT_JS_STATE);
+  t.flushNow = regs.read(GPU_LATEST_FLUSH_ID); t.flushJob = ring[running[0] % kRing].flushId; t.odd = oddLogged;
+  for (unsigned s = 0; s < 2; s++) for (unsigned i = 0; i < T30MaliListsSeen::kPast; i++) t.past[s][i] = past[s][i];
+  for (unsigned i = 0; i < T30MaliListsSeen::kWords; i++) if (!vm->word((l.header & ~127ull) + i * 4, &t.block[i])) t.block[i] = 0;
+  const unsigned all = IOMin(l.headerBytes / 8, 4096u);
+  t.value = T30ListLook::valueOf(fault, l.list);
+  t.tailAt = all > T30MaliListsSeen::kTail ? all - T30MaliListsSeen::kTail : 0;
+  for (; t.headers < all; t.headers++) {
+    uint32_t a = 0, b = 0;
+    if (!vm->word(l.list + t.headers * 8, &a) || !vm->word(l.list + t.headers * 8 + 4, &b)) break;
+    if ((a | b) && !t.set++) t.firstSet = t.headers;
+    if (t.value && ((a & 0xfc000000) == t.value || (b & 0xfc000000) == t.value) && !t.holders++) { t.holder = t.headers; t.held[0] = a; t.held[1] = b; }
+    if (t.headers >= t.tailAt) { t.tail[t.headers - t.tailAt][0] = a; t.tail[t.headers - t.tailAt][1] = b; }
+  }
+}
+
+// From finish(): j was on the GPU and has not ended well
+void T30Mali::failure(const Job &j, unsigned slot, uint64_t now)
+{
+  const bool inReset = resetWhy, own = !inReset || j.fence == hung;
+  if (inReset) faults.taken(j.pid);
+  if (!own && !resetBlames) return;      // counted with the one that brought the reset
+  T30MaliFault &f = *faults.add(now);
+  f.why = j.fence == hung ? "timeout" : inReset ? resetWhy : jobSeen[slot].valid && jobSeen[slot].status < 0x40 ? "job stopped" : "job fault";
+  f.flags = uint8_t((own ? T30FaultOwn : 0) | (inReset ? T30FaultInReset : 0) | (j.marks & T30ChainFromNext ? T30FaultFromNext : 0) | (j.urgent ? T30FaultUrgent : 0));
+  f.fence = j.fence; f.jc = j.jc; f.submitted = j.submitted; f.heap = uint32_t(j.heap); f.slot = uint8_t(slot); f.pid = j.pid;
+  f.ranNs = j.ended > j.started ? j.ended - j.started : 0;
+  T30MaliFaultLog::name(f.name, j.vm->who[0] ? j.vm->who : j.pid ? "?" : "T30Mali");
+  f.job = jobSeen[slot];
+  // Its address space may be on again by now for a chain of the other slot (acquire), and that one has nothing to do with the fault. j.started
+  // cannot tell them apart: that of a chain from NEXT is set when the end of the one before it is seen, perhaps after the fault
+  if (j.vm->slot >= 0)
+    if (const T30MaliFaultLook &m = mmuSeen[j.vm->slot]; m.valid && m.vm == j.vm->id && m.about(j.fence)) f.mmu = m;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- counters
+
+static T30Mali *gPerfDevice;      // set in start, before the switches are there
+
+int T30Mali::perfSet(bool on)      // under the gate
+{
+  if (on == perf.on) return 0;
+  if (!on) { perfStop(nullptr); schedule(); return 0; }
+  if (!perf.log.ring) perf.log.ring = static_cast<T30MaliPerfRecord *>(IOMallocZero(kT30PerfRecords * sizeof(T30MaliPerfRecord)));
+  if (!perf.log.ring) return ENOMEM;
+  if (!perf.log.layout(params.mem_features, params.shader_present)) { note("counters: %u blocks, more than a record holds", perf.log.head.blocks); return ENOTSUP; }
+  if (!perf.map) {
+    if (!perf.ctx) perf.ctx = T30MaliContext::create(this);
+    if (!perf.ctx) return ENOMEM;
+    if (!perf.dump.handle && perf.ctx->boCreate(4096, T30MaliBoNoExec, &perf.dump) != kIOReturnSuccess) { perf.dump = {}; return ENOMEM; }
+    perf.map = perf.ctx->lookup(perf.dump.handle)->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    if (!perf.map) return ENOMEM;
+  }
+  perf.armed = false;
+  perf.on = true;
+  perf.ctx->vm->active++;      // its address space keeps its slot while the counters are on
+  note("counters on: chains run one at a time; %u blocks (%u L2, %u cores with holes)", perf.log.head.blocks, perf.log.head.l2Blocks, perf.log.head.coreBlocks);
+  return 0;
+}
+
+void T30Mali::perfStop(const char *why)
+{
+  if (!perf.on) return;
+  PerfUnit::off(regs);
+  perf.on = perf.armed = false;
+  perf.ctx->vm->active--;
+  note("counters off after %llu chains, %llu failures%s%s", perf.log.head.total, perf.log.head.failures, why ? ": " : "", why ? why : "");
+}
+
+void T30Mali::perfBefore(Job &j)      // the GPU idle, j about to start
+{
+  T30MaliVm *vm = perf.ctx->vm;
+  if (vm->faults) return perfStop("MMU fault in the counters' address space");
+  if (!perf.armed || vm->slot < 0) {
+    if (!acquire(vm)) return perfStop("no address space");
+    PerfUnit::arm(regs, perf.dump.gpu_va, unsigned(vm->slot));
+    perf.armed = true;
+  }
+  PerfUnit::clear(regs);
+  j.counted = true;
+  j.startCycles = counter(GPU_CYCLE_COUNT_LO);
+}
+
+void T30Mali::perfAfter(Job &j, bool ok)      // j done, nothing else on the GPU
+{
+  j.counted = false;
+  if (!perf.on || !perf.armed || j.state != Running) return;
+  const uint64_t cycles = counter(GPU_CYCLE_COUNT_LO);
+  uint64_t now; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+  perf.log.mark(perfDump());
+  __asm__ volatile("dsb sy" ::: "memory");
+  if (!PerfUnit::sample(regs, perf.dump.gpu_va)) {
+    perf.log.head.failures++;
+    return perfStop("a dump did not complete");
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+  T30MaliPerfRecord *r = perf.log.next();
+  r->fence = j.fence; r->jc = j.jc; r->startNs = j.started; r->endNs = now; r->startCycles = j.startCycles; r->endCycles = cycles;
+  r->pid = j.ctx ? j.ctx->pid : -1; r->slot = j.slot; r->ok = ok;
+  perf.log.take(r, perfDump());
+}
+
+static int perfSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  int v = d && d->perf.on;
+  int error = sysctl_handle_int(oidp, &v, 0, req);
+  if (error || !req->newptr) return error;
+  if (v < 0 || v > 1) return EINVAL;
+  if (!d) return ENXIO;
+  d->gated([&]() -> IOReturn { error = d->perfSet(v != 0); return kIOReturnSuccess; });
+  return error;
+}
+// Without the gate: the ring is never freed, and copying out may wait for the caller's pages. While the counters run, the records
+// being written at that moment can come out torn.
+static int perfRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  if (!d || !d->perf.log.ring) return ENOENT;
+  return d->perf.log.read([&](const void *p, size_t n) -> int { return SYSCTL_OUT(req, p, n); });
+}
+
+static int tuneSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  if (!d) return ENXIO;
+  char text[160];
+  d->gated([&]() -> IOReturn { d->tune.print(text); return kIOReturnSuccess; });
+  int error = sysctl_handle_string(oidp, text, sizeof(text), req);
+  if (error || !req->newptr) return error;
+  bool good = false;
+  d->gated([&]() -> IOReturn { good = d->tune.parse(text); if (good) d->schedule(); return kIOReturnSuccess; });
+  return good ? 0 : EINVAL;
+}
+
+// 0 or 1. The other way begins once the chains on the GPU are through (place)
+static int queueSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  int v = d ? int(d->queueWant) : 0;
+  const int error = sysctl_handle_int(oidp, &v, 0, req);
+  if (error || !req->newptr) return error;
+  if (v < 0 || v > 1) return EINVAL;
+  if (!d) return ENXIO;
+  d->gated([&]() -> IOReturn { d->queueWant = uint32_t(v); d->schedule(); return kIOReturnSuccess; });
+  return 0;
+}
+// 0, 1 or 2, for the chains handed over from now on; those submitted before the switch begin with a full flush
+static int flushSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  int v = d ? int(d->flushWay) : 0;
+  const int error = sysctl_handle_int(oidp, &v, 0, req);
+  if (error || !req->newptr) return error;
+  if (v < 0 || v > 2) return EINVAL;
+  if (!d) return ENXIO;
+  d->gated([&]() -> IOReturn {
+    if (d->flushWay == uint32_t(v)) return kIOReturnSuccess;
+    for (unsigned i = 0; i < kRing; i++) d->ring[i].tagged = false;
+    d->flushWay = uint32_t(v); d->flushSince = d->nextFence - 1;
+    d->fullAt[0] = d->fullAt[1] = 0;
+    d->note("cache flushes: way %d%s", v, v == 2 ? " (a trial: chains may find old data)" : "");
+    return kIOReturnSuccess;
+  });
+  return 0;
+}
+static int queueCounts(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  if (!d) return ENXIO;
+  char text[640];
+  d->gated([&]() -> IOReturn {
+    int n = snprintf(text, sizeof(text), "queue %u flush %u, %llu ms: ", d->queueOn, d->flushWay, (nowNs() - gCountsStart) / 1000000);
+    countsText(text + n, sizeof(text) - unsigned(n), gCounts);
+    n = int(strlen(text));
+    uint64_t kept = 0, bytes = 0;
+    for (const T30MaliBo *b = d->limbo; b; b = b->nextLimbo) { kept++; bytes += b->bytes; }
+    snprintf(text + n, sizeof(text) - unsigned(n), "; %llu of slot 1 began in a tiler heap that an earlier fragment chain still needed; freed buffers kept for chains: "
+             "%llu now (%llu KiB), %llu since the start, %llu let go early", gCounts[1].sameHeap, kept, bytes >> 10, d->limboTotal, d->limboEarly);
+    return kIOReturnSuccess;
+  });
+  const int error = sysctl_handle_string(oidp, text, sizeof(text), req);
+  if (error || !req->newptr) return error;
+  d->gated([&]() -> IOReturn { gCounts[0] = gCounts[1] = T30MaliSlotCounts{}; gCountsStart = nowNs(); return kIOReturnSuccess; });
+  return 0;
+}
+static int chainsSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  int v = d && d->chains.on;
+  int error = sysctl_handle_int(oidp, &v, 0, req);
+  if (error || !req->newptr) return error;
+  if (v < 0 || v > 1) return EINVAL;
+  if (!d) return ENXIO;
+  d->gated([&]() -> IOReturn {
+    T30MaliChainLog &l = d->chains;
+    if (v && !l.ring) l.ring = static_cast<T30MaliChainRecord *>(IOMallocZero(kT30ChainRecords * sizeof(T30MaliChainRecord)));
+    if (v && !l.ring) { error = ENOMEM; return kIOReturnSuccess; }
+    if (v && !l.on) l.total = 0;
+    l.on = v != 0;
+    return kIOReturnSuccess;
+  });
+  return error;
+}
+static int chainsRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  if (kauth_cred_getuid(kauth_cred_get())) return EPERM;      // what every process sends, and 128 KB copied under the gate
+  if (!d || !d->chains.ring) return ENOENT;
+  void *copy = IOMalloc(T30MaliChainLog::kBytes);      // copying out may wait for the caller's pages: not under the gate
+  if (!copy) return ENOMEM;
+  uint64_t bytes = 0;
+  d->gated([&]() -> IOReturn { bytes = d->chains.copy(copy, d->queueOn, d->flushWay, nowNs()); return kIOReturnSuccess; });
+  const int error = SYSCTL_OUT(req, copy, bytes);
+  IOFree(copy, T30MaliChainLog::kBytes);
+  return error;
+}
+
+static int faultsRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  T30Mali *d = gPerfDevice;
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  if (!d) return ENXIO;
+  // copied under the gate (4 KB), made into text and copied out without it
+  T30MaliFaultLog *copy = static_cast<T30MaliFaultLog *>(IOMallocZero(sizeof(T30MaliFaultLog)));
+  char *text = static_cast<char *>(IOMallocZero(T30MaliFaultLog::kText));
+  int error = ENOMEM;
+  if (copy && text) {
+    uint64_t total = 0, kept = 0, oldest = 0;
+    d->gated([&]() -> IOReturn { *copy = d->faults; total = d->unmaps.total; kept = d->unmaps.kept(); oldest = d->unmaps.oldest(); return kIOReturnSuccess; });
+    const unsigned bytes = copy->print(text, T30MaliFaultLog::kText, nowNs(), total, kept, oldest);
+    error = SYSCTL_OUT(req, text, bytes);
+  }
+  if (copy) IOFree(copy, sizeof(T30MaliFaultLog));
+  if (text) IOFree(text, T30MaliFaultLog::kText);
+  return error;
+}
+
+static IOLock *gPeekLock;
+static int peekSwitch(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  static Area page; static uint64_t at;      // two callers at once: the lock keeps address and page together
+  if (!gPerfDevice || !gPeekLock) return ENXIO;
+  IOLockLock(gPeekLock);
+  uint64_t v = at && page.map ? page.read(uint32_t(at & 0xfff)) : 0;
+  int error = sysctl_handle_quad(oidp, &v, 0, req);
+  if (!error && req->newptr) {
+    if (!T30Peek::allowed(v)) error = EPERM;
+    else {
+      if (!page.map || (at & ~0xfffull) != (v & ~0xfffull)) { at = 0; OSSafeReleaseNULL(page.map); page.open(v & ~0xfffull, 0x1000); }
+      if (page.map) at = v; else error = ENOMEM;
+    }
+  }
+  IOLockUnlock(gPeekLock);
+  return error;
 }
 
 void T30Mali::contextClosed(T30MaliContext *ctx)
@@ -1022,7 +1805,7 @@ T30MaliContext *T30MaliContext::create(T30Mali *dev)
 
 void T30MaliContext::close()
 {
-  for (unsigned i = 0; i < count; i++) OSSafeReleaseNULL(table[i].bo);
+  for (unsigned i = 0; i < count; i++) if (T30MaliBo *bo = table[i].bo) { table[i].bo = nullptr; dev->letGo(bo, true); }      // its chains still run
   if (dev) dev->contextClosed(this);
   OSSafeReleaseNULL(vm);
 }
@@ -1078,10 +1861,10 @@ IOReturn T30MaliContext::boImport(uint64_t bytes, IOMemoryDescriptor *mem, Span 
   if (rc != kIOReturnSuccess) return rc;
   T30MaliBo *bo = T30MaliBo::make();
   if (!bo) return kIOReturnNoMemory;
-  bo->vm = vm; vm->retain();
+  bo->vm = vm; vm->retain(); bo->pid = pid;
   bo->bytes = bytes; bo->flags = T30MaliBoNoExec;
   // whole 16 KiB of GPU addresses, as every BO; only the pages themselves are mapped
-  if (!vm->reserve((bytes + kBoAlign - 1) & ~(kBoAlign - 1), false, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
+  if (!dev->reserve(vm, (bytes + kBoAlign - 1) & ~(kBoAlign - 1), false, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
   bo->mapped = true;
   if (!vm->map(bo->va, mem, bytes, false)) { bo->release(); return kIOReturnNoMemory; }
   bo->mem = mem; bo->spans = spans; bo->spanCount = spanCount;
@@ -1100,7 +1883,7 @@ IOReturn T30MaliContext::boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCr
   if (slot != kIOReturnSuccess) return slot;
   T30MaliBo *bo = T30MaliBo::make();
   if (!bo) return kIOReturnNoMemory;
-  bo->vm = vm; vm->retain();
+  bo->vm = vm; vm->retain(); bo->pid = pid;
   bo->bytes = bytes; bo->flags = flags;
   if (heap) {
     bo->chunkCount = unsigned((bytes + kChunk - 1) / kChunk);
@@ -1119,7 +1902,7 @@ IOReturn T30MaliContext::boCreate(uint64_t bytes, uint32_t flags, T30MaliAbiBoCr
     bo->mem = made;
   }
   const bool exec = !(flags & T30MaliBoNoExec);
-  if (!vm->reserve(bytes, exec, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
+  if (!dev->reserve(vm, bytes, exec, &bo->va)) { bo->va = 0; bo->release(); return kIOReturnNoSpace; }
   bo->mapped = true;
   if (!heap && !vm->map(bo->va, bo->mem, bytes, exec)) { bo->release(); return kIOReturnNoMemory; }
   publish(index, bo, reply);
@@ -1131,13 +1914,13 @@ IOReturn T30MaliContext::boFree(uint64_t handle)
   T30MaliBo *bo = lookup(handle);
   if (!bo) return kIOReturnBadArgument;
   table[(handle & 0xfffff) - 1].bo = nullptr;
-  bo->release();      // chains that listed it keep it until they are done
+  dev->letGo(bo);
   return kIOReturnSuccess;
 }
 
 IOReturn T30MaliContext::submit(const T30MaliAbiSubmit *s, const uint64_t *handles, uint64_t *fence, bool urgent)
 {
-  if (!vm || s->reserved || (s->requirements & ~uint32_t(T30MaliSubmitFragment)) || s->bo_count > T30MaliMaxSubmitBos ||
+  if (!vm || s->reserved || (s->requirements & ~uint32_t(T30MaliSubmitFragment | T30MaliSubmitPassFailed)) || s->bo_count > T30MaliMaxSubmitBos ||
       s->wait_count > T30MaliMaxWaitFences || !s->jc || (s->jc & 63))
     return kIOReturnBadArgument;
   for (unsigned w = 0; w < s->wait_count; w++) if (dev->fenceState(s->wait_fences[w]) < 0) return kIOReturnBadArgument;
@@ -1155,10 +1938,18 @@ IOReturn T30MaliContext::submit(const T30MaliAbiSubmit *s, const uint64_t *handl
     for (unsigned i = 0; i < s->bo_count; i++) { bos[i]->retain(); bos[i]->lastFence = f; }
   }
   j = {};
+  for (unsigned i = 0; i < s->bo_count && !j.heap; i++) if (bos[i]->chunks) j.heap = uint64_t(vm->id) << 32 | bos[i]->va;
+  if (dev->flushWay) {
+    __asm__ volatile("dsb sy" ::: "memory");      // the CPU's writes are in memory before a flush can count as one that came after them
+    j.tagged = dev->retiredFence() >= dev->flushSince;      // the chains before the switch flushed otherwise at their ends
+    if (dev->flushWay == 1) j.flushId = dev->regs.read(GPU_LATEST_FLUSH_ID);
+  }
   j.fence = f; j.jc = s->jc; j.slot = (s->requirements & T30MaliSubmitFragment) ? 0 : 1; j.state = T30Mali::Queued;
   absolutetime_to_nanoseconds(mach_absolute_time(), &j.submitted);
-  j.ctx = this; j.vm = vm; vm->retain(); j.bos = bos; j.boCount = s->bo_count; j.waitCount = s->wait_count; j.urgent = urgent;
-  memcpy(j.waits, s->wait_fences, sizeof(j.waits));
+  j.ctx = this; j.vm = vm; vm->retain(); vm->lastFence = f; j.bos = bos; j.boCount = s->bo_count; j.urgent = urgent;
+  j.pid = pid; j.picture = uint32_t(gHold.ended); j.readySlot = 255;
+  for (unsigned w = 0; w < s->wait_count; w++)
+    if (!(s->requirements & T30MaliSubmitPassFailed) || dev->fenceState(s->wait_fences[w]) != T30Mali::Failed) j.waits[j.waitCount++] = s->wait_fences[w];
   dev->nextFence++;
   *fence = f;
   gHold.submitted(pid, f);
@@ -1166,15 +1957,7 @@ IOReturn T30MaliContext::submit(const T30MaliAbiSubmit *s, const uint64_t *handl
   return kIOReturnSuccess;
 }
 
-uint64_t T30Mali::retiredFence()
-{
-  const uint64_t first = nextFence > kRing ? nextFence - kRing : 1;
-  for (uint64_t f = first; f < nextFence; f++) {
-    const Job &j = ring[f % kRing];
-    if (j.fence == f && (j.state == Queued || j.state == Running)) return f - 1;
-  }
-  return nextFence - 1;
-}
+uint64_t T30Mali::retiredFence() { return firstOpen - 1; }
 
 // The display's GPU fence protocol (NativeGopDisplay: gpuFence, gpuRetired, waitGpuFence; the names are upstream's Sm8750Gpu's):
 // WindowServer swaps a frame when its command buffer is scheduled, not when the GPU finished it, so the display asks for the newest
@@ -1216,7 +1999,11 @@ IOReturn T30Mali::callPlatformFunction(const OSSymbol *name, bool waitForFunctio
         uint64_t step = 0;
         nanoseconds_to_absolutetime(50000000ull, &step);      // also look again every 50 ms
         AbsoluteTime at; at = IOMin(until, now + step);
-        if (gate->commandSleep(ring, at, THREAD_UNINT) == THREAD_INTERRUPTED) return kIOReturnAborted;
+        retireWaiters++;      // for this fence and all before it
+        if (fence < retireAt) retireAt = fence;
+        const int slept = gate->commandSleep(&retireWaiters, at, THREAD_UNINT);
+        retireWaiters--;
+        if (slept == THREAD_INTERRUPTED) return kIOReturnAborted;
       }
     });
     if (status) *status = st;
@@ -1384,7 +2171,7 @@ IOReturn T30MaliContext::waitFence(uint64_t fence, uint64_t timeoutNs, int32_t *
     if (st == T30Mali::Failed) { *result = -1; return kIOReturnSuccess; }
     if (!timeoutNs) { *result = 1; return kIOReturnSuccess; }
     AbsoluteTime at; at = deadline;
-    const IOReturn w = dev->gate->commandSleep(dev->ring, at, THREAD_ABORTSAFE);
+    const IOReturn w = dev->gate->commandSleep(&dev->ring[fence % kRing], at, THREAD_ABORTSAFE);      // finish() is the only way out of Queued and Running
     if (w == THREAD_TIMED_OUT) {
       const int again = dev->fenceState(fence);
       *result = again == T30Mali::Done ? 0 : again == T30Mali::Failed ? -1 : 1;
@@ -1419,6 +2206,7 @@ bool T30Mali::start(IOService *provider)
   if (!armcpu_spi_attach) { note("the kernel has no armcpu_spi_attach: not started"); return false; }
   ring = static_cast<Job *>(IOMallocZero(kRing * sizeof(Job)));
   turnLock = IOLockAlloc();
+  unmaps.ring = static_cast<T30MaliUnmap *>(IOMallocZero(kT30Unmaps * sizeof(T30MaliUnmap)));      // kept for good; the driver does without
   if (!ring) return false;
   if (!regs.open(kMali, 0x4000)) { note("cannot map the GPU: not started"); return false; }
   T30MaliAbiParams &p = params;
@@ -1435,7 +2223,7 @@ bool T30Mali::start(IOService *provider)
   p.l2_present = uint64_t(regs.read(0x124)) << 32 | regs.read(0x120);
   p.stack_present = uint64_t(regs.read(0xe04)) << 32 | regs.read(0xe00);
   p.nr_core_groups = 1;
-  p.features = T30MaliFeatureImport;
+  p.features = T30MaliFeatureImport | T30MaliFeaturePassFailed;
   p.va_start = kVaStart; p.va_end = kVaEnd; p.max_bo_bytes = kMaxBo;
   uint64_t freq; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq)); p.timestamp_frequency = freq;
   if ((p.gpu_id >> 16) != 0x9093 || (p.mmu_features & 0xff) < 48 || (p.as_present & 0xff) != 0xff) {
@@ -1483,6 +2271,27 @@ bool T30Mali::start(IOService *provider)
   gHold.on = number("t30-hold", 1) != 0;
   sysctl_register_oid(&sysctl__kern_t30_hold);
   sysctl_register_oid(&sysctl__kern_t30_hold_counts);
+  gPerfDevice = this;
+  sysctl_register_oid(&sysctl__kern_t30_perf);
+  sysctl_register_oid(&sysctl__kern_t30_perf_log);
+  sysctl_register_oid(&sysctl__kern_t30_gpu_tune);
+  const uint32_t flushAt = number("t30-gpu-flush", 0), queueAt = number("t30-gpu-queue", 0);
+  gated([&]() -> IOReturn {
+    if (flushAt <= 1) flushWay = flushAt;      // the trial way only by hand
+    if (queueAt <= 1) queueWant = queueAt;
+    gCountsStart = nowNs();
+    schedule();
+    return kIOReturnSuccess;
+  });
+  if (queueOn || flushWay) note("queue %u, flush %u", queueOn, flushWay);
+  sysctl_register_oid(&sysctl__kern_t30_gpu_queue);
+  sysctl_register_oid(&sysctl__kern_t30_gpu_flush);
+  sysctl_register_oid(&sysctl__kern_t30_gpu_counts);
+  sysctl_register_oid(&sysctl__kern_t30_chains);
+  sysctl_register_oid(&sysctl__kern_t30_chains_log);
+  sysctl_register_oid(&sysctl__kern_t30_gpu_faults);
+  gPeekLock = IOLockAlloc();
+  sysctl_register_oid(&sysctl__kern_t30_peek);
   registerService();
   if (number("t30-metal", 0)) publishAccelerator();
   if (number("t30-gpu", 0) >= 6 && number("t30-mali-test", 1)) selfTest();
@@ -1570,7 +2379,9 @@ bool AGXDeviceUserClient::start(IOService *provider)
     setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
   }
   const int32_t pid = proc_selfpid();
-  dev->gated([&]() -> IOReturn { ctx = T30MaliContext::create(dev); if (ctx) ctx->pid = pid; return kIOReturnSuccess; });
+  char name[17] = {};
+  proc_selfname(name, sizeof(name));      // now: at a fault it would need the kernel's list of processes
+  dev->gated([&]() -> IOReturn { ctx = T30MaliContext::create(dev); if (ctx) { ctx->pid = pid; memcpy(ctx->vm->who, name, 16); } return kIOReturnSuccess; });
   return ctx;
 }
 

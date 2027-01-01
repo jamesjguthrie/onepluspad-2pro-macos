@@ -1,12 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build T30MaliMetal.bundle (the Metal plugin of T30Mali's AGXAccelerator) on the build host (nas, ~/doogee-macos).
+# Build T30MaliMetal.bundle (the Metal plugin of T30Mali's AGXAccelerator) on the build host (~/doogee-macos).
 # usage: build.sh PANVK_PAYLOAD_TAR   (e.g. build/panvk/pay-vkm23.tar: PanVK + libt30vkentry, already signed and trusted). No default: THIS copy of PanVK is
 # the one the desktop runs, so after every new PanVK the bundle has to be built again (metal17 to metal41 carried an old one unnoticed).
 #   -> build/t30metal/out/T30MaliMetal.bundle and build/t30metal/out/cdhash-files.txt (the Mach-O files the trust cache needs)
 # Upstream 0.14.1's recipe (tools/build-support/metal.py, graphics.py): NativeMetal's frontend + abort reporter (MIT, compiled from
-# up14/userland/metal/NativeMetal unchanged) and its Rust bridge over metal2vulkan (m2v-t30: the 46e7cc96 pin with upstream's
-# userland/metal/patches applied, as the probe uses), our plugin (T30MaliMetalPlugin.mm), linked as a bundle against a stub IOGPU.
+# up14/userland/metal/NativeMetal with frontend-patches/) and its Rust bridge over metal2vulkan (m2v-t30: the 46e7cc96 pin with upstream's
+# userland/metal/patches and our m2v-patches applied), our plugin (T30MaliMetalPlugin.mm), linked as a bundle against a stub IOGPU.
 # Differences from upstream: -mcpu=cortex-a55+pauth everywhere (the T30's ISA; clang's arm64e default apple-m1 has SHA3/LRCPC2), PanVK
 # through libt30vkentry.dylib instead of Turnip, one ad-hoc signature (rcodesign) whose CDHashes go into the boot image's trust cache.
 set -eu

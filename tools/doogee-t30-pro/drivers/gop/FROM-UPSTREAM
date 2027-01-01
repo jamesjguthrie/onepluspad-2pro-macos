@@ -10,3 +10,6 @@ Changes for the T30 port:
   frame-presented notifications (the host test part not taken).
 - NativeGopDisplay.cpp: at WindowServer's first frame, t30ReleaseScreenTrace() stops our kernel's start-up screen trace
   (XNU_SCREEN_TRACE), which otherwise keeps drawing every exec step over the frames.
+- NativeGopDisplay.cpp: ProductName "Doogee T30 Pro" (upstream: its own tablet). The ID numbers stay: macOS keeps the display settings by them.
+- NativeGopDisplay.cpp + T30Light.h, T30LightDriver.h (ours): the panel's light goes off with the display and comes back after the first new
+  picture (machdep.t30_light, 0 at each start; work/powerkey/backlight/PLAN.md)

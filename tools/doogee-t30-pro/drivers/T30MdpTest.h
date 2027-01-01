@@ -7,12 +7,14 @@
 //   4  the same as often as a desktop would: every 33 ms for 10 s;  5  one after the other for 10 s: what does the memory traffic do to the rest?
 //   6  through the display's address translator with tables of our own: first pages mixed up within the piece, then pages from anywhere;
 //   7  the desktop's way (T30MdpDesk.h) with pictures of our own in pages from anywhere, onto the piece: ten pictures in eight slots, then 100 times;
-//   8  (T30Mdp.cpp) as the display asks for it: requests with memory as WindowServer's, three buffers in turn.
+//   8  (T30Mdp.cpp) as the display asks for it: requests with memory as WindowServer's, three buffers in turn;
+//   9  enlarging: 1920x1200 to 2560x1600 on the way, by both ways through the chip (T30MdpUnit.h), with a picture of its own (T30MdpRamps.h); then as in stage 8.
 // Every pixel of the picture has a value of its own, so that a wrong one tells where it came from; everything around the target holds a pattern,
 // 16 MB on either side, so that a write to the wrong place is seen.
 #ifndef T30_MDP_TEST_H
 #define T30_MDP_TEST_H
 #include "T30MdpDesk.h"
+#include "T30MdpRamps.h"
 
 namespace t30mdp {
 struct Layout {      // offsets in the piece
@@ -38,7 +40,7 @@ public:
   int run(int stage, uint32_t speed)
   {
     unit.napUs = unit.napMost = 0;      // the tests watch all the time, but for the desktop's way
-    const int result = stage == 7 ? desktop(speed) : stage == 6 ? translated(speed) : plain(stage, speed);
+    const int result = stage == 9 ? enlarged(speed) : stage == 7 ? desktop(speed) : stage == 6 ? translated(speed) : plain(stage, speed);
     unit.napUs = unit.napMost = 0;      // the desktop begins anew
     if (!unit.off()) return 3;      // it may still be at work: our tables stay in place
     unit.untranslate();
@@ -48,6 +50,60 @@ public:
   // for stage 8: the piece with an empty target; the target against a picture whose first pixel has the number `shift`
   void prepareTarget() { memory.place(kPlain); fill(0, Layout::kPictures); }
   bool checkTarget(const char *what, uint32_t shift) { return check(picture(Layout::kWidth, Layout::kHeight, true), what, true, shift); }
+  static constexpr Ramps kRamps = { 1920, 1200, Layout::kWidth, Layout::kHeight };
+  uint32_t goodWays = 0;      // bit n: enlarging by way n was right
+
+  // The enlarged picture on the target against kRamps, the pattern around it. The limits are wide enough for any filter without sharpening and for the way to brightness and
+  // colour and back; a picture that is a quarter of a pixel off, or strips that do not meet, show in the mean place.
+  bool judge(const char *what)
+  {
+    static constexpr uint32_t kMost[Ramps::kBands] = { 3 * 256, 3 * 256, 7 * 256, 7 * 256, 5 * 256 };
+    struct { uint32_t points, most, wrong; int64_t off, sum; uint32_t ramps; } band[Ramps::kBands] = {}; uint32_t edges = 0, edgeWrong = 0; struct { int64_t off; uint32_t points; } strip[8] = {};
+    uint32_t wrong = 0, outside = 0, missing = 0, alpha = 0, judged = 0;
+    memory.clean(Layout::kTarget, Layout::kArea);
+    const uint32_t *page = nullptr; uint32_t have = ~0u;
+    auto word = [&](uint32_t at) { if (at / Layout::kPage != have) { have = at / Layout::kPage; page = memory.page(have * Layout::kPage); } return page[at % Layout::kPage / 4]; };
+    for (uint32_t i = 0; i < Layout::kArea / 4; i++) {
+      const uint32_t x = i / (Layout::kTargetRow / 4), column = i % (Layout::kTargetRow / 4), v = word(Layout::kTarget + i * 4), empty = blank(Layout::kTarget / 4 + i);
+      if (x >= kRamps.outWidth || column >= kRamps.outHeight) { if (v != empty && !outside++) io.note("%s: written outside the picture, first at column %u, row %u: %#x", what, column, x, v); continue; }
+      if (v == empty) { missing++; continue; }
+      alpha += v >> 24 != 0xff;
+      int32_t want[3], slope[3]; uint32_t b; bool edge;
+      if (!kRamps.want(x, kRamps.outHeight - 1 - column, want, slope, b, edge)) continue;
+      if (edge) {      // counted apart: how the chip fills up at the border is not known, and only looks matter there
+        bool off = false; for (uint32_t c = 0; c < 3; c++) { const int32_t d = static_cast<int32_t>((v >> c * 8 & 255) << 8) - want[c]; off |= d > static_cast<int32_t>(kMost[b]) || -d > static_cast<int32_t>(kMost[b]); }
+        edges++; if (off && edgeWrong++ < 4) io.note("%s: at the border, band %u, x %u, y %u: %#010x", what, b, x, kRamps.outHeight - 1 - column, v);
+        continue;
+      }
+      judged++; band[b].points++; bool bad = false;
+      for (uint32_t c = 0; c < 3; c++) {
+        const int32_t off = static_cast<int32_t>((v >> c * 8 & 255) << 8) - want[c]; const uint32_t far = static_cast<uint32_t>(off < 0 ? -off : off);
+        if (far > band[b].most) band[b].most = far;
+        bad |= far > kMost[b];
+        band[b].off += off * slope[c]; band[b].sum += far; band[b].ramps += slope[c] != 0;
+        if (!b) { strip[x / kStrip].off += off * slope[c]; strip[x / kStrip].points++; }
+      }
+      if (bad) { band[b].wrong++; if (wrong++ < 6) io.note("%s: band %u, x %u, y %u holds %#010x, expected about %#x %#x %#x", what, b, x, kRamps.outHeight - 1 - column, v, static_cast<uint32_t>(want[2] >> 8), static_cast<uint32_t>(want[1] >> 8), static_cast<uint32_t>(want[0] >> 8)); }
+    }
+    static constexpr const char *kName[Ramps::kBands] = { "grey along x", "grey along y", "colours along x", "colours along y", "squares" };
+    // place: 1/1000 of a source pixel; a ramp has 4 levels = 1024 a pixel
+    // the pattern in front of and behind the target
+    for (uint32_t start = 0; start < Layout::kPictures; start += 2 * Layout::kArea) {
+      memory.clean(start, Layout::kArea);
+      for (uint32_t a = start; a < start + Layout::kArea; a += 4) if (const uint32_t v = word(a); v != blank(a / 4) && !outside++) io.note("%s: written at +%#x of the piece: %#x", what, a, v);
+    }
+    io.note("%s: at the picture's border: %u of %u points wrong; a smooth filter is off by about 128 in the mean along a grey ramp, repeated pixels by 256", what, edgeWrong, edges);
+    auto place = [&](uint32_t b) { return band[b].ramps ? band[b].off * 1000 / 1024 / band[b].ramps : 0; };
+    for (uint32_t b = 0; b < Ramps::kBands; b++) io.note("%s: %s: %u points, %u wrong, off by at most %u/256 of a level (mean %u), place %lld/1000 of a pixel off", what, kName[b], band[b].points, band[b].wrong, band[b].most, static_cast<uint32_t>(band[b].sum / (band[b].points ? 3ull * band[b].points : 1)),
+                                                     static_cast<long long>(place(b)));
+    auto at = [&](uint32_t n) { return static_cast<long long>(strip[n].points ? strip[n].off * 1000 / 1024 / strip[n].points : 0); };
+    bool placed = true;      // single points tell half a pixel only from the rounding of colours; all together tell it to some thousandths
+    for (uint32_t b = 0; b < 4; b++) { const int64_t most = b < 2 ? 150 : 700; placed &= place(b) <= most && place(b) >= -most; }
+    for (uint32_t n = 1; n < 5; n++) { const int64_t step = at(n) - at(0); placed &= step <= 60 && step >= -60; }
+    io.note("%s: %s: %u points judged, %u wrong, %u pixels never written, %u without a full fourth byte, %u words written elsewhere; the strips' places %lld %lld %lld %lld %lld", what,
+            wrong || outside || missing || alpha || !judged || !placed ? "WRONG" : "RIGHT", judged, wrong, missing, alpha, outside, at(0), at(1), at(2), at(3), at(4));
+    return !wrong && !outside && !missing && !alpha && placed && judged > 900000;
+  }
 
 private:
   Io &io; Memory &memory; Unit<Io> &unit; Desk<Io, Memory> &desk;
@@ -62,6 +118,38 @@ private:
     }
     memory.clean(from, to - from);
   }
+  int enlarged(uint32_t speed)
+  {
+    static constexpr uint32_t kRow = kRamps.width * 4;
+    memory.place(kPlain); fill(0, Layout::kPictures);
+    for (uint32_t at = 0; at < kRow * kRamps.height; at += 4) memory.put(Layout::kSource + at, kRamps.pixel(at % kRow / 4, at / kRow));
+    memory.clean(Layout::kSource, kRow * kRamps.height);
+    Picture p = { memory.base() + Layout::kSource, memory.base() + Layout::kTarget, kRamps.width, kRamps.height, kRow, Layout::kTargetRow, true, kRamps.outWidth, kRamps.outHeight };
+    const uint32_t before = unit.way; goodWays = 0; unit.assumeSign(); bool failed = false;
+    for (uint32_t way = 0; way < kWays; way++) {
+      const char *what = kWayNames[way];
+      unit.way = way; fill(0, Layout::kSource);      // each way with everything around the target as it was
+      if (!unit.on(speed, false, false, true)) { failed = true; if (unit.leftOn) return 3; continue; }
+      uint64_t slowest = 0, sum = 0; bool came = unit.turn(p, kMostUs, &slowest);
+      if (!came) { io.note("enlarged, %s: did not end", what); unit.giveUp(); }
+      const bool right = judge(what) && came;
+      for (uint32_t n = 0; right && came && n < frames; n++) {
+        if (n + 1 == frames) blankTarget();      // the last one is judged: not the first one's pixels
+        const uint64_t from = io.nanoseconds();
+        came = unit.turn(p, kMostUs, &slowest); sum += io.nanoseconds() - from;
+        if (!came) { io.note("enlarged, %s: stopped at picture %u", what, n + 1); unit.giveUp(); }
+      }
+      if (right && came) {
+        io.note("enlarged, %s, %u MHz: %u pictures; one takes %llu us, slowest strip %llu us", what, kSpeeds[speed].mhz, frames, static_cast<unsigned long long>(sum / frames / 1000), static_cast<unsigned long long>(slowest / 1000));
+        if (judge(what)) goodWays |= 1u << way;
+      }
+      if (!unit.off()) return 3;      // it did not stop
+    }
+    unit.way = goodWays & 1u << kLong ? kLong : goodWays ? static_cast<uint32_t>(kShort) : before;
+    fill(Layout::kSource, Layout::kSource + Layout::kArea); blankTarget();
+    return goodWays ? 0 : failed ? 2 : 1;
+  }
+
   void blankTarget() { fill(Layout::kTarget, Layout::kTarget + Layout::kArea); }
 
   // The whole target area: the picture turned, the pattern around it. `all`: the rest of the piece too.

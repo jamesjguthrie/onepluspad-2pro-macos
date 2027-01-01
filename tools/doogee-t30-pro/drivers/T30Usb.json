@@ -10,7 +10,8 @@
     "com.apple.kpi.libkern": "18.0.0",
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
-    "com.apple.kpi.unsupported": "18.0.0"
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.apple.iokit.IOHIDFamily": "1.5"
   },
   "personalities": {
     "T30Usb": {
@@ -20,6 +21,24 @@
       "IOResourceMatch": "IOKit",
       "IOProbeScore": 1000,
       "IOMatchCategory": "T30Usb"
+    },
+    "T30Usb case events": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 9610,
+      "ProductID": 30,
+      "DeviceUsagePairs": [
+        {
+          "DeviceUsagePage": 1,
+          "DeviceUsage": 6
+        },
+        {
+          "DeviceUsagePage": 1,
+          "DeviceUsage": 2
+        }
+      ],
+      "IOProbeScore": 200
     }
   },
   "copyright": "BSD-2-Clause-Patent"

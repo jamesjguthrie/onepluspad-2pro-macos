@@ -3,7 +3,8 @@
 // driver, in this process: a picture behind, widgets with round corners, a bar and a dock over a blur, a window with a shadow that moves each
 // frame. Prints the CPU time of a frame on the calling thread (which is where the driver translates, but in WindowServer) and, with PROFILE_OUT,
 // writes that thread's stacks (about 2 a millisecond; prof.py reads them). "server": the driver behaves as in WindowServer (calls translated
-// on its encode thread, which is then the one measured). CABENCH_COUNT=1 counts the encoder calls of a frame. Draws nothing on the screen.
+// on its encode thread, which is then the one measured). CABENCH_COUNT=1 counts the encoder calls of a frame and how the driver
+// recorded its draws (all steps, or a kept draw again). Draws nothing on the screen.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurface.h>
@@ -77,6 +78,13 @@ static void countCalls(id object)
     free(m);
   }
 }
+// how the driver recorded the draws so far, each count with its name (metal2vulkan's WorkCounts); none where the driver has no such call
+struct DrawCount { const char *name; uint64_t value; };
+static std::vector<DrawCount> drawCounts()
+{
+  void *h = dlopen(gBundle.UTF8String, RTLD_NOW | RTLD_NOLOAD); auto read = reinterpret_cast<size_t (*)(DrawCount *, size_t)>(h ? dlsym(h, "native_bridge_metal_draw_counts") : nullptr);
+  std::vector<DrawCount> l(256); l.resize(read ? read(l.data(), l.size()) : 0); return l;
+}
 // the sampler
 enum { kDepth = 64, kStack = 65536 };
 static std::atomic<bool> gRun{false}, gOn{false}; static thread_t gThread; static std::vector<uint64_t> gOut; static double gStopped;
@@ -109,6 +117,68 @@ static void *sampler(void *)
   return nullptr;
 }
 static void crashed(int n) { void *p[40]; const int k = backtrace(p, 40); dprintf(2, "CABENCH: signal %d\n", n); backtrace_symbols_fd(p, k, 2); _exit(128 + n); }
+// CABENCH_PAIR="A B": small layers jump about the whole screen and only what changed is drawn again, as WindowServer does. Every picture is drawn twice in this one
+// process, into two targets from two equal layer trees, the first with the driver's switches as A says, the second as B, and compared pixel by pixel. A and B are
+// four numbers each: rects,tight,few,early (T30Live.h; tight and limits as there). CABENCH_LAYERS (20), CABENCH_SEED (1), CABENCH_GLASS=0: without the two blurred bars.
+struct Scene { CALayer *root; std::vector<CALayer *> jump; CARenderer *r; IOSurfaceRef surface; id<MTLTexture> target; };
+static int pairs(id<MTLDevice> device, id<MTLCommandQueue> queue, int frames)
+{
+  int v[8] = {}; if (sscanf(getenv("CABENCH_PAIR"), "%d,%d,%d,%d %d,%d,%d,%d", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7) != 8) { printf("CABENCH: FAILED, CABENCH_PAIR\n"); return 1; }
+  void *h = dlopen(gBundle.UTF8String, RTLD_NOW | RTLD_NOLOAD), *vk = dlopen([[gBundle stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"libvulkan_panfrost.dylib"].UTF8String, RTLD_NOW | RTLD_NOLOAD);
+  auto tight = reinterpret_cast<bool (*)(int32_t)>(h ? dlsym(h, "nmb_set_tight_draws") : nullptr); auto rects = reinterpret_cast<void (*)(int)>(vk ? dlsym(vk, "panvk_t30_set_tile_rects") : nullptr);
+  auto limits = reinterpret_cast<void (*)(uint32_t, uint32_t)>(vk ? dlsym(vk, "panvk_t30_set_limits") : nullptr); auto count = reinterpret_cast<bool (*)(uint64_t *)>(h ? dlsym(h, "nmb_tight_draw_counts") : nullptr);
+  auto text = reinterpret_cast<int (*)(char *, uint32_t)>(vk ? dlsym(vk, "panvk_t30_tile_text") : nullptr);
+  if (!tight || !rects || !limits) { printf("CABENCH: this driver has no switches (tight %d, rects %d, limits %d): both ways are the same\n", tight != nullptr, rects != nullptr, limits != nullptr); }
+  auto set = [&](const int *m) { if (rects) rects(m[0]); if (tight) tight(m[1]); if (limits) limits(uint32_t(m[2]), uint32_t(m[3])); };
+  const int layers = getenv("CABENCH_LAYERS") ? std::clamp(atoi(getenv("CABENCH_LAYERS")), 1, 200) : 20; uint32_t dice = getenv("CABENCH_SEED") ? uint32_t(atoi(getenv("CABENCH_SEED"))) : 1; const bool glass = !getenv("CABENCH_GLASS") || atoi(getenv("CABENCH_GLASS"));
+  auto roll = [&](uint32_t n) { dice = dice * 1664525u + 1013904223u; return (dice >> 8) % n; };
+  Scene two[2]; [CATransaction begin]; [CATransaction setDisableActions:YES]; const uint32_t start = dice;
+  for (Scene &s : two) {
+    dice = start; s.surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(W * 4), (id)kIOSurfacePixelFormat: @(uint32_t('BGRA'))});
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO]; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModeShared;
+    s.target = [device newTextureWithDescriptor:d iosurface:s.surface plane:0]; s.r = [CARenderer rendererWithMTLTexture:s.target options:@{kCARendererMetalCommandQueue: queue}];
+    s.root = [CALayer layer]; s.root.frame = CGRectMake(0, 0, W, H); s.root.geometryFlipped = YES; box(s.root, s.root.bounds, 0, 3, false); box(s.root, CGRectMake(300, 200, 1100, 700), 20, 11, true);
+    if (glass) { CALayer *bar = blur(s.root, CGRectMake(0, 0, W, 60), 0); for (int i = 0; i < 6; i++) box(bar, CGRectMake(20 + i * 120, 12, 90, 36), 0, 17 + i, false); CALayer *dock = blur(s.root, CGRectMake(620, 1440, 1320, 144), 40); for (int i = 0; i < 13; i++) box(dock, CGRectMake(20 + i * 98, 24, 92, 92), 0, 31 + i, false); }
+    for (int i = 0; i < layers; i++) {
+      const int w = 40 + int(roll(260)), t = 30 + int(roll(200)); CALayer *l = box(s.root, CGRectMake(0, 0, w, t), i % 3 == 1 ? 14 : 0, 61 + i, i % 4 == 2);
+      if (i % 2) l.opacity = 0.6f;
+      if (i % 5 == 4) { l.shadowOpacity = 0.5; l.shadowRadius = 12; }
+      s.jump.push_back(l);
+    }
+    s.r.layer = s.root; s.r.bounds = s.root.bounds;
+  }
+  [CATransaction commit]; [CATransaction flush];
+  auto counts = [&](uint64_t *t) { memset(t, 0, 17 * 8); if (count) count(t); };
+  uint64_t wrong = 0, off = 0; int bad = 0, most = 0, first = -1; uint64_t t0[17], t1[17], sum[2][17] = {}; const int warm = 20;
+  for (int i = 0; i < frames + warm; i++) @autoreleasepool {
+    // two of them a picture: often at opposite ends of the screen, sometimes by half a pixel, sometimes turned
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    for (int k = 0; k < 2; k++) {
+      const uint32_t which = roll(uint32_t(layers)); const CGPoint at = CGPointMake(int(roll(W)) + (roll(4) ? 0 : 0.5), int(roll(H)) + (roll(4) ? 0 : 0.5)); const CATransform3D turn = roll(6) ? CATransform3DIdentity : CATransform3DMakeRotation(roll(628) / 100.0, 0, 0, 1);
+      for (Scene &s : two) { s.jump[which].position = at; s.jump[which].transform = turn; }
+    }
+    [CATransaction commit]; const double now = CACurrentMediaTime();
+    for (int k = 0; k < 2; k++) {
+      set(v + 4 * k); counts(t0); Scene &s = two[k];
+      [s.r beginFrameAtTime:now timeStamp:nullptr]; [s.r addUpdateRect:i ? [s.r updateBounds] : s.r.bounds]; [s.r render]; [s.r endFrame];
+      id<MTLCommandBuffer> b = [queue commandBuffer]; [b commit]; [b waitUntilCompleted]; counts(t1); for (int j = 0; j < 17; j++) sum[k][j] += t1[j] - t0[j];
+    }
+    for (Scene &s : two) IOSurfaceLock(s.surface, kIOSurfaceLockReadOnly, nullptr);
+    const auto *p = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(two[0].surface)), *q = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(two[1].surface)); uint64_t here = 0; int far = 0, x0 = W, y0 = H, x1 = 0, y1 = 0;
+    for (int y = 0; y < H; y++) if (memcmp(p + size_t(y) * W * 4, q + size_t(y) * W * 4, W * 4)) for (int x = 0; x < W; x++) {
+      const uint8_t *a = p + (size_t(y) * W + x) * 4, *c = q + (size_t(y) * W + x) * 4; int f = 0; for (int j = 0; j < 4; j++) f = std::max(f, abs(a[j] - c[j]));
+      if (f) { here++; if (f > 1) { off++; x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); } far = std::max(far, f); }
+    }
+    for (Scene &s : two) IOSurfaceUnlock(s.surface, kIOSurfaceLockReadOnly, nullptr);
+    if (here) { bad++; wrong += here; most = std::max(most, far); if (first < 0) first = i; if (bad <= 6 || (far > 1 && bad <= 40)) printf("  picture %d: %llu pixels differ, by at most %d%s\n", i, here, far, far > 1 ? [NSString stringWithFormat:@", by more than 1 in %d,%d-%d,%d", x0, y0, x1, y1].UTF8String : ""); }
+  }
+  printf("PAIR %s seed %s: %d pictures, %d differ (first %d), %llu pixels, by at most %d, %llu by more than 1 | A: %llu draws looked at, %llu tight, %llu tiles spared; B: %llu, %llu, %llu\n", getenv("CABENCH_PAIR"), getenv("CABENCH_SEED") ?: "1", frames + warm, bad, first, wrong, most, off,
+         sum[0][0], sum[0][1], sum[0][2], sum[1][0], sum[1][1], sum[1][2]);
+  for (int k = 0; k < 2; k++) if (sum[k][0]) printf("  %c: left alone: %llu not final, %llu memory, %llu form, %llu waiting, %llu unsure, %llu too large, %llu in passes given up; %llu changed of %llu compared, %llu not judged\n", 'A' + k,
+         sum[k][4], sum[k][5], sum[k][6], sum[k][7], sum[k][8], sum[k][9], sum[k][13], sum[k][10] + sum[k][14], sum[k][15], sum[k][16]);
+  if (text) { char line[1024] = {}; text(line, sizeof(line)); printf("  %s\n", line); }
+  return bad ? 3 : 0;
+}
 int main(int argc, char **argv)
 {
   setlinebuf(stdout); // a stack of its own: endless recursion leaves none
@@ -138,6 +208,7 @@ int main(int argc, char **argv)
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModeShared;
     id<MTLTexture> target = [device newTextureWithDescriptor:d iosurface:surface plane:0];
+    if (getenv("CABENCH_PAIR")) return pairs(device, queue, frames);
     CARenderer *r = [CARenderer rendererWithMTLTexture:target options:@{kCARendererMetalCommandQueue: queue}];
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     CALayer *root = [CALayer layer]; root.frame = CGRectMake(0, 0, W, H); root.geometryFlipped = YES;
@@ -158,7 +229,7 @@ int main(int argc, char **argv)
     if (profile && !server) { gOut.reserve(8 << 20); gRun = true; pthread_create(&t, nullptr, sampler, nullptr); }
     // CABENCH_BURST=N: N frames right behind each other before each wait for the GPU
     const int burst = getenv("CABENCH_BURST") ? std::max(1, atoi(getenv("CABENCH_BURST"))) : 1;
-    std::vector<double> c, w; const int warm = 20;
+    std::vector<double> c, w; std::vector<DrawCount> before; const int warm = 20;
     for (int i = 0; i < frames + warm; i++) @autoreleasepool {
       if (i == warm) {
         if (server) { gThread = named("native-metal-encode"); if (!gThread) { printf("CABENCH: FAILED, no encode thread\n"); return 1; } }
@@ -167,6 +238,7 @@ int main(int argc, char **argv)
         if (getenv("CABENCH_COUNT")) {
           id<MTLCommandBuffer> b = [queue commandBuffer]; MTLRenderPassDescriptor *q = [MTLRenderPassDescriptor new]; q.colorAttachments[0].texture = target; q.colorAttachments[0].loadAction = MTLLoadActionLoad; q.colorAttachments[0].storeAction = MTLStoreActionStore;
           id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:q]; countCalls(e); [e endEncoding]; [b commit]; [b waitUntilCompleted]; for (auto &x : gCalls) x = 0;
+          before = drawCounts();
         }
       }
       [CATransaction begin]; [CATransaction setDisableActions:YES]; const CGPoint at = CGPointMake(971 + 4 * (i % 100), 759 + 2 * (i % 50)); window.position = at; shadow.position = at; [CATransaction commit];
@@ -181,7 +253,11 @@ int main(int argc, char **argv)
     printf("CABENCH: %d frames, a frame's CPU time on the drawing thread: median %.2f ms, 10%% %.2f, 90%% %.2f; time to encode it: median %.2f ms (%s)\n", frames, c[c.size() / 2], c[c.size() / 10], c[c.size() * 9 / 10],
            w[w.size() / 2], device.name.UTF8String);
     { Dl_info i = {}; dladdr(reinterpret_cast<void *>(method_getImplementation(class_getInstanceMethod(object_getClass(queue), @selector(commandBuffer)))), &i); printf("driver: %s\n", i.dli_fname ?: "?"); }
-    if (getenv("CABENCH_COUNT")) for (int k = 0; k < gNamed; k++) if (gCalls[k]) printf("  %7.1f a frame  %s\n", double(gCalls[k]) / frames, gNames[k]);
+    if (getenv("CABENCH_COUNT")) {
+      for (int k = 0; k < gNamed; k++) if (gCalls[k]) printf("  %7.1f a frame  %s\n", double(gCalls[k]) / frames, gNames[k]);
+      const std::vector<DrawCount> after = drawCounts(); if (after.empty()) printf("  this driver does not say how it recorded the draws\n");
+      for (size_t k = 0; k < after.size() && k < before.size(); k++) if (const uint64_t n = after[k].value - before[k].value) printf("  %7.1f a frame  %s\n", double(n) / frames / burst, after[k].name);
+    }
     IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr); const uint32_t *p = static_cast<const uint32_t *>(IOSurfaceGetBaseAddress(surface)); uint64_t hash = 1469598103934665603ull;
     for (int i = 0; i < W * H; i++) hash = (hash ^ p[i]) * 1099511628211ull;
     printf("picture: %016llx, middle %08x, window corner %08x, dock %08x\n", hash, p[800 * W + 1280], p[120 * W + 20], p[1500 * W + 700]); IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);

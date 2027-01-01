@@ -19,16 +19,19 @@ enum : unsigned { kMinFixed, kMinAbs, kMaxFixed, kMaxAbs, kStepFixed, kStepAbs, 
 
 // One period in 32.32 seconds, rounded down as the family's constants are (60 Hz: 0x04444444, 24 Hz: 0x0aaaaaaa).
 constexpr uint64_t periodFixed(uint32_t hz) { return hz ? (uint64_t(1) << 32) / hz : 0; }
+// The same from a period in nanoseconds (T30: the panel's 17.036 ms are no whole number of Hz), and the rate in 16.16 Hz.
+constexpr uint64_t periodFixedNs(uint64_t ns) { return (ns << 32) / 1000000000ull; }
+constexpr uint32_t rateFixed(uint64_t ns) { return ns ? uint32_t(((1000000000ull << 16) + ns / 2) / ns) : 0; }
 // One period in nanoseconds (the family converts 1/60 s as 16666666 ns).
 constexpr uint64_t periodNs(uint32_t hz) { return hz ? 1000000000ull / hz : 0; }
 
 // A fixed rate: minimum = maximum = one period, no step (no adaptive sync, no ProMotion range: the panel's mode is fixed).
 // nsToAbs converts nanoseconds to mach absolute time. False for a rate outside 30..240 (the driver's accepted range).
-template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint64_t words[kWords])
+template <class NsToAbs> bool fixedAttributes(uint32_t hz, uint64_t ns, NsToAbs nsToAbs, uint64_t words[kWords])
 {
     if (hz < 30 || hz > 240)
         return false;
-    const uint64_t fixed = periodFixed(hz), abs = nsToAbs(periodNs(hz));
+    const uint64_t fixed = ns == periodNs(hz) ? periodFixed(hz) : periodFixedNs(ns), abs = nsToAbs(ns);
     words[kMinFixed] = fixed;
     words[kMinAbs] = abs;
     words[kMaxFixed] = fixed;
@@ -53,6 +56,28 @@ constexpr uint64_t nextDeadline(uint64_t due, uint64_t now, uint64_t period)
         return due;
     return due + ((now - due) / period + 1) * period;
 }
+
+// T30: whether the refresh interrupt stays on. Every use of the display asks for it (wanted), the interrupt itself counts the refreshes
+// since (refreshed: false, turn it off) so that a still picture costs no interrupts. Both under one lock.
+struct VsyncGate {
+    static constexpr uint32_t kIdleRefreshes = 120;
+    uint32_t idle = 0;
+    bool on = false;
+    // True: the interrupt has to be switched (to `on`).
+    constexpr bool wanted(bool want)
+    {
+        idle = 0;
+        const bool change = want != on;
+        on = want;
+        return change;
+    }
+    constexpr bool refreshed()
+    {
+        if (on && ++idle >= kIdleRefreshes)
+            on = false;
+        return on;
+    }
+};
 
 enum class VblSource : uint8_t { Stopped = 0, HardwareVsync = 1, SoftwareTimer = 2 };
 

@@ -1,0 +1,3052 @@
+SPDX-License-Identifier: MIT
+
+t30: overlapping vertex and fragment work, tile rectangles, use inside a sandbox, as in the image metal101
+
+On top of 0001 to 0026. One patch of the working tree, not split by topic. What it does:
+- jm: a pass's vertex work may start while fragment work before it still runs, with tiler heaps of its own (early_heaps);
+  a queue for compute work has its own tiler heap; submissions that only wait for semaphores are jobs for the GPU;
+- jm: fragment jobs over the tiles that were drawn to (panvk_tile_rects.h), switched and counted through panvk_t30_tiles.h;
+- pan/bi: joins a compare with the selects it feeds (va_fuse_csel.c), turns tests of a float's bits into float compares,
+  sorts the constants by use, finds a loop's blocks in one walk; tests;
+- descriptors are packed in ordinary memory and written once to write-combined memory;
+- t30drm: works inside Safari's sandbox (T30PageSize.h, connect_driver, dup_number), and does not ask the kernel for the state
+  of each fence before a submission.
+- the number of varying descriptors is settled before descriptors are lowered (panvk_vX_shader.c);
+- shared code: a command queue keeps its first buffer when it is reset (linear_reset_context in ralloc, vk_cmd_queue_gen.py).
+
+diff --git a/src/panfrost/compiler/bifrost/bi_debug.c b/src/panfrost/compiler/bifrost/bi_debug.c
+index edf5cb06ae1..b6c48437db8 100644
+--- a/src/panfrost/compiler/bifrost/bi_debug.c
++++ b/src/panfrost/compiler/bifrost/bi_debug.c
+@@ -33,6 +33,9 @@ static const struct debug_named_value bifrost_debug_options[] = {
+    {"noremat",    BIFROST_DBG_NOREMAT,    "Never recompute cheap values at their uses"},
+    {"nomerge",    BIFROST_DBG_NOMERGE,    "Merge buffer loads only as robustBufferAccess2 allows"},
+    {"nowiden",    BIFROST_DBG_NOWIDEN,    "Do not read half floats in place in f32 instructions"},
++   {"nocsel",     BIFROST_DBG_NOCSEL,     "Leave 16-bit selects as MUX, compares on their own"},
++   {"nofuse",     BIFROST_DBG_NOFUSE,     "Do not join compares with the selects they feed"},
++   {"nosort",     BIFROST_DBG_NOSORT,     "Choose the constants for FAU slots as before, unsorted"},
+    DEBUG_NAMED_VALUE_END
+ };
+ /* clang-format on */
+diff --git a/src/panfrost/compiler/bifrost/bi_debug.h b/src/panfrost/compiler/bifrost/bi_debug.h
+index 4c263738bfe..b08b9aa5d02 100644
+--- a/src/panfrost/compiler/bifrost/bi_debug.h
++++ b/src/panfrost/compiler/bifrost/bi_debug.h
+@@ -36,6 +36,9 @@ extern "C" {
+ #define BIFROST_DBG_NOREMAT   0x80000
+ #define BIFROST_DBG_NOMERGE  0x100000
+ #define BIFROST_DBG_NOWIDEN  0x200000
++#define BIFROST_DBG_NOCSEL   0x400000
++#define BIFROST_DBG_NOFUSE   0x800000
++#define BIFROST_DBG_NOSORT   0x1000000
+ 
+ extern unsigned bifrost_debug;
+ 
+diff --git a/src/panfrost/compiler/bifrost/bi_opt_mod_props.c b/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
+index 01a62666fdc..2660972c031 100644
+--- a/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
++++ b/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
+@@ -73,7 +73,7 @@ bi_is_fabsneg(enum bi_opcode op, enum bi_size size)
+           (size == BI_SIZE_16 && op == BI_OPCODE_FABSNEG_V2F16);
+ }
+ 
+-static enum bi_swizzle
++enum bi_swizzle
+ bi_compose_swizzle_16(enum bi_swizzle a, enum bi_swizzle b)
+ {
+    assert(a <= BI_SWIZZLE_H11);
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 9f04ae44675..12868c3a667 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -4274,9 +4274,11 @@ bi_pack_clauses(bi_context *ctx, struct util_dynarray *binary, unsigned offset)
+ static int
+ compare_u32(const void* a, const void* b, void* _)
+ {
+-   const uint32_t va = (uintptr_t)a;
+-   const uint32_t vb = (uintptr_t)b;
+-   return va - vb;
++   const uint32_t va = *(const uint32_t *)a;
++   const uint32_t vb = *(const uint32_t *)b;
++
++   /* Most frequent first */
++   return (va < vb) - (va > vb);
+ }
+ 
+ static bi_context *
+@@ -4378,6 +4380,9 @@ bi_compile_variant_nir(nir_shader *nir,
+    bool optimize = !(bifrost_debug & BIFROST_DBG_NOOPT);
+ 
+    /* Runs before constant folding */
++   if (ctx->arch >= 9)
++      va_fuse_csel(ctx);
++
+    bi_lower_swizzle(ctx);
+    bi_validate(ctx, "Early lowering");
+ 
+@@ -4438,7 +4443,8 @@ bi_compile_variant_nir(nir_shader *nir,
+          sorted[idx++] = (uintptr_t)entry.data;
+       }
+ 
+-      util_qsort_r(sorted, const_amount, sizeof(uint32_t), compare_u32, NULL);
++      if (!(bifrost_debug & BIFROST_DBG_NOSORT))
++         util_qsort_r(sorted, const_amount, sizeof(uint32_t), compare_u32, NULL);
+       uint32_t max_amount =
+          ctx->inputs->fau.promote_immediates
+             ? MIN2(const_amount, pan_fau_available(ctx->info.fau))
+@@ -4700,49 +4706,32 @@ bi_compile_variant(nir_shader *nir,
+    ralloc_free(ctx);
+ }
+ 
+-/* Find all predecessors of b that are dominated by b. */
+-static void
+-find_all_dominated_predecessors(const bi_context *ctx, bi_block *b,
+-                                BITSET_WORD *out, BITSET_WORD *dominators)
++/* The blocks of the loop that starts at header: header itself and every block
++ * dominated by it from which it is reached again. Walks back from the header,
++ * each block once: big shaders have thousands of blocks and many loops.
++ */
++void
++bi_find_loop_blocks(const bi_context *ctx, bi_block *header, BITSET_WORD *out)
+ {
+-   assert(out);
+-   assert(b);
+-   assert(dominators);
++   bi_block **todo = ralloc_array(NULL, bi_block *, ctx->num_blocks);
++   unsigned count = 0;
+ 
+    BITSET_CLEAR_COUNT(out, 0, ctx->num_blocks);
+ 
+-   /* If the CFG was one long chain, we would require |blocks|-1 iters to
+-    * propagate the in_loop info all the way through.
+-    */
+-   for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
+-      bi_foreach_block(ctx, block) {
+-         bi_foreach_successor(block, succ) {
+-            if ((succ == b || BITSET_TEST(out, succ->index)) &&
+-                BITSET_TEST(dominators, block->index)) {
+-               BITSET_SET(out, block->index);
+-               break;
+-            }
++   for (bi_block *block = header; block; block = count ? todo[--count] : NULL) {
++      bi_foreach_predecessor(block, pred) {
++         if (!BITSET_TEST(out, (*pred)->index) &&
++             bi_block_dominates(header, *pred)) {
++            BITSET_SET(out, (*pred)->index);
++            todo[count++] = *pred;
+          }
+       }
+    }
+-}
+-
+-void
+-bi_find_loop_blocks(const bi_context *ctx, bi_block *header, BITSET_WORD *out)
+-{
+-   BITSET_WORD *dominators = BITSET_RZALLOC(NULL, ctx->num_blocks);
+-   bi_foreach_block(ctx, b) {
+-      if (bi_block_dominates(header, b)) {
+-         BITSET_SET(dominators, b->index);
+-      }
+-   }
+-
+-   find_all_dominated_predecessors(ctx, header, out, dominators);
+ 
+    /* The header is not a predecessor of itself, so add it separately. */
+    BITSET_SET(out, header->index);
+ 
+-   ralloc_free(dominators);
++   ralloc_free(todo);
+ }
+ 
+ static void
+diff --git a/src/panfrost/compiler/bifrost/compiler.h b/src/panfrost/compiler/bifrost/compiler.h
+index 99b8d83f47a..b9f95fac37e 100644
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -1676,6 +1676,8 @@ uint64_t bi_instr_write_mask(bi_instr *I);
+ void bi_assign_scoreboard(bi_context *ctx);
+ void bi_register_allocate(bi_context *ctx);
+ void va_optimize(bi_context *ctx);
++void va_fuse_csel(bi_context *ctx);
++enum bi_swizzle bi_compose_swizzle_16(enum bi_swizzle a, enum bi_swizzle b);
+ void va_fuse_f16_to_f32(bi_context *ctx);
+ void va_lower_split_64bit(bi_context *ctx);
+ 
+diff --git a/src/panfrost/compiler/bifrost/meson.build b/src/panfrost/compiler/bifrost/meson.build
+index 3c279c369c8..1d7b9b6178a 100644
+--- a/src/panfrost/compiler/bifrost/meson.build
++++ b/src/panfrost/compiler/bifrost/meson.build
+@@ -45,6 +45,7 @@ libpanfrost_bifrost_files = files(
+   'valhall/va_lower_constants.c',
+   'valhall/va_lower_isel.c',
+   'valhall/va_lower_split_64bit.c',
++  'valhall/va_fuse_csel.c',
+   'valhall/va_optimize.c',
+   'valhall/va_mark_last.c',
+   'valhall/va_merge_flow.c',
+diff --git a/src/panfrost/compiler/bifrost/valhall/test/meson.build b/src/panfrost/compiler/bifrost/valhall/test/meson.build
+index 7c3b45ced21..4a192741f98 100644
+--- a/src/panfrost/compiler/bifrost/valhall/test/meson.build
++++ b/src/panfrost/compiler/bifrost/valhall/test/meson.build
+@@ -9,6 +9,7 @@ test(
+       'test-add-imm.cpp',
+       'test-validate-fau.cpp',
+       'test-f16-to-f32.cpp',
++      'test-float-bits.cpp',
+       'test-insert-flow.cpp',
+       'test-lower-isel.cpp',
+       'test-lower-constants.cpp',
+diff --git a/src/panfrost/compiler/bifrost/valhall/test/test-float-bits.cpp b/src/panfrost/compiler/bifrost/valhall/test/test-float-bits.cpp
+new file mode 100644
+index 00000000000..47daaba1595
+--- /dev/null
++++ b/src/panfrost/compiler/bifrost/valhall/test/test-float-bits.cpp
+@@ -0,0 +1,139 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "bi_builder.h"
++#include "bi_test.h"
++#include "va_compiler.h"
++
++#include <gtest/gtest.h>
++
++/* The mask that a rewritten test no longer reads stays here: dead code
++ * elimination takes it later
++ */
++#define CASE(instr, expected)                                                  \
++   INSTRUCTION_CASE({ instr; }, { expected; }, va_optimize)
++#define NEGCASE(instr) CASE(instr, instr)
++
++class FloatBits : public testing::Test {
++ protected:
++   FloatBits()
++   {
++      mem_ctx = ralloc_context(NULL);
++   }
++
++   ~FloatBits()
++   {
++      ralloc_free(mem_ctx);
++   }
++
++   bi_index val(bi_builder *b, unsigned reg)
++   {
++      return bi_mov_i32(b, bi_register(reg));
++   }
++
++   bi_index magnitude(bi_builder *b, bi_index x)
++   {
++      return bi_lshift_and_i32(b, x, bi_imm_u32(0x7fffffff), bi_imm_u8(0));
++   }
++
++   bi_index icmp(bi_builder *b, bi_index x, uint32_t k, enum bi_cmpf cmpf)
++   {
++      return bi_icmp_or_u32(b, x, bi_imm_u32(k), bi_zero(), cmpf,
++                            BI_RESULT_TYPE_M1);
++   }
++
++   bi_index fcmp(bi_builder *b, bi_index x, uint32_t k, enum bi_cmpf cmpf)
++   {
++      return bi_fcmp_or_f32(b, x, bi_imm_u32(k), bi_zero(), cmpf,
++                            BI_RESULT_TYPE_M1);
++   }
++
++   void *mem_ctx;
++   unsigned arch = 9;
++};
++
++TEST_F(FloatBits, Infinity)
++{
++   CASE(
++      {
++         bi_index x = val(b, 4);
++         bi_mov_i32_to(b, bi_register(0),
++                       icmp(b, magnitude(b, x), 0x7f800000, BI_CMPF_EQ));
++      },
++      {
++         bi_index x = val(b, 4);
++         magnitude(b, x);
++         bi_mov_i32_to(b, bi_register(0),
++                       fcmp(b, bi_abs(x), 0x7f800000, BI_CMPF_EQ));
++      });
++}
++
++TEST_F(FloatBits, One)
++{
++   CASE(
++      {
++         bi_mov_i32_to(b, bi_register(0),
++                       icmp(b, val(b, 4), 0x3f800000, BI_CMPF_EQ));
++      },
++      {
++         bi_mov_i32_to(b, bi_register(0),
++                       fcmp(b, val(b, 4), 0x3f800000, BI_CMPF_EQ));
++      });
++}
++
++TEST_F(FloatBits, ChainsWithFloatCompares)
++{
++   /* y == 0 && (x == 0 || |x| == inf) */
++   CASE(
++      {
++         bi_index x = val(b, 4);
++         bi_index y = val(b, 5);
++         bi_index x0 = fcmp(b, x, 0, BI_CMPF_EQ);
++         bi_index xi = icmp(b, magnitude(b, x), 0x7f800000, BI_CMPF_EQ);
++         bi_index l = bi_lshift_or_i32(b, x0, xi, bi_imm_u8(0));
++         bi_index y0 = fcmp(b, y, 0, BI_CMPF_EQ);
++         bi_lshift_and_i32_to(b, bi_register(0), y0, l, bi_imm_u8(0));
++      },
++      {
++         bi_index x = val(b, 4);
++         bi_index y = val(b, 5);
++         bi_temp(b->shader); /* the x == 0 that was fused */
++         magnitude(b, x);
++         bi_index xi = fcmp(b, bi_abs(x), 0x7f800000, BI_CMPF_EQ);
++         bi_index l = bi_fcmp_or_f32(b, x, bi_zero(), xi, BI_CMPF_EQ,
++                                     BI_RESULT_TYPE_M1);
++         bi_fcmp_and_f32_to(b, bi_register(0), y, bi_zero(), l, BI_CMPF_EQ,
++                            BI_RESULT_TYPE_M1);
++      });
++}
++
++TEST_F(FloatBits, OtherTestsStay)
++{
++   /* A NaN's bits, a denormal's, zero: a float compare answers otherwise */
++   for (uint32_t k : {0x7fc00000u, 0x7f800001u, 0x00000001u, 0x0u, 0x7f7fffffu}) {
++      NEGCASE({
++         bi_mov_i32_to(b, bi_register(0),
++                       icmp(b, magnitude(b, val(b, 4)), k, BI_CMPF_EQ));
++      });
++   }
++
++   /* Infinity's bits without the mask, and other orders */
++   NEGCASE({
++      bi_mov_i32_to(b, bi_register(0),
++                    icmp(b, val(b, 4), 0x7f800000, BI_CMPF_EQ));
++   });
++   for (enum bi_cmpf f : {BI_CMPF_NE, BI_CMPF_LT, BI_CMPF_LE, BI_CMPF_GT, BI_CMPF_GE}) {
++      NEGCASE({
++         bi_mov_i32_to(b, bi_register(0),
++                       icmp(b, magnitude(b, val(b, 4)), 0x7f800000, f));
++      });
++   }
++
++   /* Another mask */
++   NEGCASE({
++      bi_index m = bi_lshift_and_i32(b, val(b, 4), bi_imm_u32(0xffffffff),
++                                     bi_imm_u8(0));
++      bi_mov_i32_to(b, bi_register(0), icmp(b, m, 0x7f800000, BI_CMPF_EQ));
++   });
++}
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_fuse_csel.c b/src/panfrost/compiler/bifrost/valhall/va_fuse_csel.c
+new file mode 100644
+index 00000000000..8a70bbc5a7b
+--- /dev/null
++++ b/src/panfrost/compiler/bifrost/valhall/va_fuse_csel.c
+@@ -0,0 +1,154 @@
++/*
++ * Copyright (C) 2026 the T30 port's authors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "bi_builder.h"
++#include "bi_debug.h"
++#include "bi_swizzles.h"
++#include "va_compiler.h"
++
++/*
++ * NIR->BIR makes every select a MUX whose mask an FCMP or ICMP of its own
++ * computes. CSEL compares by itself, so the two become one instruction. A
++ * MUX.v2i16 no compare can join becomes a CSEL.v2u16 as well: MUX runs on the
++ * special function unit, at a quarter of the rate of CSEL's convert unit. (The
++ * 32-bit ones already become CSEL in va_lower_isel.)
++ *
++ * Runs before bi_lower_swizzle, which lowers the swizzles CSEL cannot encode.
++ */
++
++static bool
++va_is_select(const bi_instr *I)
++{
++   return (I->op == BI_OPCODE_MUX_I32 || I->op == BI_OPCODE_MUX_V2I16) &&
++          I->mux == BI_MUX_INT_ZERO;
++}
++
++/* The CSEL that evaluates the compare I by itself, or 0 */
++static enum bi_opcode
++va_csel_for_compare(const bi_instr *I)
++{
++   if (I->cmpf > BI_CMPF_LE || I->result_type != BI_RESULT_TYPE_M1)
++      return 0;
++
++   /* CSEL has no source modifiers */
++   if (I->src[0].abs || I->src[0].neg || I->src[1].abs || I->src[1].neg)
++      return 0;
++
++   switch (I->op) {
++   case BI_OPCODE_FCMP_F32:
++      return BI_OPCODE_CSEL_F32;
++   case BI_OPCODE_FCMP_V2F16:
++      return BI_OPCODE_CSEL_V2F16;
++   case BI_OPCODE_ICMP_I32:
++   case BI_OPCODE_ICMP_U32:
++      return BI_OPCODE_CSEL_U32;
++   case BI_OPCODE_ICMP_S32:
++      return BI_OPCODE_CSEL_S32;
++   case BI_OPCODE_ICMP_V2I16:
++   case BI_OPCODE_ICMP_V2U16:
++      return BI_OPCODE_CSEL_V2U16;
++   case BI_OPCODE_ICMP_V2S16:
++      return BI_OPCODE_CSEL_V2S16;
++   default:
++      return 0;
++   }
++}
++
++static bool
++va_can_join(const bi_instr *cmp, const bi_instr *mux)
++{
++   const bool half = mux->op == BI_OPCODE_MUX_V2I16;
++
++   if ((bi_get_opcode_props(cmp)->size == BI_SIZE_16) != half)
++      return false;
++
++   /* 32-bit operands and masks are read whole or not at all */
++   if (!half)
++      return cmp->src[0].swizzle == BI_SWIZZLE_H01 &&
++             cmp->src[1].swizzle == BI_SWIZZLE_H01 &&
++             mux->src[2].swizzle == BI_SWIZZLE_H01;
++
++   return cmp->src[0].swizzle <= BI_SWIZZLE_H11 &&
++          cmp->src[1].swizzle <= BI_SWIZZLE_H11 &&
++          mux->src[2].swizzle <= BI_SWIZZLE_H11;
++}
++
++void
++va_fuse_csel(bi_context *ctx)
++{
++   if (bifrost_debug & BIFROST_DBG_NOCSEL)
++      return;
++
++   bi_instr **cmps = calloc(ctx->ssa_alloc, sizeof(*cmps));
++   BITSET_WORD *stays = BITSET_CALLOC(ctx->ssa_alloc);
++
++   bi_foreach_instr_global(ctx, I) {
++      if (I->nr_dests == 1 && va_csel_for_compare(I) &&
++          !(bifrost_debug & BIFROST_DBG_NOFUSE))
++         cmps[I->dest[0].value] = I;
++   }
++
++   /* A compare is joined where all that read it are selects further down its own
++    * block: then it goes away, and its operands live hardly longer than before.
++    */
++   bi_foreach_block(ctx, block) {
++      BITSET_WORD *here = BITSET_CALLOC(ctx->ssa_alloc);
++
++      bi_foreach_instr_in_block(block, I) {
++         bi_foreach_ssa_src(I, s) {
++            const unsigned v = I->src[s].value;
++
++            if (cmps[v] && (s != 2 || !BITSET_TEST(here, v) ||
++                            !va_is_select(I) || !va_can_join(cmps[v], I)))
++               BITSET_SET(stays, v);
++         }
++
++         bi_foreach_dest(I, d)
++            BITSET_SET(here, I->dest[d].value);
++      }
++
++      free(here);
++   }
++
++   bi_foreach_instr_global_safe(ctx, I) {
++      if (!va_is_select(I))
++         continue;
++
++      const bi_index mask = I->src[2];
++      bi_instr *cmp = bi_is_ssa(mask) && !BITSET_TEST(stays, mask.value)
++                         ? cmps[mask.value]
++                         : NULL;
++
++      if (!cmp && I->op != BI_OPCODE_MUX_V2I16)
++         continue;
++
++      bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
++
++      if (cmp) {
++         bi_index lhs = cmp->src[0], rhs = cmp->src[1];
++
++         if (I->op == BI_OPCODE_MUX_V2I16) {
++            lhs.swizzle = bi_compose_swizzle_16(mask.swizzle, lhs.swizzle);
++            rhs.swizzle = bi_compose_swizzle_16(mask.swizzle, rhs.swizzle);
++         }
++
++         bi_instr *csel = bi_csel_u32_to(&b, I->dest[0], lhs, rhs, I->src[1],
++                                         I->src[0], cmp->cmpf);
++         bi_set_opcode(csel, va_csel_for_compare(cmp));
++      } else {
++         bi_instr *csel = bi_csel_u32_to(&b, I->dest[0], mask, bi_zero(),
++                                         I->src[0], I->src[1], BI_CMPF_EQ);
++         bi_set_opcode(csel, BI_OPCODE_CSEL_V2U16);
++      }
++
++      bi_remove_instruction(I);
++   }
++
++   /* The joined compares are dead now */
++   bi_opt_dce(ctx, false);
++
++   free(stays);
++   free(cmps);
++}
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_optimize.c b/src/panfrost/compiler/bifrost/valhall/va_optimize.c
+index 5d10269b155..2cffb768ef7 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_optimize.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_optimize.c
+@@ -215,6 +215,54 @@ va_cmp_opcode_to_cmp_type(enum bi_opcode op)
+    }
+ }
+ 
++/* Shaders that must not have a test for infinity or one folded away by a float
++ * mode make it on the bits:
++ *
++ *    ICMP.eq(x & 0x7fffffff, 0x7f800000)  ->  FCMP.eq(|x|, inf)
++ *    ICMP.eq(x, 0x3f800000)               ->  FCMP.eq(x, 1.0)
++ *
++ * Each of the two values has one encoding (apart from the sign, which abs
++ * clears), so the float compare gives the same answer for every x, NaNs and
++ * denormals included. By now nothing folds float compares by float modes any
++ * more. As a float compare it needs no mask, which is an SFU instruction, and
++ * va_fuse_cmp can chain it with the float compares it is combined with.
++ */
++static bool
++va_float_bits_to_fcmp(bi_instr **lut, bi_instr *I)
++{
++   if (I->op != BI_OPCODE_ICMP_OR_U32 || I->cmpf != BI_CMPF_EQ)
++      return false;
++
++   bi_index x = I->src[0], k = I->src[1];
++
++   if (!bi_is_ssa(x) || x.swizzle != BI_SWIZZLE_H01 || x.abs || x.neg ||
++       k.type != BI_INDEX_CONSTANT || k.swizzle != BI_SWIZZLE_H01 || k.abs ||
++       k.neg)
++      return false;
++
++   if (k.value == 0x7f800000) {
++      bi_instr *mask = lut[x.value];
++
++      if (!mask || mask->op != BI_OPCODE_LSHIFT_AND_I32 || mask->not_result ||
++          !bi_is_ssa(mask->src[0]) || mask->src[0].swizzle != BI_SWIZZLE_H01 ||
++          mask->src[0].abs || mask->src[0].neg ||
++          mask->src[1].type != BI_INDEX_CONSTANT ||
++          mask->src[1].value != 0x7fffffff ||
++          mask->src[1].swizzle != BI_SWIZZLE_H01 || mask->src[1].abs ||
++          mask->src[1].neg || !bi_is_zero(mask->src[2]))
++         return false;
++
++      /* The mask goes with dead code elimination if this was its last use */
++      x = bi_abs(mask->src[0]);
++   } else if (k.value != 0x3f800000) {
++      return false;
++   }
++
++   bi_set_opcode(I, BI_OPCODE_FCMP_OR_F32);
++   I->src[0] = x;
++   return true;
++}
++
+ /* LSHIFT_X_F32(FCMP_OR_F32(a, b, 0), FCMP_Y_F32(c, d, e), 0) -> FCMP_X_F32(a,
+  * b, FCMP_Y_F32(c, d, e))) */
+ static bool
+@@ -382,6 +430,7 @@ va_optimize_forward(bi_context *ctx)
+ 
+       bi_foreach_instr_global_safe(ctx, I) {
+          progress |= va_propagate_replicate_wide(ctx, lut, I);
++         progress |= va_float_bits_to_fcmp(lut, I);
+          progress |= va_fuse_cmp(ctx, lut, multiple, I);
+       }
+ 
+diff --git a/src/panfrost/lib/pan_fb.c b/src/panfrost/lib/pan_fb.c
+index f964db9c769..4e11d6bf717 100644
+--- a/src/panfrost/lib/pan_fb.c
++++ b/src/panfrost/lib/pan_fb.c
+@@ -479,10 +479,12 @@ emit_zs_crc_desc(const struct pan_fb_desc_info *info,
+                  struct mali_zs_crc_extension_packed *zs_crc,
+                  const struct pan_crc crc)
+ {
++   /* zs_crc is write-combined memory: packed here, written once. */
++   struct mali_zs_crc_extension_packed staged;
+    const struct pan_fb_layout *fb = info->fb;
+    const struct pan_fb_store *store = info->store;
+ 
+-   pan_pack(zs_crc, ZS_CRC_EXTENSION, cfg) {
++   pan_pack(&staged, ZS_CRC_EXTENSION, cfg) {
+       if (store && store->zs.store) {
+          cfg.zs.msaa = translate_msaa_copy_op(fb, store->zs.iview,
+                                               store->zs.msaa);
+@@ -538,7 +540,7 @@ emit_zs_crc_desc(const struct pan_fb_desc_info *info,
+ 
+       struct mali_zs_crc_extension_packed zs_part;
+       mod_handler->emit_zs_attachment(&att, &zs_part);
+-      pan_merge(zs_crc, &zs_part, ZS_CRC_EXTENSION);
++      pan_merge(&staged, &zs_part, ZS_CRC_EXTENSION);
+    }
+ 
+    if (store && store->s.store) {
+@@ -555,8 +557,9 @@ emit_zs_crc_desc(const struct pan_fb_desc_info *info,
+ 
+       struct mali_zs_crc_extension_packed s_part;
+       mod_handler->emit_s_attachment(&att, &s_part);
+-      pan_merge(zs_crc, &s_part, ZS_CRC_EXTENSION);
++      pan_merge(&staged, &s_part, ZS_CRC_EXTENSION);
+    }
++   *zs_crc = staged;
+ }
+ 
+ static void
+@@ -566,11 +569,13 @@ emit_yuv_rt_desc(const struct pan_fb_desc_info *info,
+                  struct mali_yuv_render_target_packed *yuv_rt)
+ {
+ #if PAN_ARCH >= 9
++   /* yuv_rt is write-combined memory: packed here, written once. */
++   struct mali_yuv_render_target_packed staged;
+    const struct pan_fb_layout *fb = info->fb;
+    const struct pan_fb_load *load = info->load;
+    const struct pan_fb_store *store = info->store;
+ 
+-   pan_pack(yuv_rt, YUV_RENDER_TARGET, cfg) {
++   pan_pack(&staged, YUV_RENDER_TARGET, cfg) {
+       cfg.yuv_enable = true;
+       cfg.internal_buffer_offset = tile_rt_offset_B;
+       cfg.dithering_enable = true;
+@@ -608,8 +613,9 @@ emit_yuv_rt_desc(const struct pan_fb_desc_info *info,
+ 
+       struct mali_yuv_render_target_packed desc;
+       mod_handler->emit_color_attachment(&att, &desc);
+-      pan_merge(yuv_rt, &desc, YUV_RENDER_TARGET);
++      pan_merge(&staged, &desc, YUV_RENDER_TARGET);
+    }
++   *yuv_rt = staged;
+ #else
+    UNREACHABLE("Unsupported YUV RT");
+ #endif
+@@ -621,12 +627,14 @@ emit_rgb_rt_desc(const struct pan_fb_desc_info *info,
+                  unsigned rt, uint32_t tile_rt_offset_B,
+                  struct mali_rgb_render_target_packed *rgb_rt)
+ {
++   /* rgb_rt is write-combined memory: packed here, written once. */
++   struct mali_rgb_render_target_packed staged;
+    const struct pan_fb_layout *fb = info->fb;
+    const struct pan_fb_load *load = info->load;
+    const struct pan_fb_store *store = info->store;
+ 
+    if (fb->rt_formats[rt] == PIPE_FORMAT_NONE) {
+-      pan_pack(rgb_rt, RGB_RENDER_TARGET, cfg) {
++      pan_pack(&staged, RGB_RENDER_TARGET, cfg) {
+          /* Place non-existent targets at the end.  Hardware bounds
+           * checking should just discard writes and zero reads.
+           */
+@@ -637,10 +645,11 @@ emit_rgb_rt_desc(const struct pan_fb_desc_info *info,
+          cfg.writeback_block_format = MALI_BLOCK_FORMAT_TILED_U_INTERLEAVED;
+ #endif
+       }
++      *rgb_rt = staged;
+       return;
+    }
+ 
+-   pan_pack(rgb_rt, RGB_RENDER_TARGET, cfg) {
++   pan_pack(&staged, RGB_RENDER_TARGET, cfg) {
+       cfg.internal_buffer_offset = tile_rt_offset_B;
+       cfg.dithering_enable = true;
+ 
+@@ -688,7 +697,8 @@ emit_rgb_rt_desc(const struct pan_fb_desc_info *info,
+    } else {
+       GENX(pan_emit_default_color_attachment)(fb->rt_formats[rt], &desc);
+    }
+-   pan_merge(rgb_rt, &desc, RGB_RENDER_TARGET);
++   pan_merge(&staged, &desc, RGB_RENDER_TARGET);
++   *rgb_rt = staged;
+ }
+ 
+ static void
+diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+index 3842f5d9d9a..14807f01ad4 100644
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -24,6 +24,7 @@
+ #include "panvk_macros.h"
+ #include "panvk_mempool.h"
+ #include "panvk_shader.h"
++#include "panvk_tile_rects.h"
+ 
+ #include "pan_jc.h"
+ 
+@@ -56,10 +57,33 @@ struct panvk_batch {
+       struct pan_ptr ctx_descs;
+       struct mali_tiler_heap_packed heap_templ;
+       struct mali_tiler_context_packed ctx_templ;
++
++      /* Vertices (or indices) of all draws so far, UINT32_MAX when the GPU
++       * decides how many there are. */
++      uint32_t vertex_count;
+    } tiler;
++
++   /* The tiles the draws of this batch can touch, kept unless the mode is 0.
++    * The mode (panvk_t30_tiles.h) is read when the batch is opened and stays
++    * the same up to its end. */
++   struct panvk_tile_boxes tile_boxes;
++   uint8_t tile_rects_mode;
++
++   /* A draw counts for an occlusion query. */
++   bool has_query_draw;
++
+    struct pan_tls_info tlsinfo;
+    unsigned wls_total_size;
+    bool issued;
++
++   /* Holds more than draws (dispatches, helper jobs, query writes): waits for
++    * everything before it. */
++   bool ordered;
++
++   /* The vertex/tiler chain does not wait for the fragment chains before it,
++    * only for the last one that used early_heap. */
++   bool early_vertex;
++   uint32_t early_heap;
+ };
+ 
+ enum panvk_cmd_event_op_type {
+@@ -82,12 +106,25 @@ struct panvk_cmd_buffer {
+    struct list_head batches;
+    struct panvk_batch *cur_batch;
+ 
++   /* The tiler heap of the passes that get no early one, and how many early
++    * ones there are. Set for good by the queue family of the pool: 0 early ones
++    * for the compute family, their fences are those of the GPU family's queue. */
++   struct panvk_priv_bo *tiler_heap;
++   uint32_t early_heap_count;
++
+    struct {
+       struct panvk_cmd_graphics_state gfx;
+       struct panvk_cmd_compute_state compute;
+       struct panvk_push_constant_state push_constants;
+       uint64_t descriptor_buffers[MAX_SETS];
+       bool uses_poly_heap;
++
++      /* A barrier orders the vertex work that follows after the fragment work
++       * recorded before it, and no batch with vertex work came since. */
++      bool vertex_after_fragment;
++
++      /* Holds a batch with early_vertex */
++      bool has_early_vertex;
+    } state;
+ };
+ 
+@@ -118,6 +155,12 @@ struct panvk_batch *
+ 
+ void panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf);
+ 
++#if PAN_ARCH == 9
++/* A draw with this scissor box joins the current batch. */
++void panvk_per_arch(cmd_note_draw_box)(
++   struct panvk_cmd_buffer *cmdbuf, const struct mali_scissor_packed *scissor);
++#endif
++
+ VkResult panvk_per_arch(cmd_alloc_fb_desc)(struct panvk_cmd_buffer *cmdbuf);
+ 
+ VkResult panvk_per_arch(cmd_alloc_tls_desc)(struct panvk_cmd_buffer *cmdbuf,
+diff --git a/src/panfrost/vulkan/jm/panvk_queue.h b/src/panfrost/vulkan/jm/panvk_queue.h
+index 52bcc2a59aa..819b7b2a67c 100644
+--- a/src/panfrost/vulkan/jm/panvk_queue.h
++++ b/src/panfrost/vulkan/jm/panvk_queue.h
+@@ -16,9 +16,31 @@
+ 
+ #include "vk_queue.h"
+ 
++/* Submissions in flight that only wait; one more waits on the CPU. */
++#define PANVK_WAIT_JOB_COUNT 8
++
+ struct panvk_gpu_queue {
+    struct vk_queue vk;
++
++   /* Everything submitted so far */
+    uint32_t sync;
++
++   /* The vertex/tiler chain of a batch that did not wait for the batches
++    * before it, and per early heap the last fragment chain that reads it */
++   uint32_t early_vertex_sync;
++   uint32_t early_heap_syncs[PANVK_MAX_EARLY_HEAPS];
++
++   /* Set by a barrier at the end of a command buffer, or by a semaphore wait
++    * that no chain of job slot 1 has made, for the next batch with vertex work */
++   bool vertex_after_fragment;
++
++   /* NULL jobs for submissions that wait for semaphores and hold no job, and
++    * per job the fence of its last run */
++   struct {
++      struct panvk_priv_mem mem;
++      uint32_t syncs[PANVK_WAIT_JOB_COUNT];
++      uint32_t next;
++   } wait_jobs;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+diff --git a/src/panfrost/vulkan/jm/panvk_t30_tiles.h b/src/panfrost/vulkan/jm/panvk_t30_tiles.h
+new file mode 100644
+index 00000000000..34da68937fa
+--- /dev/null
++++ b/src/panfrost/vulkan/jm/panvk_t30_tiles.h
+@@ -0,0 +1,84 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PANVK_T30_TILES_H
++#define PANVK_T30_TILES_H
++
++/* T30: the switch and the counters of the tile rectangles, for the program
++ * that has this driver loaded: C functions of the library, to be looked up with
++ * dlsym(). Any thread may call them at any time. Plain C, no other header.
++ *
++ * A pass with few draws can be split into several fragment jobs, so that the
++ * GPU does not walk the tiles nothing was drawn to (panvk_tile_rects.h). */
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* 0: one fragment job over the whole pass. 1: several, or a smaller one, where
++ * that is cheaper. 2: wherever a tile can be left out (for tests). Another
++ * number: back to the start value, PAN_TILE_RECTS, 1 where that is not set.
++ *
++ * Acts on the passes recorded from now on. Each batch reads the mode once, when
++ * it is begun: none mixes two modes, and command buffers recorded before keep
++ * the jobs they have. */
++void panvk_t30_set_tile_rects(int mode);
++int panvk_t30_get_tile_rects(void);
++
++/* What became of a pass */
++enum panvk_t30_tiles {
++   PANVK_T30_TILES_SPLIT,   /* several jobs */
++   PANVK_T30_TILES_SMALLER, /* one job, over less than the pass */
++
++   /* One job over the whole pass, which could be split if its draws were
++    * smaller: */
++   PANVK_T30_TILES_COVERED, /* a scissor box covers it, or several joined */
++   PANVK_T30_TILES_NO_GAIN, /* what could be left out does not pay */
++
++   /* One job over the whole pass, whatever its draws cover. Where several of
++    * these hold it counts once: under the first of off, query, no draw, layers,
++    * samples, depth, frame shader, clean, CRC, block. */
++   PANVK_T30_TILES_OFF,          /* the mode was 0 */
++   PANVK_T30_TILES_QUERY,        /* a draw counts for an occlusion query */
++   PANVK_T30_TILES_NO_DRAW,      /* only a clear, or a load and a store */
++   PANVK_T30_TILES_CLEAN,        /* every tile is written (cleared) */
++   PANVK_T30_TILES_LAYERS,       /* several layers or views */
++   PANVK_T30_TILES_SAMPLES,      /* several samples */
++   PANVK_T30_TILES_DEPTH,        /* depth or stencil are stored */
++   PANVK_T30_TILES_FRAME_SHADER, /* a frame shader runs on every tile */
++   PANVK_T30_TILES_CRC,          /* a target with a CRC */
++   PANVK_T30_TILES_BLOCK,        /* compressed blocks larger than a tile */
++
++   PANVK_T30_TILES_COUNT,
++};
++
++/* Sums since the library was loaded: take the difference of two readings. Read
++ * without a lock, so the newest pass can be in some of them only. New members
++ * come at the end. */
++struct panvk_t30_tile_counts {
++   uint32_t size; /* bytes that were filled in */
++   uint32_t mode;
++
++   /* Passes, and the tiles of their whole areas (of one layer) */
++   uint64_t passes[PANVK_T30_TILES_COUNT];
++   uint64_t tiles[PANVK_T30_TILES_COUNT];
++
++   uint64_t visited; /* tiles the jobs cover */
++   uint64_t jobs;    /* jobs beyond the first of a pass */
++};
++
++/* Fills in as much as fits, returns the size of the struct in this driver. */
++uint32_t panvk_t30_get_tile_counts(struct panvk_t30_tile_counts *counts,
++                                   uint32_t size);
++
++/* The same as one line of text. Returns its length as snprintf does. */
++int panvk_t30_tile_text(char *text, uint32_t size);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/panfrost/vulkan/jm/panvk_tile_rects.h b/src/panfrost/vulkan/jm/panvk_tile_rects.h
+new file mode 100644
+index 00000000000..9c837e86782
+--- /dev/null
++++ b/src/panfrost/vulkan/jm/panvk_tile_rects.h
+@@ -0,0 +1,397 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PANVK_TILE_RECTS_H
++#define PANVK_TILE_RECTS_H
++
++/* Which tiles can the draws of a pass touch? The boxes of the draws, in tiles
++ * of 16x16 pixels, are kept in a short list while the pass is recorded, and
++ * cut into a few disjoint rectangles at its end: one fragment job each.
++ *
++ * The GPU hands out fragment work in blocks of 2x2 tiles and widens the bounds
++ * of a job outwards to them (measured on the G57: two jobs that met inside a
++ * block both drew it, 214 of 320 test scenes were wrong; none of 1,920 runs on
++ * the grid). So all boxes are rounded outwards to the grid of blocks, which
++ * starts at tile 0,0 whatever the bounds of the pass are, before anything else
++ * is done with them. Every later step only uses edges that are there already:
++ * no block is ever in two rectangles. At the end they are cut to the bounds of
++ * the pass, which takes no block from one rectangle to another.
++ *
++ * Plain C without any other header of the driver, for the host test. */
++
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Boxes kept while recording; more than that are merged as they come. */
++#ifndef PANVK_MAX_TILE_BOXES
++#define PANVK_MAX_TILE_BOXES 16
++#endif
++
++/* Rectangles (fragment jobs) of a pass */
++#ifndef PANVK_MAX_TILE_RECTS
++#define PANVK_MAX_TILE_RECTS 12
++#endif
++
++/* What one more fragment job costs, as the number of empty tiles the fragment
++ * front-end walks in that time. Measured on the G57: 0.4 us a job, and 9 ns a
++ * tile in a pass with one small draw (up to 28 ns with more in the lists), so
++ * 14 to 43 tiles; some more for the time the processor takes to write the job.
++ * Recorded window drags gain the same with anything from 14 to 320.
++ * PAN_TILE_JOB_COST sets another one. */
++#ifndef PANVK_TILE_JOB_COST
++#define PANVK_TILE_JOB_COST 64
++#endif
++
++/* Rectangles the cut may give beyond PANVK_MAX_TILE_RECTS, for the join */
++#define PANVK_SPARE_TILE_RECTS 4
++
++/* Tiles of a block in each direction */
++#define PANVK_TILE_BLOCK 2
++
++/* x1 and y1 are the first tiles outside. */
++struct panvk_tile_rect {
++   uint16_t x0, y0, x1, y1;
++};
++
++struct panvk_tile_boxes {
++   /* One of the boxes covers the whole pass. */
++   bool all;
++   uint32_t count;
++   struct panvk_tile_rect box[PANVK_MAX_TILE_BOXES];
++};
++
++static inline uint32_t
++panvk_tile_rect_area(struct panvk_tile_rect r)
++{
++   return (uint32_t)(r.x1 - r.x0) * (uint32_t)(r.y1 - r.y0);
++}
++
++static inline struct panvk_tile_rect
++panvk_tile_rect_hull(struct panvk_tile_rect a, struct panvk_tile_rect b)
++{
++   return (struct panvk_tile_rect){
++      .x0 = a.x0 < b.x0 ? a.x0 : b.x0,
++      .y0 = a.y0 < b.y0 ? a.y0 : b.y0,
++      .x1 = a.x1 > b.x1 ? a.x1 : b.x1,
++      .y1 = a.y1 > b.y1 ? a.y1 : b.y1,
++   };
++}
++
++static inline bool
++panvk_tile_rect_contains(struct panvk_tile_rect a, struct panvk_tile_rect b)
++{
++   return a.x0 <= b.x0 && b.x1 <= a.x1 && a.y0 <= b.y0 && b.y1 <= a.y1;
++}
++
++static inline uint32_t
++panvk_tile_rect_overlap(struct panvk_tile_rect a, struct panvk_tile_rect b)
++{
++   const int32_t w = (int32_t)(a.x1 < b.x1 ? a.x1 : b.x1) -
++                     (int32_t)(a.x0 > b.x0 ? a.x0 : b.x0);
++   const int32_t h = (int32_t)(a.y1 < b.y1 ? a.y1 : b.y1) -
++                     (int32_t)(a.y0 > b.y0 ? a.y0 : b.y0);
++
++   return w > 0 && h > 0 ? (uint32_t)w * (uint32_t)h : 0;
++}
++
++/* Tiles in the hull of both that are in neither */
++static inline uint32_t
++panvk_tile_rect_waste(struct panvk_tile_rect a, struct panvk_tile_rect b)
++{
++   return panvk_tile_rect_area(panvk_tile_rect_hull(a, b)) -
++          panvk_tile_rect_area(a) - panvk_tile_rect_area(b) +
++          panvk_tile_rect_overlap(a, b);
++}
++
++/* Cut a to what lies in b. False if that is nothing. */
++static inline bool
++panvk_tile_rect_clip(struct panvk_tile_rect *a, struct panvk_tile_rect b)
++{
++   a->x0 = a->x0 > b.x0 ? a->x0 : b.x0;
++   a->y0 = a->y0 > b.y0 ? a->y0 : b.y0;
++   a->x1 = a->x1 < b.x1 ? a->x1 : b.x1;
++   a->y1 = a->y1 < b.y1 ? a->y1 : b.y1;
++   return a->x0 < a->x1 && a->y0 < a->y1;
++}
++
++/* The blocks a touches */
++static inline struct panvk_tile_rect
++panvk_tile_rect_blocks(struct panvk_tile_rect a)
++{
++   const uint32_t rest = PANVK_TILE_BLOCK - 1;
++
++   return (struct panvk_tile_rect){
++      .x0 = a.x0 & ~rest,
++      .y0 = a.y0 & ~rest,
++      .x1 = (a.x1 + rest) & ~rest,
++      .y1 = (a.y1 + rest) & ~rest,
++   };
++}
++
++/* May a and b be two jobs? Not if the GPU takes a block for both. */
++static inline bool
++panvk_tile_rects_apart(struct panvk_tile_rect a, struct panvk_tile_rect b)
++{
++   return panvk_tile_rect_overlap(panvk_tile_rect_blocks(a),
++                                  panvk_tile_rect_blocks(b)) == 0;
++}
++
++/* Add the box of a draw in a pass with these bounds. It joins the box it wastes
++ * least with if that costs no more than a job of its own, or if the list is
++ * full. What lies outside the bounds is cut off before: a joined box could
++ * reach into them where no draw is. */
++static inline void
++panvk_tile_boxes_add(struct panvk_tile_boxes *set, struct panvk_tile_rect r,
++                     struct panvk_tile_rect bounds, uint32_t job_cost)
++{
++   if (set->all || !panvk_tile_rect_clip(&r, bounds))
++      return;
++
++   r = panvk_tile_rect_blocks(r);
++
++   while (true) {
++      uint32_t best = 0, best_waste = UINT32_MAX;
++
++      for (uint32_t i = 0; i < set->count; i++) {
++         if (panvk_tile_rect_contains(set->box[i], r))
++            return;
++
++         const uint32_t waste = panvk_tile_rect_waste(set->box[i], r);
++         if (waste < best_waste) {
++            best = i;
++            best_waste = waste;
++         }
++      }
++
++      if (best_waste > job_cost && set->count < PANVK_MAX_TILE_BOXES)
++         break;
++
++      /* It has grown: look again. */
++      r = panvk_tile_rect_hull(r, set->box[best]);
++      set->box[best] = set->box[--set->count];
++   }
++
++   set->box[set->count++] = r;
++
++   if (panvk_tile_rect_contains(r, bounds)) {
++      set->all = true;
++      set->box[0] = r;
++      set->count = 1;
++   }
++}
++
++/* Cut the boxes into disjoint rectangles: bands between all upper and lower
++ * edges, in each band the merged spans of the boxes that cross it; a span that
++ * goes on unchanged in the next band stays one rectangle. False if there are
++ * more than max. */
++static inline bool
++panvk_tile_boxes_cut(const struct panvk_tile_boxes *set,
++                     struct panvk_tile_rect *rects, uint32_t max,
++                     uint32_t *count)
++{
++   uint16_t edges[2 * PANVK_MAX_TILE_BOXES];
++   uint8_t by_x[PANVK_MAX_TILE_BOXES];
++   uint32_t edge_count = 0, n = 0;
++
++   for (uint32_t i = 0; i < set->count; i++) {
++      const uint16_t ys[2] = {set->box[i].y0, set->box[i].y1};
++
++      for (uint32_t e = 0; e < 2; e++) {
++         uint32_t at = edge_count;
++         while (at > 0 && edges[at - 1] > ys[e])
++            at--;
++         if (at > 0 && edges[at - 1] == ys[e])
++            continue;
++         for (uint32_t j = edge_count; j > at; j--)
++            edges[j] = edges[j - 1];
++         edges[at] = ys[e];
++         edge_count++;
++      }
++
++      uint32_t at = i;
++      for (; at > 0 && set->box[by_x[at - 1]].x0 > set->box[i].x0; at--)
++         by_x[at] = by_x[at - 1];
++      by_x[at] = i;
++   }
++
++   for (uint32_t b = 0; b + 1 < edge_count; b++) {
++      const uint16_t y0 = edges[b], y1 = edges[b + 1];
++      const uint32_t before = n;
++      uint32_t i = 0;
++
++      while (true) {
++         /* The next span of this band */
++         struct panvk_tile_rect span = {0, y0, 0, y1};
++         for (; i < set->count; i++) {
++            const struct panvk_tile_rect box = set->box[by_x[i]];
++            if (box.y0 > y0 || box.y1 < y1)
++               continue;
++            if (!span.x1) {
++               span.x0 = box.x0;
++               span.x1 = box.x1;
++            } else if (box.x0 <= span.x1) {
++               span.x1 = box.x1 > span.x1 ? box.x1 : span.x1;
++            } else {
++               break;
++            }
++         }
++         if (!span.x1)
++            break;
++
++         uint32_t j = 0;
++         while (j < before && !(rects[j].y1 == y0 && rects[j].x0 == span.x0 &&
++                                rects[j].x1 == span.x1))
++            j++;
++         if (j < before) {
++            rects[j].y1 = y1;
++         } else {
++            if (n == max)
++               return false;
++            rects[n++] = span;
++         }
++      }
++   }
++
++   *count = n;
++   return true;
++}
++
++/* Join rectangles as long as that brings the sum of tiles and jobs down, or
++ * there are more than max. The hull may swallow others whole but must not cut
++ * one: they stay disjoint. Can leave more than max. */
++static inline uint32_t
++panvk_tile_rects_join(struct panvk_tile_rect *rects, uint32_t count,
++                      uint32_t max, uint32_t job_cost)
++{
++   while (count > 1) {
++      struct panvk_tile_rect best = {0};
++      int32_t best_gain = INT32_MIN;
++
++      for (uint32_t i = 0; i < count; i++) {
++         for (uint32_t j = i + 1; j < count; j++) {
++            const struct panvk_tile_rect hull =
++               panvk_tile_rect_hull(rects[i], rects[j]);
++            uint32_t inside = 0, tiles = 0;
++            bool cuts = false;
++
++            for (uint32_t k = 0; k < count && !cuts; k++) {
++               if (panvk_tile_rect_contains(hull, rects[k])) {
++                  inside++;
++                  tiles += panvk_tile_rect_area(rects[k]);
++               } else {
++                  cuts = panvk_tile_rect_overlap(hull, rects[k]) != 0;
++               }
++            }
++            if (cuts)
++               continue;
++
++            const int32_t gain =
++               (int32_t)((inside - 1) * job_cost) -
++               (int32_t)(panvk_tile_rect_area(hull) - tiles);
++            if (gain > best_gain) {
++               best_gain = gain;
++               best = hull;
++            }
++         }
++      }
++
++      if (best_gain == INT32_MIN || (best_gain < 0 && count <= max))
++         break;
++
++      uint32_t n = 0;
++      for (uint32_t k = 0; k < count; k++) {
++         if (!panvk_tile_rect_contains(best, rects[k]))
++            rects[n++] = rects[k];
++      }
++      rects[n++] = best;
++      count = n;
++   }
++
++   return count;
++}
++
++/* The rectangles to visit inside bounds, those the boxes were added with:
++ * disjoint and without a block in two of them, every tile of a box in one, at
++ * most PANVK_MAX_TILE_RECTS. Returns their number, 0 if there are no boxes, and
++ * the sum of their tiles. Tiles and jobs never cost more than one job over all
++ * boxes. job_cost 0 splits wherever a block can be left out. */
++static inline uint32_t
++panvk_tile_rects_select(const struct panvk_tile_boxes *boxes,
++                        struct panvk_tile_rect bounds, uint32_t job_cost,
++                        struct panvk_tile_rect rects[PANVK_MAX_TILE_RECTS],
++                        uint32_t *tiles)
++{
++   struct panvk_tile_boxes set = *boxes;
++   struct panvk_tile_rect cut[PANVK_MAX_TILE_RECTS + PANVK_SPARE_TILE_RECTS];
++   struct panvk_tile_rect hull = {UINT16_MAX, UINT16_MAX, 0, 0};
++   uint32_t count = 0;
++
++   *tiles = 0;
++
++   if (!set.count)
++      return 0;
++
++   for (uint32_t i = 0; i < set.count; i++)
++      hull = panvk_tile_rect_hull(hull, set.box[i]);
++
++   if (set.count == 1) {
++      cut[0] = hull;
++      count = 1;
++   } else {
++      while (!panvk_tile_boxes_cut(&set, cut,
++                                   PANVK_MAX_TILE_RECTS + PANVK_SPARE_TILE_RECTS,
++                                   &count) ||
++             (count = panvk_tile_rects_join(cut, count, PANVK_MAX_TILE_RECTS,
++                                            job_cost)) > PANVK_MAX_TILE_RECTS) {
++         /* Too many: the two boxes that waste least become one. */
++         uint32_t a = 0, b = 1, best_waste = UINT32_MAX;
++
++         for (uint32_t i = 0; i < set.count; i++) {
++            for (uint32_t j = i + 1; j < set.count; j++) {
++               const uint32_t waste =
++                  panvk_tile_rect_waste(set.box[i], set.box[j]);
++               if (waste < best_waste) {
++                  a = i;
++                  b = j;
++                  best_waste = waste;
++               }
++            }
++         }
++
++         set.box[a] = panvk_tile_rect_hull(set.box[a], set.box[b]);
++         set.box[b] = set.box[--set.count];
++      }
++
++      uint32_t sum = (count - 1) * job_cost;
++      for (uint32_t i = 0; i < count; i++)
++         sum += panvk_tile_rect_area(cut[i]);
++
++      /* Joining looks at pairs only: is one job over everything as good? */
++      if (sum >= panvk_tile_rect_area(hull)) {
++         cut[0] = hull;
++         count = 1;
++      }
++   }
++
++   for (uint32_t i = 0; i < count; i++) {
++      rects[i] = cut[i];
++
++      /* Each block of a box has a tile inside the bounds. */
++      const bool some = panvk_tile_rect_clip(&rects[i], bounds);
++      assert(some);
++      (void)some;
++
++#ifndef NDEBUG
++      for (uint32_t j = 0; j < i; j++)
++         assert(panvk_tile_rects_apart(rects[i], rects[j]));
++#endif
++
++      *tiles += panvk_tile_rect_area(rects[i]);
++   }
++
++   return count;
++}
++
++#endif
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index 15e0cc137c2..00becf59895 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -35,10 +35,32 @@
+ #include "vk_descriptor_update_template.h"
+ #include "vk_format.h"
+ 
++#include "util/u_debug.h"
++
++#if PAN_ARCH == 9
++#include "panvk_t30_tiles.h"
++#endif
++
++/* The tiles a pass visits: those of its render area */
++static struct panvk_tile_rect
++panvk_tiling_area(const struct panvk_cmd_buffer *cmdbuf)
++{
++   const struct pan_fb_bbox px =
++      cmdbuf->state.gfx.render.fb.layout.tiling_area_px;
++
++   assert(pan_fb_bbox_is_valid(px));
++   return (struct panvk_tile_rect){
++      .x0 = px.min_x >> MALI_TILE_SHIFT,
++      .y0 = px.min_y >> MALI_TILE_SHIFT,
++      .x1 = (px.max_x >> MALI_TILE_SHIFT) + 1,
++      .y1 = (px.max_y >> MALI_TILE_SHIFT) + 1,
++   };
++}
++
+ static VkResult
+-panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
++panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd,
++                               struct panvk_tile_rect tiles)
+ {
+-   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
+    struct panvk_batch *batch = cmdbuf->cur_batch;
+    struct pan_ptr job_ptr = panvk_cmd_alloc_desc(cmdbuf, FRAGMENT_JOB);
+ 
+@@ -46,11 +68,11 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+    pan_section_pack(job_ptr.cpu, FRAGMENT_JOB, PAYLOAD, payload) {
+-      assert(pan_fb_bbox_is_valid(fb->tiling_area_px));
+-      payload.bound_min_x = fb->tiling_area_px.min_x >> MALI_TILE_SHIFT;
+-      payload.bound_min_y = fb->tiling_area_px.min_y >> MALI_TILE_SHIFT;
+-      payload.bound_max_x = fb->tiling_area_px.max_x >> MALI_TILE_SHIFT;
+-      payload.bound_max_y = fb->tiling_area_px.max_y >> MALI_TILE_SHIFT;
++      assert(tiles.x0 < tiles.x1 && tiles.y0 < tiles.y1);
++      payload.bound_min_x = tiles.x0;
++      payload.bound_min_y = tiles.y0;
++      payload.bound_max_x = tiles.x1 - 1;
++      payload.bound_max_y = tiles.y1 - 1;
+ 
+       payload.framebuffer = fbd;
+    }
+@@ -66,6 +88,489 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
+    return VK_SUCCESS;
+ }
+ 
++#if PAN_ARCH == 9
++/* How a pass is split into fragment jobs, see panvk_t30_tiles.h: the value at
++ * the start. */
++DEBUG_GET_ONCE_NUM_OPTION(pan_tile_rects, "PAN_TILE_RECTS", 1)
++DEBUG_GET_ONCE_NUM_OPTION(pan_tile_job_cost, "PAN_TILE_JOB_COST",
++                          PANVK_TILE_JOB_COST)
++DEBUG_GET_ONCE_BOOL_OPTION(pan_tile_rects_log, "PAN_TILE_RECTS_LOG", false)
++
++/* Set by panvk_t30_set_tile_rects(), -1: the start value */
++static int v9_tile_rects_mode = -1;
++static struct panvk_t30_tile_counts v9_tile_counts;
++
++PUBLIC void
++panvk_t30_set_tile_rects(int mode)
++{
++   p_atomic_set(&v9_tile_rects_mode, mode >= 0 && mode <= 2 ? mode : -1);
++}
++
++PUBLIC int
++panvk_t30_get_tile_rects(void)
++{
++   const int mode = p_atomic_read_relaxed(&v9_tile_rects_mode);
++
++   return mode >= 0 ? mode : CLAMP(debug_get_option_pan_tile_rects(), 0, 2);
++}
++
++PUBLIC uint32_t
++panvk_t30_get_tile_counts(struct panvk_t30_tile_counts *counts, uint32_t size)
++{
++   struct panvk_t30_tile_counts now = {
++      .size = MIN2(size, sizeof(now)),
++      .mode = panvk_t30_get_tile_rects(),
++   };
++
++   for (unsigned i = 0; i < PANVK_T30_TILES_COUNT; i++) {
++      now.passes[i] = p_atomic_read_relaxed(&v9_tile_counts.passes[i]);
++      now.tiles[i] = p_atomic_read_relaxed(&v9_tile_counts.tiles[i]);
++   }
++   now.visited = p_atomic_read_relaxed(&v9_tile_counts.visited);
++   now.jobs = p_atomic_read_relaxed(&v9_tile_counts.jobs);
++
++   memcpy(counts, &now, now.size);
++   return sizeof(now);
++}
++
++PUBLIC int
++panvk_t30_tile_text(char *text, uint32_t size)
++{
++   static const char *const names[] = {
++      [PANVK_T30_TILES_SPLIT] = "split",
++      [PANVK_T30_TILES_SMALLER] = "smaller",
++      [PANVK_T30_TILES_COVERED] = "covered by draws",
++      [PANVK_T30_TILES_NO_GAIN] = "no gain",
++      [PANVK_T30_TILES_OFF] = "off",
++      [PANVK_T30_TILES_QUERY] = "query",
++      [PANVK_T30_TILES_NO_DRAW] = "no draw",
++      [PANVK_T30_TILES_CLEAN] = "cleared",
++      [PANVK_T30_TILES_LAYERS] = "layers",
++      [PANVK_T30_TILES_SAMPLES] = "samples",
++      [PANVK_T30_TILES_DEPTH] = "depth stored",
++      [PANVK_T30_TILES_FRAME_SHADER] = "frame shader",
++      [PANVK_T30_TILES_CRC] = "CRC",
++      [PANVK_T30_TILES_BLOCK] = "large blocks",
++   };
++   STATIC_ASSERT(ARRAY_SIZE(names) == PANVK_T30_TILES_COUNT);
++
++   struct panvk_t30_tile_counts c;
++   uint64_t passes = 0, tiles = 0;
++   char kinds[640];
++   int n = 0;
++
++   panvk_t30_get_tile_counts(&c, sizeof(c));
++
++   for (unsigned i = 0; i < PANVK_T30_TILES_COUNT; i++) {
++      passes += c.passes[i];
++      tiles += c.tiles[i];
++
++      if (i > PANVK_T30_TILES_SMALLER && c.passes[i]) {
++         n += snprintf(kinds + n, sizeof(kinds) - n,
++                       "%s %" PRIu64 " %s (%" PRIu64 " tiles)", n ? "," : ":",
++                       c.passes[i], names[i], c.tiles[i]);
++         assert(n < (int)sizeof(kinds));
++      }
++   }
++
++   return snprintf(
++      text, size,
++      "mode %u, %" PRIu64 " passes, %" PRIu64 " split (%" PRIu64
++      " more jobs), %" PRIu64 " made smaller, %" PRIu64 " tiles instead of %"
++      PRIu64 ", %" PRIu64 " whole%s",
++      c.mode, passes, c.passes[PANVK_T30_TILES_SPLIT], c.jobs,
++      c.passes[PANVK_T30_TILES_SMALLER], c.visited, tiles,
++      passes - c.passes[PANVK_T30_TILES_SPLIT] -
++         c.passes[PANVK_T30_TILES_SMALLER],
++      n ? kinds : "");
++}
++
++static uint32_t
++v9_tile_job_cost(const struct panvk_batch *batch)
++{
++   if (batch->tile_rects_mode == 2)
++      return 0;
++
++   return CLAMP(debug_get_option_pan_tile_job_cost(), 0, UINT16_MAX);
++}
++
++void
++panvk_per_arch(cmd_note_draw_box)(struct panvk_cmd_buffer *cmdbuf,
++                                  const struct mali_scissor_packed *scissor)
++{
++   struct panvk_batch *batch = cmdbuf->cur_batch;
++
++   if (!batch->tile_rects_mode || batch->has_query_draw)
++      return;
++
++   /* One count over all jobs of a query is not relied on. */
++   if (cmdbuf->state.gfx.occlusion_query.mode != MALI_OCCLUSION_MODE_DISABLED) {
++      batch->has_query_draw = true;
++      return;
++   }
++
++   /* Nothing to gain any more. After the query, which is the reason that
++    * counts. */
++   if (batch->tile_boxes.all)
++      return;
++
++   /* The box as the hardware gets it. An indirect draw's comes from here too,
++    * the GPU fills in only its counts and offsets. An empty one (max < min)
++    * takes the tiles of both corners. */
++   pan_unpack(scissor, SCISSOR, s);
++   const struct panvk_tile_rect box = {
++      .x0 = MIN2(s.scissor_minimum_x, s.scissor_maximum_x) >> MALI_TILE_SHIFT,
++      .y0 = MIN2(s.scissor_minimum_y, s.scissor_maximum_y) >> MALI_TILE_SHIFT,
++      .x1 = (MAX2(s.scissor_minimum_x, s.scissor_maximum_x) >>
++             MALI_TILE_SHIFT) + 1,
++      .y1 = (MAX2(s.scissor_minimum_y, s.scissor_maximum_y) >>
++             MALI_TILE_SHIFT) + 1,
++   };
++
++   /* The render area stays the same up to the end of the batch. */
++   panvk_tile_boxes_add(&batch->tile_boxes, box, panvk_tiling_area(cmdbuf),
++                        v9_tile_job_cost(batch));
++}
++
++/* May the tiles no draw touches be left out? Only where visiting them changes
++ * nothing in memory: no stored target with clean tile writes (a clear, a
++ * resolve, AFBC superblocks larger than a tile), no frame shader that runs on
++ * every tile. Kept to what is tested on top of that: one layer, one sample, no
++ * stored depth or stencil, no CRC. Returns what forbids it, or
++ * PANVK_T30_TILES_SPLIT. That the draws cover the pass comes last: a pass
++ * counted there could be split if they were smaller. */
++static enum panvk_t30_tiles
++v9_may_skip_tiles(const struct panvk_batch *batch, uint32_t view_mask,
++                  const struct pan_fb_desc_info *info,
++                  const struct pan_fb_frame_shaders *fs)
++{
++   if (!batch->tile_rects_mode)
++      return PANVK_T30_TILES_OFF;
++   if (batch->has_query_draw)
++      return PANVK_T30_TILES_QUERY;
++   if (!batch->tile_boxes.count)
++      return PANVK_T30_TILES_NO_DRAW;
++   if (batch->fb.layer_count != 1 || view_mask)
++      return PANVK_T30_TILES_LAYERS;
++   if (info->fb->sample_count != 1)
++      return PANVK_T30_TILES_SAMPLES;
++   if (info->store->zs.store || info->store->s.store)
++      return PANVK_T30_TILES_DEPTH;
++
++   if (fs->modes[0] == MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS ||
++       fs->modes[1] == MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS ||
++       fs->modes[2] != MALI_PRE_POST_FRAME_SHADER_MODE_NEVER)
++      return PANVK_T30_TILES_FRAME_SHADER;
++
++   const struct pan_fb_clean_tile ct = GENX(pan_fb_get_clean_tile)(info);
++   if (ct.rts || ct.zs || ct.s)
++      return PANVK_T30_TILES_CLEAN;
++
++   for (unsigned rt = 0; rt < info->fb->rt_count; rt++) {
++      if (info->store->rts[rt].store && info->store->rts[rt].crc_header_addr)
++         return PANVK_T30_TILES_CRC;
++   }
++
++   /* Two jobs must not share a compressed block. Blocks larger than a tile
++    * have clean tile writes, so this does not happen today. */
++   struct pan_fb_layout block = *info->fb;
++   block.tiling_area_px = (struct pan_fb_bbox){0};
++   GENX(pan_align_fb_tiling_area)(&block, info->store);
++   if (block.tiling_area_px.max_x >= 1 << MALI_TILE_SHIFT ||
++       block.tiling_area_px.max_y >= 1 << MALI_TILE_SHIFT)
++      return PANVK_T30_TILES_BLOCK;
++
++   if (batch->tile_boxes.all)
++      return PANVK_T30_TILES_COVERED;
++
++   return PANVK_T30_TILES_SPLIT;
++}
++
++/* The tiles of each fragment job of the pass, which has the tiles of all.
++ * Returns the number of jobs. */
++static uint32_t
++v9_select_tile_rects(const struct panvk_batch *batch, uint32_t view_mask,
++                     const struct pan_fb_desc_info *info,
++                     const struct pan_fb_frame_shaders *fs,
++                     struct panvk_tile_rect all,
++                     struct panvk_tile_rect rects[PANVK_MAX_TILE_RECTS])
++{
++   enum panvk_t30_tiles what = v9_may_skip_tiles(batch, view_mask, info, fs);
++   const uint32_t all_tiles = panvk_tile_rect_area(all);
++   uint32_t tiles = all_tiles, count = 1;
++
++   rects[0] = all;
++
++   if (what == PANVK_T30_TILES_SPLIT) {
++      count = panvk_tile_rects_select(&batch->tile_boxes, all,
++                                      v9_tile_job_cost(batch), rects, &tiles);
++      assert(count > 0 && tiles <= all_tiles);
++
++      if (count == 1)
++         what = tiles < all_tiles ? PANVK_T30_TILES_SMALLER
++                                  : PANVK_T30_TILES_NO_GAIN;
++   }
++
++   p_atomic_inc(&v9_tile_counts.passes[what]);
++   p_atomic_add(&v9_tile_counts.tiles[what], all_tiles);
++   p_atomic_add(&v9_tile_counts.visited, tiles);
++   if (count > 1)
++      p_atomic_add(&v9_tile_counts.jobs, count - 1);
++
++   if (debug_get_option_pan_tile_rects_log()) {
++      static uint32_t total;
++      const uint32_t passes = p_atomic_inc_return(&total);
++
++      if (passes == 128 || passes % 1024 == 0) {
++         char text[1024];
++
++         panvk_t30_tile_text(text, sizeof(text));
++         fprintf(stderr, "PanVK tile rectangles: %s\n", text);
++      }
++   }
++
++   return count;
++}
++
++/* 0: never, 1: large targets, 2: targets of every size (for tests). */
++DEBUG_GET_ONCE_NUM_OPTION(pan_few_levels, "PAN_FEW_LEVELS", 1)
++
++/* The largest pass, in vertices or indices of all its draws, that gets few
++ * tiler levels, and the largest whose vertex work may start early. */
++DEBUG_GET_ONCE_NUM_OPTION(pan_few_levels_max, "PAN_FEW_LEVELS_MAX", 8192)
++DEBUG_GET_ONCE_NUM_OPTION(pan_early_vertex_max, "PAN_EARLY_VERTEX_MAX", 0)
++
++/* The limits set while the program runs, plus one. 0: the ones above */
++static uint32_t v9_few_levels_max, v9_early_vertex_max;
++
++/* For comparisons in a running program: acts on the passes recorded from now
++ * on. 0 turns that one off, UINT32_MAX goes back to its start value. Any thread
++ * may call it. */
++void panvk_t30_set_limits(uint32_t few_levels_max, uint32_t early_max);
++
++PUBLIC void
++panvk_t30_set_limits(uint32_t few_levels_max, uint32_t early_max)
++{
++   /* UINT32_MAX + 1 is 0. */
++   p_atomic_set(&v9_few_levels_max, few_levels_max + 1);
++   p_atomic_set(&v9_early_vertex_max, early_max + 1);
++}
++
++/* Never UINT32_MAX: that is the count of a pass the GPU decides about. */
++static uint32_t
++v9_vertex_limit(const uint32_t *set, int64_t start)
++{
++   const uint32_t limit = p_atomic_read_relaxed(set);
++
++   return limit ? limit - 1 : CLAMP(start, 0, UINT32_MAX - 1);
++}
++
++/* The limits passes recorded now get */
++void panvk_t30_get_limits(uint32_t *few_levels_max, uint32_t *early_max);
++
++PUBLIC void
++panvk_t30_get_limits(uint32_t *few_levels_max, uint32_t *early_max)
++{
++   *few_levels_max =
++      v9_vertex_limit(&v9_few_levels_max, debug_get_option_pan_few_levels_max());
++   *early_max = v9_vertex_limit(&v9_early_vertex_max,
++                                debug_get_option_pan_early_vertex_max());
++}
++
++/* The fragment front-end reads a list header per hierarchy level for every
++ * tile of the pass, also for tiles nothing was drawn to. With little geometry
++ * three levels do: 64, 256 and 2048 pixels. The finest of them keeps a crowd
++ * of small primitives in one place from being walked by too many tiles.
++ *
++ * Measured on a G57 MC2: it saves 20 ns a tile. A small primitive is looked at
++ * by all 16 tiles of its 64 pixel cells instead of the few it touches, at 7-8
++ * ns each: 23 ns per index for pictures of 32 pixels, 42 for single triangles
++ * (calculated). So the geometry has to be little for the tiles the fragment
++ * jobs of the pass visit: visited_tiles, those of all layers.
++ *
++ * A large primitive stands in up to 851 lists instead of 384 (calculated for
++ * 2560x1600). Thousands of them with a draw each could then need more than the
++ * tiler heap holds, and the device would be lost: not with that many draws. */
++static void
++v9_select_few_levels(struct panvk_batch *batch, uint32_t visited_tiles)
++{
++   const uint32_t all_levels = 0xff, few_levels = 0x94;
++   const uint32_t max_vertex_count =
++      v9_vertex_limit(&v9_few_levels_max, debug_get_option_pan_few_levels_max());
++   const uint32_t max_draw_count = 1024;
++   const bool every_size = debug_get_option_pan_few_levels() == 2;
++
++   /* Each draw is a job. */
++   if (!batch->tiler.ctx_descs.cpu || !debug_get_option_pan_few_levels() ||
++       batch->tiler.vertex_count > max_vertex_count ||
++       batch->vtc_jc.job_index > max_draw_count)
++      return;
++
++   pan_unpack(&batch->tiler.ctx_templ, TILER_CONTEXT, ctx);
++   const uint32_t tile_count =
++      DIV_ROUND_UP(ctx.fb_width, 16) * DIV_ROUND_UP(ctx.fb_height, 16);
++
++   /* Small targets are left alone, there is little to gain. */
++   if (ctx.hierarchy_mask != all_levels ||
++       (!every_size && (tile_count < 1024 ||
++                        batch->tiler.vertex_count > visited_tiles / 4 * 3)))
++      return;
++
++   /* The template is copied again when the batch is issued once more. */
++   ctx.hierarchy_mask = few_levels;
++   MALI_TILER_CONTEXT_pack(&batch->tiler.ctx_templ, &ctx);
++
++   struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
++   for (uint32_t i = 0; i < batch->fb.layer_count; i++)
++      memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
++}
++#endif
++
++#if PAN_ARCH == 9
++/* 0: never, 1: where no barrier forbids it, 2: always (speed trials only, the
++ * pictures can be wrong). */
++DEBUG_GET_ONCE_NUM_OPTION(pan_early_vertex, "PAN_EARLY_VERTEX", 1)
++DEBUG_GET_ONCE_BOOL_OPTION(pan_early_vertex_log, "PAN_EARLY_VERTEX_LOG", false)
++
++static void
++v9_log_early_vertex(unsigned reason)
++{
++   static uint32_t counts[6], total;
++
++   p_atomic_inc(&counts[reason]);
++   if (p_atomic_inc_return(&total) % 1024 == 0)
++      fprintf(stderr,
++              "PanVK early vertex work: %u early, %u after a barrier, %u with "
++              "other jobs, %u without fragment work, %u large, %u off\n",
++              counts[0], counts[1], counts[2], counts[3], counts[4],
++              counts[5]);
++}
++
++/* Job slot 1 runs the vertex/tiler chains, slot 0 the fragment chains, each
++ * in the order of submission. A pass that only draws needs nothing from the
++ * fragment chains before it unless a barrier says so: its vertex work can run
++ * beside them. Two things are shared and have to be kept apart: the tiler heap
++ * (such a pass gets one of a few small heaps, and waits for the last fragment
++ * chain that reads it) and memory the driver itself orders by batches
++ * (batch->ordered).
++ *
++ * A pass that does not fit into its tiler heap fails, and the device is lost.
++ * The early heaps are as large as the ordinary one, so no pass fails here that
++ * would not fail there. The limits below are about memory: a heap keeps what
++ * it has once used, and there are several of these. */
++static void
++v9_select_early_vertex(struct panvk_cmd_buffer *cmdbuf,
++                       struct panvk_batch *batch)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   /* The vertices are those of all layers together; each layer has list
++    * headers of its own. */
++   const uint32_t max_layer_count = 8;
++   const uint32_t max_vertex_count = v9_vertex_limit(
++      &v9_early_vertex_max, debug_get_option_pan_early_vertex_max());
++   const long mode = debug_get_option_pan_early_vertex();
++   unsigned reason = 0;
++
++   /* The barrier goes on to the next batch with vertex work. This one waits
++    * for it, and what follows in the slot comes after this one. */
++   if (!batch->vtc_jc.first_job)
++      return;
++
++   const bool after_fragment = cmdbuf->state.vertex_after_fragment;
++   cmdbuf->state.vertex_after_fragment = false;
++
++   if (!mode || !cmdbuf->early_heap_count)
++      reason = 5;
++   else if (after_fragment && mode != 2)
++      reason = 1;
++   else if (batch->ordered || batch->event_ops.size)
++      reason = 2;
++   else if (!batch->frag_jc.first_job || !batch->tiler.heap_desc.cpu)
++      reason = 3;
++   else if (batch->tiler.vertex_count > max_vertex_count ||
++            batch->fb.layer_count > max_layer_count)
++      reason = 4;
++
++   if (debug_get_option_pan_early_vertex_log())
++      v9_log_early_vertex(reason);
++
++   if (reason)
++      return;
++
++   /* Any heap is right here, the fences keep its users apart. */
++   if (cmdbuf->state.has_early_vertex)
++      p_atomic_set(&dev->early_heaps.used, dev->early_heaps.count);
++   cmdbuf->state.has_early_vertex = true;
++
++   batch->early_vertex = true;
++   batch->early_heap = p_atomic_inc_return(&dev->early_heaps.next) %
++                       p_atomic_read(&dev->early_heaps.used);
++
++   struct panvk_priv_bo *heap = dev->early_heaps.bos[batch->early_heap];
++
++   /* The template is copied again when the batch is issued once more. */
++   pan_pack(&batch->tiler.heap_templ, TILER_HEAP, cfg) {
++      cfg.size = pan_kmod_bo_size(heap->bo);
++      cfg.base = heap->addr.dev;
++      cfg.bottom = heap->addr.dev;
++      cfg.top = cfg.base + cfg.size;
++   }
++   memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
++          sizeof(batch->tiler.heap_templ));
++}
++
++/* Does the dependency keep draws' vertex work behind fragment work? Dispatches
++ * and the copies made with them always wait for everything before them, and
++ * the copies made with draws read their source in the fragment shader.
++ *
++ * Two dependencies can do it together, through a stage in which nothing runs in
++ * between. Each is looked at alone here, so one of the two has to count:
++ * fragment -> compute (the dispatch that normally follows takes the flag away
++ * again), host -> vertex (fragment -> host ends many command buffers) and
++ * transfer -> vertex. */
++static bool
++orders_vertex_after_fragment(const VkDependencyInfo *dep)
++{
++   const VkPipelineStageFlags2 not_fragment =
++      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
++      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
++      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
++      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
++      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
++      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
++      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
++      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
++      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++   const VkPipelineStageFlags2 not_vertex =
++      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
++      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
++      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
++      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
++      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
++      VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
++      VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
++
++   /* Barriers of an extension that is not known here */
++   if (dep->pNext)
++      return true;
++
++#define ORDERS(barriers, count)                                                \
++   for (uint32_t i = 0; i < (count); i++) {                                    \
++      if (((barriers)[i].srcStageMask & ~not_fragment) &&                      \
++          ((barriers)[i].dstStageMask & ~not_vertex))                          \
++         return true;                                                          \
++   }
++   ORDERS(dep->pMemoryBarriers, dep->memoryBarrierCount)
++   ORDERS(dep->pBufferMemoryBarriers, dep->bufferMemoryBarrierCount)
++   ORDERS(dep->pImageMemoryBarriers, dep->imageMemoryBarrierCount)
++#undef ORDERS
++   return false;
++}
++#endif
++
+ void
+ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+ {
+@@ -167,7 +672,25 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+          util_bitcount(view_mask) :
+          batch->fb.layer_count;
+ 
++      const struct panvk_tile_rect all_tiles = panvk_tiling_area(cmdbuf);
++      struct panvk_tile_rect tile_rects[PANVK_MAX_TILE_RECTS] = {all_tiles};
++      uint32_t tile_rect_count = 1;
++
++#if PAN_ARCH == 9
++      tile_rect_count = v9_select_tile_rects(batch, view_mask, &fbd_info, &fs,
++                                             all_tiles, tile_rects);
++#endif
++
+       const bool has_zs_ext = pan_fb_has_zs(&render->fb.layout);
++
++#if PAN_ARCH == 9
++      uint32_t visited_tiles = 0;
++      for (uint32_t r = 0; r < tile_rect_count; r++)
++         visited_tiles += panvk_tile_rect_area(tile_rects[r]);
++
++      v9_select_few_levels(batch, visited_tiles * enabled_layer_count);
++#endif
++
+       for (uint32_t i = 0; i < enabled_layer_count; i++) {
+          uint32_t layer_id = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
+          VkResult result;
+@@ -199,7 +722,13 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+          };
+          tagged_fbd_ptr |= GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
+ 
+-         result = panvk_cmd_prepare_fragment_job(cmdbuf, tagged_fbd_ptr);
++         /* One framebuffer descriptor and tiler context for all jobs of the
++          * layer: they only read them. No order between the jobs is needed:
++          * the GPU widens each to blocks of 2x2 tiles, and no block is in two
++          * of them. */
++         for (uint32_t r = 0; r < tile_rect_count && result == VK_SUCCESS; r++)
++            result = panvk_cmd_prepare_fragment_job(cmdbuf, tagged_fbd_ptr,
++                                                    tile_rects[r]);
+          if (result != VK_SUCCESS)
+             break;
+       }
+@@ -208,6 +737,10 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+       cmdbuf->state.gfx.render.fb.needs_load = false;
+    }
+ 
++#if PAN_ARCH == 9
++   v9_select_early_vertex(cmdbuf, batch);
++#endif
++
+    cmdbuf->cur_batch = NULL;
+ }
+ 
+@@ -263,7 +796,7 @@ VkResult
+ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
+                                           uint32_t layer_idx)
+ {
+-   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   const struct panvk_priv_bo *heap = cmdbuf->tiler_heap;
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(cmdbuf->vk.base.device->physical);
+    struct panvk_batch *batch = cmdbuf->cur_batch;
+@@ -287,15 +820,15 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
+       batch->tiler.ctx_descs.gpu + (pan_size(TILER_CONTEXT) * layer_idx);
+ 
+    pan_pack(&batch->tiler.heap_templ, TILER_HEAP, cfg) {
+-      cfg.size = pan_kmod_bo_size(dev->tiler_heap->bo);
+-      cfg.base = dev->tiler_heap->addr.dev;
+-      cfg.bottom = dev->tiler_heap->addr.dev;
++      cfg.size = pan_kmod_bo_size(heap->bo);
++      cfg.base = heap->addr.dev;
++      cfg.bottom = heap->addr.dev;
+       cfg.top = cfg.base + cfg.size;
+    }
+ 
+    pan_pack(&batch->tiler.ctx_templ, TILER_CONTEXT, cfg) {
+       cfg.hierarchy_mask = panvk_select_tiler_hierarchy_mask(
+-         phys_dev, &cmdbuf->state.gfx, pan_kmod_bo_size(dev->tiler_heap->bo));
++         phys_dev, &cmdbuf->state.gfx, pan_kmod_bo_size(heap->bo));
+       cfg.fb_width = fb->width_px;
+       cfg.fb_height = fb->height_px;
+       cfg.heap = batch->tiler.heap_desc.gpu;
+@@ -346,6 +879,9 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
+    cmdbuf->cur_batch->jobs = UTIL_DYNARRAY_INIT;
+    cmdbuf->cur_batch->event_ops = UTIL_DYNARRAY_INIT;
+    assert(cmdbuf->cur_batch);
++#if PAN_ARCH == 9
++   cmdbuf->cur_batch->tile_rects_mode = panvk_t30_get_tile_rects();
++#endif
+    return cmdbuf->cur_batch;
+ }
+ 
+@@ -369,6 +905,8 @@ panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
+    if (!job.gpu)
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
++   batch->ordered = true;
++
+    pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
+       payload.type = MALI_WRITE_VALUE_TYPE_IMMEDIATE_32;
+       payload.address = panvk_priv_mem_dev_addr(dev->poly_heap.state) +
+@@ -425,11 +963,89 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+     * FIXME: We can probably do better with a CacheFlush job that has the
+     * barrier flag set to true.
+     */
+-   if (cmdbuf->cur_batch) {
++   const bool had_batch = cmdbuf->cur_batch != NULL;
++
++   if (had_batch)
+       panvk_per_arch(cmd_close_batch)(cmdbuf);
++
++#if PAN_ARCH == 9
++   if (orders_vertex_after_fragment(pDependencyInfo))
++      cmdbuf->state.vertex_after_fragment = true;
++#endif
++
++   if (had_batch)
+       panvk_per_arch(cmd_open_batch)(cmdbuf);
++}
++
++#if PAN_ARCH == 9
++/* Measures what passes take from their tiler heap. After a run, the heap
++ * descriptor holds how far the GPU came in its last 2 MiB chunk: the bottom
++ * has moved up by the vertex packets, the top down by the polygon lists. */
++DEBUG_GET_ONCE_BOOL_OPTION(pan_heap_log, "PAN_HEAP_LOG", false)
++
++static uint64_t v9_heap_used;
++
++/* The most bytes a pass took since the last call, of those whose command
++ * buffer was reset or freed after its run. 0 without PAN_HEAP_LOG=1. */
++uint64_t panvk_t30_heap_used(void);
++
++PUBLIC uint64_t
++panvk_t30_heap_used(void)
++{
++   return p_atomic_xchg(&v9_heap_used, 0);
++}
++
++static void
++v9_note_heap_use(struct panvk_cmd_buffer *cmdbuf)
++{
++   const uint64_t chunk = 2 * 1024 * 1024;
++   static uint64_t logged;
++
++   if (!debug_get_option_pan_heap_log())
++      return;
++
++   panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
++   pan_kmod_flush_bo_map_syncs(
++      to_panvk_device(cmdbuf->vk.base.device)->kmod.dev);
++
++   list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
++      const struct mali_tiler_heap_packed *desc = batch->tiler.heap_desc.cpu;
++
++      if (!batch->issued || !desc)
++         continue;
++
++      pan_unpack(desc, TILER_HEAP, heap);
++      const uint64_t bottom = heap.bottom - heap.base;
++      const uint64_t top = heap.top - heap.base;
++
++      /* Not touched by the GPU */
++      if (!bottom && top == heap.size)
++         continue;
++
++      const uint64_t last =
++         MAX2(bottom ? (bottom - 1) / chunk : 0,
++              top && top < heap.size ? (top - 1) / chunk : 0) * chunk;
++      const uint64_t used = last + (bottom > last ? bottom - last : 0) +
++         (top > last && top < last + chunk ? last + chunk - top : 0);
++
++      uint64_t most = p_atomic_read_relaxed(&v9_heap_used), before;
++      while (used > most &&
++             (before = p_atomic_cmpxchg(&v9_heap_used, most, used)) != most)
++         most = before;
++
++      if (used > p_atomic_read_relaxed(&logged)) {
++         pan_unpack(&batch->tiler.ctx_templ, TILER_CONTEXT, ctx);
++         p_atomic_set(&logged, used);
++         fprintf(stderr,
++                 "PanVK tiler heap: %" PRIu64 " of %u KB taken by a pass of %u "
++                 "vertices, %u layers, %ux%u, levels %#x%s\n",
++                 used / 1024, (uint32_t)(heap.size / 1024), batch->tiler.vertex_count,
++                 batch->fb.layer_count, ctx.fb_width, ctx.fb_height,
++                 ctx.hierarchy_mask, batch->early_vertex ? ", early" : "");
++      }
+    }
+ }
++#endif
+ 
+ static void
+ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
+@@ -440,6 +1056,10 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
+ 
+    vk_command_buffer_reset(&cmdbuf->vk);
+ 
++#if PAN_ARCH == 9
++   v9_note_heap_use(cmdbuf);
++#endif
++
+    list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
+       list_del(&batch->node);
+       util_dynarray_fini(&batch->jobs);
+@@ -462,6 +1082,10 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
+       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+ 
++#if PAN_ARCH == 9
++   v9_note_heap_use(cmdbuf);
++#endif
++
+    list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
+       list_del(&batch->node);
+       util_dynarray_fini(&batch->jobs);
+@@ -549,6 +1173,14 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
+    panvk_pool_init(&cmdbuf->varying_pool, device, &pool->varying_bo_pool, NULL,
+                    &var_pool_props);
+ 
++   if (panvk_queue_family_kind(PAN_ARCH, vk_pool->queue_family_index) ==
++       PANVK_QUEUE_FAMILY_COMPUTE) {
++      cmdbuf->tiler_heap = device->compute_tiler_heap;
++   } else {
++      cmdbuf->tiler_heap = device->tiler_heap;
++      cmdbuf->early_heap_count = device->early_heaps.count;
++   }
++
+    list_inithead(&cmdbuf->batches);
+    *cmdbuf_out = &cmdbuf->vk;
+    return VK_SUCCESS;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
+index 1733ff6f3c3..a96cd14d2c0 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
+@@ -118,6 +118,8 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+    panvk_per_arch(cmd_close_batch)(cmdbuf);
+    struct panvk_batch *batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+ 
++   batch->ordered = true;
++
+    const struct panvk_shader_desc_info *cs_desc_info =
+       &cmdbuf->state.compute.shader->desc_info;
+    struct panvk_descriptor_state *desc_state =
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 0ccb08289f5..f62ad16e6b2 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -2151,6 +2151,11 @@ v9_prepare_vp(struct panvk_cmd_buffer *cmdbuf, struct v9_draw_state *st)
+ DEBUG_GET_ONCE_BOOL_OPTION(pan_kill_over_untouched, "PAN_KILL_OVER_UNTOUCHED",
+                            true)
+ 
++/* T30: PAN_KILL_IN_RASTER_ORDER=0 for the rule before: no draw of a pipeline
++ * with raster-order color access kills. */
++DEBUG_GET_ONCE_BOOL_OPTION(pan_kill_in_raster_order, "PAN_KILL_IN_RASTER_ORDER",
++                           true)
++
+ /* The color targets this draw overwrites: a shader output with the target's
+  * color writes off leaves what is there. */
+ static uint8_t
+@@ -2253,6 +2258,13 @@ v9_emit_dcd(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_data *draw,
+       if (fs) {
+          bool roa_color =
+             dyns->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT;
++         /* Raster order concerns what a fragment reads of the fragments below
++          * it. A draw that reads no color target and overwrites everything
++          * below hides those fragments from every later reader too, whether
++          * they ran or not. */
++         const bool roa_blocks_kill =
++            roa_color &&
++            (rt_read || !debug_get_option_pan_kill_in_raster_order());
+          bool roa_zs = dyns->rasterization_order_access &
+                        (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+          enum pan_earlyzs_zs_tilebuf_read zs_read =
+@@ -2270,7 +2282,7 @@ v9_emit_dcd(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_data *draw,
+          cfg.flags_0.allow_forward_pixel_to_kill =
+             fs->info.fs.can_fpk && !(rt_below & ~rt_over) &&
+             !(rt_read & rt_written) && !alpha_to_coverage &&
+-            !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color &&
++            !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_blocks_kill &&
+             (!dyns->cb.logic_op_enable ||
+              !debug_get_option_pan_kill_over_untouched());
+          cfg.flags_0.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
+@@ -2428,8 +2440,16 @@ v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+       cfg.address = draw->tiler_ctx->valhall.desc;
+    }
+ 
++   uint64_t vertex_count =
++      draw->info.indirect.buffer_dev_addr != 0
++         ? UINT32_MAX
++         : (uint64_t)draw->info.vertex.count * draw->info.instance.count;
++   batch->tiler.vertex_count =
++      MIN2(batch->tiler.vertex_count + vertex_count, UINT32_MAX);
++
+    memcpy(pan_section_ptr(job.cpu, MALLOC_VERTEX_JOB, SCISSOR), &st->scissor,
+           pan_size(SCISSOR));
++   panvk_per_arch(cmd_note_draw_box)(cmdbuf, &st->scissor);
+ 
+    pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, PRIMITIVE_SIZE, cfg) {
+       if (writes_point_size) {
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
+index 0feb044bb7d..769bca7683a 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
+@@ -38,6 +38,8 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
+    assert(shader);
+    assert(batch && "Need current batch to be present!");
+ 
++   batch->ordered = true;
++
+    struct pan_ptr push_uniforms = panvk_cmd_alloc_dev_mem(
+       cmdbuf, desc, BIFROST_PRECOMPILED_KERNEL_SYSVALS_SIZE + data_size, 16);
+ 
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+index 861debf5270..fcbbb0de868 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+@@ -48,6 +48,8 @@ panvk_emit_write_job(struct panvk_cmd_buffer *cmd, struct panvk_batch *batch,
+    struct pan_ptr job =
+       pan_pool_alloc_desc(&cmd->desc_pool.base, WRITE_VALUE_JOB);
+ 
++   batch->ordered = true;
++
+    pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
+       payload.type = type;
+       payload.address = addr;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index 464c150b1f8..428e9737ca3 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -32,6 +32,7 @@
+ #include "drm-uapi/panfrost_drm.h"
+ #include "util/os_misc.h"
+ #include "util/os_time.h"
++#include "util/u_debug.h"
+ 
+ #include <unistd.h>
+ 
+@@ -47,12 +48,34 @@ panvk_trace_now(void)
+    return !gate || !access(gate, F_OK);
+ }
+ 
++#if PAN_ARCH == 9
++/* The hardware allocates the vertex packets of a MALLOC_VERTEX_JOB and writes
++ * their address and strides into the job's draw descriptor. A job that starts
++ * with those of its last run faults (DATA_INVALID_FAULT). */
++static void
++reset_malloc_vertex_job(void *job)
++{
++   pan_unpack((const struct mali_job_header_packed *)job, JOB_HEADER, header);
++   if (header.type != MALI_JOB_TYPE_MALLOC_VERTEX)
++      return;
++
++   struct mali_draw_packed *draw =
++      pan_section_ptr(job, MALLOC_VERTEX_JOB, DRAW);
++   struct mali_vertex_array_packed fresh;
++   pan_pack(&fresh, VERTEX_ARRAY, cfg)
++      cfg.packet = true;
++
++   /* "Vertex array" is at word 2 of the v9 Draw */
++   memcpy(&draw->opaque[2], fresh.opaque, sizeof(fresh.opaque));
++}
++#endif
++
+ static void
+ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                          struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_batch *batch, uint32_t *bos,
+                          unsigned nr_bos, uint32_t *in_fences,
+-                         unsigned nr_in_fences)
++                         unsigned nr_in_fences, bool early_vertex)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    struct panvk_physical_device *phys_dev =
+@@ -63,8 +86,12 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+ 
+    /* Reset the batch if it's already been issued */
+    if (batch->issued) {
+-      util_dynarray_foreach(&batch->jobs, void *, job)
++      util_dynarray_foreach(&batch->jobs, void *, job) {
+          memset((*job), 0, 4 * 4);
++#if PAN_ARCH == 9
++         reset_malloc_vertex_job(*job);
++#endif
++      }
+ 
+       /* Reset the tiler before re-issuing the batch */
+       if (batch->tiler.ctx_descs.cpu) {
+@@ -92,7 +119,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          .bo_handle_count = nr_bos,
+          .in_syncs = (uintptr_t)in_fences,
+          .in_sync_count = nr_in_fences,
+-         .out_sync = queue->sync,
++         .out_sync = early_vertex ? queue->early_vertex_sync : queue->sync,
+          .jc = batch->vtc_jc.first_job,
+       };
+ 
+@@ -137,7 +164,14 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          .requirements = PANFROST_JD_REQ_FS,
+       };
+ 
+-      if (batch->vtc_jc.first_job) {
++      /* An early vertex chain left queue->sync alone: what came before is
++       * waited for here. */
++      const uint32_t after_early[] = {queue->early_vertex_sync, queue->sync};
++
++      if (early_vertex) {
++         submit.in_syncs = (uintptr_t)after_early;
++         submit.in_sync_count = ARRAY_SIZE(after_early);
++      } else if (batch->vtc_jc.first_job) {
+          submit.in_syncs = (uintptr_t)(&queue->sync);
+          submit.in_sync_count = 1;
+       } else {
+@@ -188,6 +222,20 @@ panvk_queue_transfer_sync(struct panvk_gpu_queue *queue, uint32_t syncobj)
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    ASSERTED int ret;
+ 
++   /* One call where the fence can be copied from syncobj to syncobj: t30drm
++    * can (a sync file costs it an open and a close of /dev/null), panfrost
++    * itself cannot without timeline syncobjs. T30_SUBMIT_POLL=1: as before. */
++   static int files = -1;
++   if (files < 0)
++      files = debug_get_bool_option("T30_SUBMIT_POLL", false);
++   struct drm_syncobj_transfer copy = {
++      .src_handle = queue->sync,
++      .dst_handle = syncobj,
++   };
++   if (!files &&
++       !pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &copy))
++      return;
++
+    struct drm_syncobj_handle handle = {
+       .handle = queue->sync,
+       .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+@@ -205,6 +253,46 @@ panvk_queue_transfer_sync(struct panvk_gpu_queue *queue, uint32_t syncobj)
+    close(handle.fd);
+ }
+ 
++#define WAIT_JOB_STRIDE ALIGN_POT(pan_size(JOB_HEADER), pan_alignment(JOB_HEADER))
++
++/* A submission that waits for semaphores and holds no job: everything that comes
++ * later in the queue, and what the submission signals, still waits for them. */
++static void
++panvk_queue_submit_waits(struct panvk_gpu_queue *queue, uint32_t *in_fences,
++                         unsigned nr_in_fences)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   const uint32_t idx = queue->wait_jobs.next++ % PANVK_WAIT_JOB_COUNT;
++   const struct panvk_priv_mem mem = queue->wait_jobs.mem;
++   ASSERTED int ret;
++
++   /* The GPU writes to the header at the end of the job. */
++   ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->wait_jobs.syncs[idx], 1,
++                            INT64_MAX, 0, NULL);
++   assert(!ret);
++
++   panvk_priv_mem_write_desc(mem, idx * WAIT_JOB_STRIDE, JOB_HEADER, header) {
++      header.type = MALI_JOB_TYPE_NULL;
++      header.index = 1;
++   }
++   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
++
++   const uint32_t bo = pan_kmod_bo_handle(panvk_priv_mem_bo(mem)->bo);
++   struct drm_panfrost_submit submit = {
++      .bo_handles = (uintptr_t)&bo,
++      .bo_handle_count = 1,
++      .in_syncs = (uintptr_t)in_fences,
++      .in_sync_count = nr_in_fences,
++      .out_sync = queue->sync,
++      .jc = panvk_priv_mem_dev_addr(mem) + idx * WAIT_JOB_STRIDE,
++   };
++
++   ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
++   assert(!ret);
++
++   panvk_queue_transfer_sync(queue, queue->wait_jobs.syncs[idx]);
++}
++
+ static void
+ panvk_add_wait_event_syncobjs(struct panvk_batch *batch, uint32_t *in_fences,
+                               unsigned *nr_in_fences)
+@@ -277,6 +365,12 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+       semaphores[i + 1] = syncobj->syncobj;
+    }
+ 
++   /* The semaphores hold back everything that comes later in the queue, not
++    * only this submission. No chain has waited for them yet, and none of job
++    * slot 1. */
++   bool waits_left = submit->wait_count > 0;
++   bool vertex_waits_left = waits_left;
++
+    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
+       struct panvk_cmd_buffer *cmdbuf =
+          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+@@ -311,7 +405,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+             bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.dst);
+ 
+          if (batch->vtc_jc.first_tiler)
+-            bos[bo_idx++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
++            bos[bo_idx++] = pan_kmod_bo_handle(
++               batch->early_vertex ? dev->early_heaps.bos[batch->early_heap]->bo
++                                   : cmdbuf->tiler_heap->bo);
+ 
+          bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
+          assert(bo_idx == nr_bos);
+@@ -333,13 +429,44 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+          memcpy(in_fences, semaphores, nr_semaphores * sizeof(*in_fences));
+          nr_in_fences += nr_semaphores;
+ 
++         bool early_vertex = batch->early_vertex;
++         if (batch->vtc_jc.first_job) {
++            early_vertex &= !queue->vertex_after_fragment;
++            queue->vertex_after_fragment = false;
++            vertex_waits_left = false;
++         }
++         if (batch->vtc_jc.first_job || batch->frag_jc.first_job)
++            waits_left = false;
++
++         /* This relies on the kernel: job slot 1 starts its chains in the order
++          * of submission, also when a later one is ready first. An early chain
++          * has no fence for the dispatches, copies, event waits and semaphore
++          * waits before it in the slot. */
++         if (early_vertex)
++            in_fences[0] = queue->early_heap_syncs[batch->early_heap];
++
+          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
+ 
+          panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
+-                                  nr_in_fences);
++                                  nr_in_fences, early_vertex);
++
++         /* Also when a barrier made it wait: it reads this heap. */
++         if (batch->early_vertex)
++            panvk_queue_transfer_sync(
++               queue, queue->early_heap_syncs[batch->early_heap]);
+ 
+          panvk_signal_event_syncobjs(queue, batch);
+       }
++
++      queue->vertex_after_fragment |= cmdbuf->state.vertex_after_fragment;
++   }
++
++   if (waits_left) {
++      /* In job slot 1, and after everything */
++      panvk_queue_submit_waits(queue, semaphores, nr_semaphores);
++      queue->vertex_after_fragment = false;
++   } else if (vertex_waits_left) {
++      queue->vertex_after_fragment = true;
+    }
+ 
+    /* Transfer the out fence to signal semaphores */
+@@ -354,6 +481,22 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+    return VK_SUCCESS;
+ }
+ 
++static void
++destroy_syncs(struct panvk_device *dev, struct panvk_gpu_queue *queue)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(queue->early_heap_syncs); i++) {
++      if (queue->early_heap_syncs[i])
++         pan_kmod_sync_destroy(dev->kmod.dev, queue->early_heap_syncs[i]);
++   }
++   for (unsigned i = 0; i < ARRAY_SIZE(queue->wait_jobs.syncs); i++) {
++      if (queue->wait_jobs.syncs[i])
++         pan_kmod_sync_destroy(dev->kmod.dev, queue->wait_jobs.syncs[i]);
++   }
++   if (queue->early_vertex_sync)
++      pan_kmod_sync_destroy(dev->kmod.dev, queue->early_vertex_sync);
++   pan_kmod_sync_destroy(dev->kmod.dev, queue->sync);
++}
++
+ VkResult
+ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+                                  const VkDeviceQueueCreateInfo *create_info,
+@@ -387,10 +530,37 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+       goto err_finish_queue;
+    }
+ 
++   ret = pan_kmod_sync_create(device->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED,
++                              &queue->early_vertex_sync);
++   for (unsigned i = 0; !ret && i < ARRAY_SIZE(queue->early_heap_syncs); i++)
++      ret = pan_kmod_sync_create(device->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED,
++                                 &queue->early_heap_syncs[i]);
++   for (unsigned i = 0; !ret && i < ARRAY_SIZE(queue->wait_jobs.syncs); i++)
++      ret = pan_kmod_sync_create(device->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED,
++                                 &queue->wait_jobs.syncs[i]);
++   if (ret) {
++      result = panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto err_destroy_syncs;
++   }
++
++   const struct panvk_pool_alloc_info wait_jobs_info = {
++      .size = PANVK_WAIT_JOB_COUNT * WAIT_JOB_STRIDE,
++      .alignment = pan_alignment(JOB_HEADER),
++   };
++   queue->wait_jobs.mem =
++      panvk_pool_alloc_mem(&device->mempools.rw, wait_jobs_info);
++   if (!panvk_priv_mem_check_alloc(queue->wait_jobs.mem)) {
++      result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      goto err_destroy_syncs;
++   }
++
+    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
+    *out_queue = &queue->vk;
+    return VK_SUCCESS;
+ 
++err_destroy_syncs:
++   destroy_syncs(device, queue);
++
+ err_finish_queue:
+    vk_queue_finish(&queue->vk);
+ 
+@@ -405,7 +575,8 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
+    struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
+ 
+    vk_queue_finish(&queue->vk);
+-   pan_kmod_sync_destroy(dev->kmod.dev, queue->sync);
++   panvk_pool_free_mem(&queue->wait_jobs.mem);
++   destroy_syncs(dev, queue);
+    vk_free(&dev->vk.alloc, queue);
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index ce431c62fe5..9e15db8f14f 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -69,6 +69,8 @@ struct panvk_va_heap {
+    uint64_t end;
+ };
+ 
++#define PANVK_MAX_EARLY_HEAPS 4
++
+ struct panvk_device {
+    struct vk_device vk;
+ 
+@@ -84,6 +86,23 @@ struct panvk_device {
+    } kmod;
+ 
+    struct panvk_priv_bo *tiler_heap;
++
++   /* Job manager, v9: the heap of the compute family, whose copies into
++    * compressed images are drawn. Its queue and that of the GPU family do not
++    * wait for each other. NULL without a queue of that family. */
++   struct panvk_priv_bo *compute_tiler_heap;
++
++   /* Job manager, v9: small heaps for passes whose vertex work may run while
++    * an earlier pass still reads its polygon lists from another heap. */
++   struct {
++      struct panvk_priv_bo *bos[PANVK_MAX_EARLY_HEAPS];
++      uint32_t count;
++
++      /* How many of them are taken in turn: one, until a command buffer holds
++       * two such passes. A heap keeps the memory it has once used. */
++      uint32_t used;
++      uint32_t next;
++   } early_heaps;
+    struct panvk_priv_bo *sample_positions;
+ 
+    struct {
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+index 365e209a23d..f1178af3016 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+@@ -38,12 +38,15 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
+ 
+    uint64_t *push_consts = cmdbuf->state.push_constants.data;
+    uint64_t *faus = push_uniforms->cpu;
++
++   /* The descriptor memory is write-combined: never read it. */
++   uint64_t staged[DIV_ROUND_UP(PAN_MAX_PUSH, 2)] = {0};
++   assert(shader->fau.total_count <= ARRAY_SIZE(staged));
+    const struct pan_fau_layout *fau = &shader->info.fau;
+    uint32_t w;
+ 
+    for (uint32_t r = 0; r < repeat_count; r++) {
+       /* Each repeat owns its own contiguous block of total_count slots. */
+-      uint64_t *repeat_faus = faus + r * shader->fau.total_count;
+       uint32_t fau_idx = 0;
+ 
+       common_inner.push_uniforms =
+@@ -54,13 +57,13 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
+        * these loops. */
+       BITSET_FOREACH_SET(w, shader->fau.used_sysvals, MAX_SYSVAL_FAUS) {
+          if (w >= SYSVALS_COMMON_START && w < SYSVALS_COMMON_END)
+-            repeat_faus[fau_idx++] = common[w - SYSVALS_COMMON_START];
++            staged[fau_idx++] = common[w - SYSVALS_COMMON_START];
+          else
+-            repeat_faus[fau_idx++] = sysvals[w];
++            staged[fau_idx++] = sysvals[w];
+       }
+ 
+       BITSET_FOREACH_SET(w, shader->fau.used_push_consts, MAX_PUSH_CONST_FAUS)
+-         repeat_faus[fau_idx++] = push_consts[w];
++         staged[fau_idx++] = push_consts[w];
+       assert(fau_idx <= shader->fau.total_count);
+ 
+       pan_fau_foreach_imm(fau, i) {
+@@ -68,10 +71,13 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
+          unsigned idx = i / 2;
+          assert(fau_idx <= idx && idx < shader->fau.total_count);
+ 
+-         repeat_faus[idx] =
+-            (repeat_faus[idx] & ((uint64_t)UINT32_MAX << (32 * !hi))) |
++         staged[idx] =
++            (staged[idx] & ((uint64_t)UINT32_MAX << (32 * !hi))) |
+             ((uint64_t)fau->words[i].constant << (32 * hi));
+       }
++
++      memcpy(faus + r * shader->fau.total_count, staged,
++             shader->fau.total_count * sizeof(uint64_t));
+    }
+ 
+    return VK_SUCCESS;
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index e62b760d2be..daa2a4e13dc 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -601,6 +601,47 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       goto err_free_priv_bos;
+ #endif
+ 
++#if PAN_ARCH == 9
++   /* As large as the ordinary heap: a pass that does not fit fails, and the
++    * device is lost. This is only address space, the memory comes 2 MiB at a
++    * time when the GPU touches it: small copies take the first 2 MiB. */
++   for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
++      if (panvk_queue_family_kind(
++             PAN_ARCH, pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex) !=
++             PANVK_QUEUE_FAMILY_COMPUTE ||
++          device->compute_tiler_heap)
++         continue;
++
++      result = panvk_priv_bo_create(
++         device, pan_kmod_bo_size(device->tiler_heap->bo),
++         PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
++         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "Compute Tiler Heap",
++         &device->compute_tiler_heap);
++      if (result != VK_SUCCESS)
++         goto err_free_priv_bos;
++   }
++
++   const uint32_t early_heaps =
++      CLAMP(debug_get_num_option("PAN_EARLY_VERTEX_HEAPS", 3), 0,
++            PANVK_MAX_EARLY_HEAPS);
++   /* As large as the ordinary heap: only address space, the memory comes 2 MiB
++    * at a time when the GPU touches it. Smaller ones are for tests. */
++   const uint32_t early_heap_mb =
++      CLAMP(debug_get_num_option("PAN_EARLY_VERTEX_HEAP_MB", 128), 2, 128);
++   for (uint32_t i = 0; i < early_heaps; i++) {
++      result = panvk_priv_bo_create(
++         device, early_heap_mb * 1024 * 1024,
++         PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
++         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "Early Tiler Heap",
++         &device->early_heaps.bos[i]);
++      /* They only save time: go on with those there are. */
++      if (result != VK_SUCCESS)
++         break;
++      device->early_heaps.count = i + 1;
++   }
++   device->early_heaps.used = MIN2(device->early_heaps.count, 1);
++#endif
++
+    result = panvk_priv_bo_create(
+       device, pan_sample_positions_buffer_size(),
+       panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
+@@ -717,6 +758,9 @@ err_free_priv_bos:
+    simple_mtx_destroy(&device->poly_heap.init_lock);
+ #endif
+    panvk_priv_bo_unref(device->tiler_heap);
++   panvk_priv_bo_unref(device->compute_tiler_heap);
++   for (uint32_t i = 0; i < PANVK_MAX_EARLY_HEAPS; i++)
++      panvk_priv_bo_unref(device->early_heaps.bos[i]);
+    panvk_device_cleanup_mempools(device);
+    vk_free(&device->vk.alloc, device->dump_region_size);
+    pan_kmod_vm_destroy(device->kmod.vm);
+@@ -765,6 +809,9 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
+    simple_mtx_destroy(&device->poly_heap.init_lock);
+ #endif
+    panvk_priv_bo_unref(device->tiler_heap);
++   panvk_priv_bo_unref(device->compute_tiler_heap);
++   for (uint32_t i = 0; i < PANVK_MAX_EARLY_HEAPS; i++)
++      panvk_priv_bo_unref(device->early_heaps.bos[i]);
+    panvk_priv_bo_unref(device->sample_positions);
+    panvk_device_cleanup_mempools(device);
+    vk_free(&device->vk.alloc, device->dump_region_size);
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index cc125b9bc55..470f3c4dead 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1565,6 +1565,33 @@ panvk_nir_lower_compute_vs(nir_shader *nir)
+             nir_metadata_control_flow, NULL);
+ }
+ 
++#if PAN_ARCH >= 9
++/* Number of varying descriptors a fragment shader needs: none if every input
++ * can be loaded with LD_VAR_BUF[_IMM], as pan_nir_lower_fs_inputs() decides
++ * it, else one per input. Input locations must have been assigned. */
++static uint32_t
++panvk_fs_varying_attr_descs(nir_shader *nir,
++                            const struct pan_varying_layout *layout)
++{
++   if (!layout)
++      return nir->num_inputs;
++
++   nir_foreach_shader_in_variable(var, nir) {
++      const unsigned slots = glsl_count_attribute_slots(var->type, false);
++
++      for (unsigned i = 0; i < slots; i++) {
++         const struct pan_varying_slot *slot =
++            pan_varying_layout_find_slot(layout, var->data.location + i);
++
++         if (!slot || slot->offset >= pan_ld_var_buf_off_size(PAN_ARCH))
++            return nir->num_inputs;
++      }
++   }
++
++   return 0;
++}
++#endif
++
+ static VkResult
+ panvk_compile_shader(struct panvk_device *dev,
+                      struct vk_shader_compile_info *info,
+@@ -1841,6 +1868,16 @@ panvk_compile_shader(struct panvk_device *dev,
+       /* VS (if known) decides the memory layout */
+       inputs.varying_layout = vs_varying_layout;
+ 
++#if PAN_ARCH >= 9
++      /* The varying descriptors come first in the driver set, the dummy
++       * sampler and the dynamic buffers after them: descriptor lowering
++       * needs their number, so it cannot wait until the compiler has chosen
++       * between LD_VAR_BUF[_IMM] and LD_VAR[_IMM]. */
++      const uint32_t varying_attr_descs =
++         panvk_fs_varying_attr_descs(nir, vs_varying_layout);
++      shader->desc_info.fs_varying_attr_desc_count = varying_attr_descs;
++#endif
++
+       panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+                       info->robustness, state, &shader->desc_info);
+ 
+@@ -1871,8 +1908,12 @@ panvk_compile_shader(struct panvk_device *dev,
+        * TODO: We could only emit descriptors that overflow the offset,
+        *       saving a bit of space.
+        */
+-      shader->desc_info.fs_varying_attr_desc_count =
+-         variant->info.bifrost.uses_ld_var ? nir->num_inputs : 0;
++      if (variant->info.bifrost.uses_ld_var &&
++          varying_attr_descs < nir->num_inputs)
++         mesa_loge("fragment shader uses LD_VAR with %u inputs but %u varying "
++                   "descriptors", nir->num_inputs, varying_attr_descs);
++      assert(shader->desc_info.fs_varying_attr_desc_count ==
++             varying_attr_descs);
+       #endif
+ 
+       break;
+diff --git a/src/t30drm/T30MaliABI.h b/src/t30drm/T30MaliABI.h
+index d0afd8f593f..08e91afbb99 100644
+--- a/src/t30drm/T30MaliABI.h
++++ b/src/t30drm/T30MaliABI.h
+@@ -36,6 +36,7 @@ enum {
+     T30MaliMethodBoSync = 10,
+     T30MaliMethodCount = 11,
+     T30MaliFeatureImport = 1,
++    T30MaliFeaturePassFailed = 2,       /* Submit knows T30MaliSubmitPassFailed */
+     T30MaliSyncClean = 1,
+     T30MaliSyncCleanInvalidate = 2,
+     T30MaliMaxSyncRanges = 128,         /* the whole call stays inline (4 KiB) */
+@@ -43,7 +44,9 @@ enum {
+     T30MaliMaxWaitFences = 8,
+     T30MaliBoNoExec = 1,                /* PANFROST_BO_NOEXEC */
+     T30MaliBoHeap = 2,                  /* PANFROST_BO_HEAP; memory comes in 2 MiB chunks when the GPU touches it; no CPU mapping */
+-    T30MaliSubmitFragment = 1           /* PANFROST_JD_REQ_FS */
++    T30MaliSubmitFragment = 1,          /* PANFROST_JD_REQ_FS */
++    T30MaliSubmitPassFailed = 2         /* a listed wait whose chain has failed by this call counts as done; without it, or when it
++                                         * fails later, the new chain fails too */
+ };
+ struct T30MaliAbiParams {
+     uint32_t abi_version;
+diff --git a/src/t30drm/T30PageSize.h b/src/t30drm/T30PageSize.h
+new file mode 100644
+index 00000000000..3ae4a19aa16
+--- /dev/null
++++ b/src/t30drm/T30PageSize.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++// T30PageSize.h   included ONCE in each of our two libraries (T30MaliMetalPlugin.mm; a copy is in Mesa's t30drm.c): the page size without asking the kernel.
++// libc's getpagesize() and sysconf(_SC_PAGESIZE) read hw.pagesize, which Safari's graphics process may not (sandbox): they answer -1 there, every
++// check of a shared surface failed and pages stayed empty. vm_page_size needs no permission. Hidden symbols: the linker takes them for all
++// objects of this library before the system's; other libraries see nothing of it.
++#pragma once
++#include <dlfcn.h>
++#include <mach/vm_page_size.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++__attribute__((visibility("hidden"), used)) int getpagesize(void) { return (int)vm_page_size; }
++__attribute__((visibility("hidden"), used)) long sysconf(int name)
++{
++   if (name == _SC_PAGESIZE) return (long)vm_page_size;
++   if (name == _SC_PHYS_PAGES) { uint64_t bytes = 0; size_t size = sizeof(bytes); if (!sysctlbyname("hw.memsize", &bytes, &size, NULL, 0)) return (long)(bytes / vm_page_size); }
++   static long (*system_sysconf)(int);
++   if (!system_sysconf) *(void **)&system_sysconf = dlsym(RTLD_NEXT, "sysconf");
++   return system_sysconf ? system_sysconf(name) : -1;
++}
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/t30drm/t30drm.c b/src/t30drm/t30drm.c
+index 819dc29dab6..52a738317ca 100644
+--- a/src/t30drm/t30drm.c
++++ b/src/t30drm/t30drm.c
+@@ -4,6 +4,7 @@
+  * methods (its ABI follows panfrost's uAPI). DRM syncobjs, which XNU does not have, are kept here per device fd: a syncobj is
+  * unsubmitted, signaled, or waiting on up to T30DRM_SYNC_FENCES T30Mali fences (all of them: a transfer onto a timeline point
+  * adds to the list, as a dma_fence_chain does). Sync files are descriptors of /dev/null that carry a copy of that state. */
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
+@@ -24,6 +25,7 @@
+ #include "drm-uapi/panfrost_drm.h"
+ #include "T30MaliABI.h"
+ #include "t30drm.h"
++#include "T30PageSize.h"
+ 
+ #define T30DRM_MAX_FDS 4096
+ #define T30DRM_MMAP_SHIFT 12          /* MMAP_BO offset = handle << 12 */
+@@ -150,6 +152,57 @@ static io_service_t find_service(void)
+    return IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("T30Mali"));
+ }
+ 
++/* A sandboxed program may be refused T30Mali by its class and still be allowed the GPU's accelerator, as every Metal driver's
++ * connection is (Safari's graphics process): T30Mali's AGXAccelerator hands out the same connection. */
++static kern_return_t connect_driver(io_connect_t *conn)
++{
++   static const char *const names[] = { "T30Mali", "AGXAccelerator" };
++   static unsigned first;                 /* the one that opened last time */
++   kern_return_t kr = KERN_FAILURE;
++   for (unsigned i = __atomic_load_n(&first, __ATOMIC_RELAXED); i < 2; i++) {
++      io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(names[i]));
++      if (!svc) continue;
++      kr = IOServiceOpen(svc, mach_task_self(), 0, conn);
++      IOObjectRelease(svc);
++      if (kr == KERN_SUCCESS) { __atomic_store_n(&first, i, __ATOMIC_RELAXED); return kr; }
++   }
++   return kr;
++}
++
++/* A copy of FD, never 0..2, closed on exec. A sandbox may refuse F_DUPFD_CLOEXEC and still allow dup() and F_SETFD. */
++static int dup_number(int fd)
++{
++   int low[3], n = 0, d = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++   if (d >= 0 || errno == EBADF || errno == EMFILE) return d;
++   while ((d = dup(fd)) >= 0 && d < 3 && n < 3) low[n++] = d;
++   int e = errno;
++   while (n) close(low[--n]);
++   if (d >= 0) (void)fcntl(d, F_SETFD, FD_CLOEXEC);
++   errno = e;
++   return d;
++}
++
++/* Only the number counts, nobody reads or writes it: copies of one descriptor. Of /dev/null, or, where a sandbox refuses that (and
++ * pipes), of this library's own file, which it has just been loaded from. */
++static int number_source = -1;
++static pthread_once_t number_once = PTHREAD_ONCE_INIT;
++
++static void number_open(void)
++{
++   Dl_info me;
++   number_source = open("/dev/null", O_RDWR | O_CLOEXEC);
++   if (number_source < 0 && dladdr((void *)number_open, &me) && me.dli_fname) number_source = open(me.dli_fname, O_RDONLY | O_CLOEXEC);
++   if (number_source < 0) number_source = dup_number(STDERR_FILENO);
++}
++
++static int number_fd(void)
++{
++   pthread_once(&number_once, number_open);
++   int fd = dup_number(number_source);
++   if (fd < 0 && errno == EBADF) fd = open("/dev/null", O_RDWR | O_CLOEXEC);      /* somebody closed what was not theirs */
++   return fd;
++}
++
+ int t30drm_open(const char *path, int flags)
+ {
+    (void)flags;
+@@ -158,15 +211,15 @@ int t30drm_open(const char *path, int flags)
+    if (!svc) return fail(ENODEV);
+    struct t30_dev *d = calloc(1, sizeof(*d));
+    if (!d) { IOObjectRelease(svc); return fail(ENOMEM); }
+-   kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &d->conn);
+    IOObjectRelease(svc);
++   kern_return_t kr = connect_driver(&d->conn);
+    if (kr != KERN_SUCCESS) { free(d); return ioerr(kr); }
+    kr = call(d, T30MaliMethodGetParams, NULL, 0, &d->params, sizeof(d->params));
+    if (kr != KERN_SUCCESS || d->params.abi_version != T30MaliAbiVersion) {
+       IOServiceClose(d->conn); free(d);
+       return kr != KERN_SUCCESS ? ioerr(kr) : fail(EPROTO);
+    }
+-   int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
++   int fd = number_fd();
+    if (fd < 0 || fd >= T30DRM_MAX_FDS) {
+       if (fd >= 0) close(fd);
+       IOServiceClose(d->conn); free(d);
+@@ -672,6 +725,14 @@ static int sync_wait(struct t30_dev *d, struct drm_syncobj_wait *a)
+    }
+ }
+ 
++/* T30_SUBMIT_POLL=1: ask the kernel for a fence's state before each submission and copy, as up to metal62. */
++static bool polls(void)
++{
++   static int on = -1;
++   if (on < 0) { const char *e = getenv("T30_SUBMIT_POLL"); on = e && *e && *e != '0'; }
++   return on;
++}
++
+ static int sync_transfer(struct t30_dev *d, const struct drm_syncobj_transfer *a)
+ {
+    /* Binary syncobjs, plus what vk_drm_syncobj_transfer_payloads does with a temporary one: transfers onto points 1..n gather
+@@ -679,7 +740,7 @@ static int sync_transfer(struct t30_dev *d, const struct drm_syncobj_transfer *a
+    pthread_mutex_lock(&lock);
+    struct t30_sync *src = sync_get(d, a->src_handle), *dst = sync_get(d, a->dst_handle);
+    if (!src || !dst) { pthread_mutex_unlock(&lock); return fail(ENOENT); }
+-   sync_poll(d, src);
++   if (a->dst_point || polls()) sync_poll(d, src);      /* a plain copy need not know: whoever waits on it asks */
+    if (src->s.state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); return fail(EINVAL); }
+    if (a->dst_point) state_merge(d, &dst->s, &src->s);
+    else dst->s = src->s;
+@@ -691,7 +752,7 @@ static int sync_transfer(struct t30_dev *d, const struct drm_syncobj_transfer *a
+ static int sync_to_fd(struct t30_dev *d, struct drm_syncobj_handle *a)
+ {
+    if (!(a->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE)) return fail(ENOSYS);   /* opaque fds: not yet */
+-   int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
++   int fd = number_fd();
+    if (fd < 0) return -1;
+    if (fd >= T30DRM_MAX_FDS) { close(fd); return fail(EMFILE); }
+    pthread_mutex_lock(&lock);
+@@ -730,17 +791,26 @@ static int submit(struct t30_dev *d, const struct drm_panfrost_submit *a)
+    struct T30MaliAbiSubmit *s = calloc(1, size);
+    if (!s) return fail(ENOMEM);
+    s->jc = a->jc;
+-   s->requirements = (a->requirements & PANFROST_JD_REQ_FS) ? T30MaliSubmitFragment : 0;
++   /* A chain that failed counts as signaled (fence_wait). Where the kernel sees to that itself, asking for each fence first is a
++    * call for nothing: the answer is nearly always "still running". */
++   bool ask = !(d->params.features & T30MaliFeaturePassFailed) || polls();
++   s->requirements = ((a->requirements & PANFROST_JD_REQ_FS) ? T30MaliSubmitFragment : 0) | (ask ? 0 : T30MaliSubmitPassFailed);
+    s->bo_count = a->bo_handle_count;
+    uint64_t *handles = (uint64_t *)(s + 1);
+    for (uint32_t i = 0; i < a->bo_handle_count; i++) handles[i] = bos[i];
+ 
+    /* the waits: fences still pending; more than the kernel takes are waited for here */
+    pthread_mutex_lock(&lock);
++   uint32_t listed = 0;
++   for (uint32_t i = 0; i < a->in_sync_count; i++) {
++      struct t30_sync *y = sync_get(d, in_syncs[i]);
++      if (y && y->s.state == SYNC_FENCE) listed += y->s.n;
++   }
++   if (listed > T30MaliMaxWaitFences) ask = true;       /* those that are done must not take the places */
+    for (uint32_t i = 0; i < a->in_sync_count; i++) {
+       struct t30_sync *y = sync_get(d, in_syncs[i]);
+       if (!y || y->s.state == SYNC_UNSUBMITTED) { pthread_mutex_unlock(&lock); free(s); return fail(EINVAL); }
+-      sync_poll(d, y);
++      if (ask) sync_poll(d, y);
+       struct t30_state st = y->s;
+       for (unsigned k = 0; st.state == SYNC_FENCE && k < st.n; k++) {
+          if (s->wait_count < T30MaliMaxWaitFences) { s->wait_fences[s->wait_count++] = st.fence[k]; continue; }
+@@ -768,7 +838,7 @@ static int submit(struct t30_dev *d, const struct drm_panfrost_submit *a)
+    if (dbg) {
+       char list[512]; size_t o = 0; list[0] = 0;
+       for (uint32_t i = 0; i < a->bo_handle_count && o < sizeof(list) - 16; i++) o += snprintf(list + o, sizeof(list) - o, " %#x", bos[i]);
+-      DBG("submit jc %#llx%s, %u waits, bos%s: kr %#x fence %llu\n", (unsigned long long)a->jc, s->requirements ? " (fragment)" : "",
++      DBG("submit jc %#llx%s, %u waits, bos%s: kr %#x fence %llu\n", (unsigned long long)a->jc, s->requirements & T30MaliSubmitFragment ? " (fragment)" : "",
+           s->wait_count, list, kr, kr == KERN_SUCCESS ? (unsigned long long)r.fence : 0ull);
+    }
+    free(s);
+diff --git a/src/util/os_file.c b/src/util/os_file.c
+index 0495a7b7656..e5d194454c6 100644
+--- a/src/util/os_file.c
++++ b/src/util/os_file.c
+@@ -65,6 +65,16 @@ os_dupfd_cloexec(int fd)
+    if (newfd >= 0)
+       return newfd;
+ 
++#ifdef __APPLE__
++   /* An XNU sandbox may refuse F_DUPFD* and F_GETFD, yet allow dup() and F_SETFD. */
++   if (errno == EPERM || errno == EACCES) {
++      newfd = dup(fd);
++      if (newfd >= 0)
++         (void)fcntl(newfd, F_SETFD, FD_CLOEXEC);
++      return newfd;
++   }
++#endif
++
+    if (errno != EINVAL)
+       return -1;
+ 
+diff --git a/src/util/ralloc.c b/src/util/ralloc.c
+index 0b7f8f01ff2..ac3a468f3c3 100644
+--- a/src/util/ralloc.c
++++ b/src/util/ralloc.c
+@@ -1170,6 +1170,25 @@ linear_zalloc_child(linear_ctx *ctx, unsigned size)
+    return ptr;
+ }
+ 
++void
++linear_reset_context(linear_ctx *ctx)
++{
++   assert(ctx->magic == LMAGIC_CONTEXT);
++
++   /* The extra nodes; the first buffer is part of the context itself. */
++   ralloc_header *info = get_header(ctx);
++   while (info->child != NULL)
++      ralloc_free(PTR_FROM_HEADER(info->child));
++
++   ctx->offset = 0;
++   ctx->size = ctx->min_buffer_size;
++   ctx->latest = (char *)&ctx[1] + get_node_canary_size();
++#ifndef NDEBUG
++   linear_node_canary *canary = get_node_canary(ctx->latest);
++   canary->offset = 0;
++#endif
++}
++
+ void
+ linear_free_context(linear_ctx *ctx)
+ {
+diff --git a/src/util/ralloc.h b/src/util/ralloc.h
+index b332d2a32a1..fd3ac4e7ec5 100644
+--- a/src/util/ralloc.h
++++ b/src/util/ralloc.h
+@@ -636,6 +636,12 @@ void *linear_zalloc_child(linear_ctx *ctx, unsigned size) MALLOCLIKE;
+  */
+ void linear_free_context(linear_ctx *ctx);
+ 
++/**
++ * Free everything allocated from a linear context but keep the context and
++ * its first buffer for new allocations.
++ */
++void linear_reset_context(linear_ctx *ctx);
++
+ /**
+  * Same as ralloc_steal, but steals the entire linear context.
+  */
+diff --git a/src/util/u_debug.h b/src/util/u_debug.h
+index b0e6a662c8b..a47eca6b13f 100644
+--- a/src/util/u_debug.h
++++ b/src/util/u_debug.h
+@@ -421,6 +421,11 @@ __normal_user(void)
+ #if defined(_WIN32)
+    return true;
+ #else
++#ifdef __APPLE__
++   /* An XNU sandbox may refuse getegid() (Safari's graphics process: it answers -1 there), yet allow issetugid(). */
++   if (getegid() == (gid_t)-1)
++      return geteuid() == getuid() && !issetugid();
++#endif
+    return geteuid() == getuid() && getegid() == getgid();
+ #endif
+ }
+diff --git a/src/vulkan/util/vk_cmd_queue_gen.py b/src/vulkan/util/vk_cmd_queue_gen.py
+index 5cb5e8974fc..bb73e8b5dc8 100644
+--- a/src/vulkan/util/vk_cmd_queue_gen.py
++++ b/src/vulkan/util/vk_cmd_queue_gen.py
+@@ -168,6 +168,7 @@ struct vk_cmd_queue_entry {
+ 
+ % endfor
+ 
++void vk_cmd_queue_unref_objects(struct vk_cmd_queue *queue);
+ void vk_free_queue(struct vk_cmd_queue *queue);
+ 
+ static inline void
+@@ -186,8 +187,15 @@ vk_cmd_queue_init(struct vk_cmd_queue *queue)
+ static inline void
+ vk_cmd_queue_reset(struct vk_cmd_queue *queue)
+ {
+-   vk_free_queue(queue);
+-   vk_cmd_queue_init(queue);
++   /* Keep the first buffer: a queue is reset once per recording. */
++   if (unlikely(!queue->ctx)) {
++      vk_free_queue(queue);
++      vk_cmd_queue_init(queue);
++      return;
++   }
++   vk_cmd_queue_unref_objects(queue);
++   linear_reset_context(queue->ctx);
++   list_inithead(&queue->cmds);
+ }
+ 
+ static inline void
+@@ -419,19 +427,28 @@ ${get_params_copy(c, types)}}
+ % endfor
+ 
+ void
+-vk_free_queue(struct vk_cmd_queue *queue)
++vk_cmd_queue_unref_objects(struct vk_cmd_queue *queue)
+ {
+    struct vk_command_buffer *cmd_buffer =
+       container_of(queue, struct vk_command_buffer, cmd_queue);
+ 
+    util_dynarray_foreach(&queue->pipeline_layouts, void*, layout)
+       vk_pipeline_layout_unref(cmd_buffer->base.device, *layout);
+-   util_dynarray_fini(&queue->pipeline_layouts);
++   util_dynarray_clear(&queue->pipeline_layouts);
+    util_dynarray_foreach(&queue->update_templates, void*, templ)
+       vk_descriptor_update_template_unref(cmd_buffer->base.device, *templ);
+-   util_dynarray_fini(&queue->update_templates);
++   util_dynarray_clear(&queue->update_templates);
+    util_dynarray_foreach(&queue->set_layouts, void*, layout)
+       vk_descriptor_set_layout_unref(cmd_buffer->base.device, *layout);
++   util_dynarray_clear(&queue->set_layouts);
++}
++
++void
++vk_free_queue(struct vk_cmd_queue *queue)
++{
++   vk_cmd_queue_unref_objects(queue);
++   util_dynarray_fini(&queue->pipeline_layouts);
++   util_dynarray_fini(&queue->update_templates);
+    util_dynarray_fini(&queue->set_layouts);
+    linear_free_context(queue->ctx);
+ }

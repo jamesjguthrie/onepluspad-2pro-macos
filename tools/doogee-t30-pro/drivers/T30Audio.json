@@ -1,0 +1,27 @@
+{
+  "name": "T30Audio",
+  "bundle": "org.t30.driver.T30Audio",
+  "version": "1.0.0",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOAudio2Family": "1.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "T30Audio": {
+      "CFBundleIdentifier": "org.t30.driver.T30Audio",
+      "IOClass": "T30Audio",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOProbeScore": 1000,
+      "IOMatchCategory": "T30Audio"
+    }
+  },
+  "copyright": "BSD-2-Clause-Patent"
+}

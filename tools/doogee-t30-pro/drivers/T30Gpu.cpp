@@ -22,12 +22,12 @@
 //   t30-gpu=6  as 4, then this service is registered for T30Mali (T30Mali.cpp), the driver, which takes the GPU over (its interrupts,
 //              address spaces, jobs) and runs its self-test (t30-mali-test=0 leaves the test out).
 //   t30-gpu-mhz=N (with t30-gpu>=4; default 0: the clock as the bootloader left it, mainpll_d6 = 364 MHz): before the soft reset,
-//              MFGPLL is set to N MHz and the GPU's clock mux (TOPCKGEN CLK_CFG_4 bit 18, mfg_pll_sel) moved to it. Only frequencies of
-//              Android's GPU table (vendor_boot DT opp-table0: 1100 MHz @ 900 mV ... 390 MHz @ 675 mV) that the VGPU voltage the PMIC
-//              reports allows are taken (850 mV: up to 990 MHz); the PMIC is never written. The PLL is not feeding the GPU then (the mux is
+//              MFGPLL is set to N MHz and the GPU's clock mux (TOPCKGEN CLK_CFG_4 bit 18, mfg_pll_sel) moved to it. 907..990 MHz: steps of
+//              Android's GPU table that the VGPU voltage the PMIC reports allows (850 mV: 990). 1003 MHz, the most Android gives a chip of this speed
+//              grade: only if the chip's fuse allows it at that voltage (T30GpuClock.h), else 990. The PMIC is never written. The PLL is not feeding the GPU then (the mux is
 //              on mfg_ref), so it is reprogrammed the plain way: disabled, CON1 = posdiv << 24 | pcw (26 MHz * pcw / 2^14 / 2^posdiv),
 //              enabled, 100 us to lock; then the mux. The GPU's cycle counter (GPU_COMMAND 5, CYCLE_COUNT 0x90) against kernel time
-//              measures the clock before and after; outside N +- 10 % the mux goes back to mfg_ref.
+//              measures the clock before and after; more than 4 MHz off at 1003: 990 instead; +-10 % off below: mfg_ref.
 //   t30-gpu>=4 also writes MFGCFG+0x130 = 3 before the soft reset, as gpufreq_mt6789 does, so that GPU_TIMESTAMP counts
 //              (t30-gpu-ts=0 leaves it out).
 #include <IOKit/IOService.h>
@@ -37,6 +37,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include "T30GpuClock.h"
 
 extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 namespace {
@@ -109,7 +110,8 @@ private:
   IOBufferMemoryDescriptor *fMem = nullptr;
   uint32_t fVgpuMv = 0;                           // as the PMIC reported it in powerUp; 0 if not read
   uint32_t measureMhz(Area &mali);
-  void setClock(Area &top, Area &apmixed, Area &mali, uint32_t mhz);
+  void setClock(Area &top, Area &apmixed, Area &mali, uint32_t asked);
+  bool pllClock(Area &top, Area &apmixed, Area &mali, uint32_t mhz);
 };
 
 OSDefineMetaClassAndStructors(T30Gpu, IOService)
@@ -280,41 +282,50 @@ uint32_t T30Gpu::measureMhz(Area &mali)
   return ns ? static_cast<uint32_t>((c1 - c0) * 1000 / ns) : 0;
 }
 
-// t30-gpu-mhz (see the top of this file).
-void T30Gpu::setClock(Area &top, Area &apmixed, Area &mali, uint32_t mhz)
+// t30-gpu-mhz (see the top of this file and T30GpuClock.h).
+void T30Gpu::setClock(Area &top, Area &apmixed, Area &mali, uint32_t asked)
 {
-  // Android's opp-table0 at the steps the voltage allows (MHz, mV), top first; each 6.25 mV step of VGPU allows ~14 MHz more.
-  static const struct { uint16_t mhz, mv; } opp[] = {{1100, 900}, {1086, 894}, {1072, 888}, {1058, 882}, {1045, 875}, {1031, 869},
-                                                     {1017, 863}, {1003, 857}, {990, 850}, {976, 844}, {962, 832}, {948, 825},
-                                                     {935, 819}, {921, 813}, {907, 807}};
-  uint32_t needMv = 0;
-  for (const auto &o : opp) if (o.mhz == mhz) needMv = o.mv;
-  const uint32_t before = measureMhz(mali);
-  note("clock: GPU at %u MHz measured (cycle counter); asked for %u MHz", before, mhz);
-  if (!needMv) { note("clock: %u MHz is not one of Android's top GPU steps (907..1100): left alone", mhz); return; }
-  if (fVgpuMv < needMv) { note("clock: %u MHz needs VGPU %u mV, the PMIC reports %u mV: left alone (the PMIC is not written)", mhz, needMv, fVgpuMv); return; }
+  uint32_t fused = 0;
+  Area fuse;
+  if (asked > t30gpuclock::kSafe && fuse.open(0x11c10000, 0x1000)) { fused = fuse.read(0x5c0); fuse.close(); }      // read only, the page T30Vdec reads too
+  if (asked > t30gpuclock::kSafe)
+    note("clock: fuse: 1100 MHz word %#x (%u MHz at %u.%02u mV)", fused, t30gpuclock::fuseMhz(fused), t30gpuclock::fuseUv(fused) / 1000,
+         t30gpuclock::fuseUv(fused) % 1000 / 10);
+  const t30gpuclock::Choice c = t30gpuclock::choose(asked, fVgpuMv, fused);
+  note("clock: GPU at %u MHz measured (cycle counter); asked for %u MHz, VGPU %u mV: %u MHz (%s)", measureMhz(mali), asked, fVgpuMv, c.mhz, c.why);
+  if (!c.mhz) { note("clock: left alone (the PMIC is not written)"); return; }
   const uint32_t cfg4 = top.read(0x50);
   if (cfg4 >> 18 & 1) { note("clock: the GPU already runs on MFGPLL (CLK_CFG_4 %#x): left alone", cfg4); return; }
+  if (pllClock(top, apmixed, mali, c.mhz)) return;
+  if (c.mhz > t30gpuclock::kSafe && pllClock(top, apmixed, mali, t30gpuclock::kSafe)) return;
+  note("clock: stays on mfg_ref");
+}
+
+// The GPU is on mfg_ref, MFGPLL feeds nothing. True: the GPU runs on it at mhz; else it is back on mfg_ref.
+bool T30Gpu::pllClock(Area &top, Area &apmixed, Area &mali, uint32_t mhz)
+{
   // VCO 1.5..3.8 GHz: posdiv 1 (/2) for 750..1900 MHz
   const uint32_t posdiv = 1, pcw = static_cast<uint32_t>((uint64_t(mhz) << (14 + posdiv)) / 26);
-  const uint32_t con0 = apmixed.read(0x268), con1 = apmixed.read(0x26c);
+  const uint32_t con0 = apmixed.read(0x268), con1 = apmixed.read(0x26c), want = (con1 & ~(0x7u << 24 | 0x3fffffu)) | posdiv << 24 | pcw;
   apmixed.write(0x268, con0 & ~1u);               // PLL off (it feeds nothing now)
   IODelay(10);
-  apmixed.write(0x26c, (con1 & ~(0x7u << 24 | 0x3fffffu)) | posdiv << 24 | pcw);
+  apmixed.write(0x26c, want);
   apmixed.write(0x268, con0 | 1u);
   IODelay(100);
   const uint32_t n1 = apmixed.read(0x26c);
   note("clock: MFGPLL CON1 %#x -> %#x (posdiv %u, pcw %#x: %u MHz), CON0 %#x", con1, n1, n1 >> 24 & 7, n1 & 0x3fffff,
        static_cast<uint32_t>((26ull * (n1 & 0x3fffff) >> 14) >> (n1 >> 24 & 7)), apmixed.read(0x268));
+  if ((n1 ^ want) & 0x73fffff) { note("clock: MFGPLL did not take %u MHz", mhz); return false; }
+  const uint32_t cfg4 = top.read(0x50);
   top.write(0x54, 1u << 18);                      // CLK_CFG_4_SET: mfg_pll_sel = MFGPLL
   IODelay(10);
   const uint32_t after = measureMhz(mali);
   note("clock: CLK_CFG_4 %#x -> %#x, GPU at %u MHz measured", cfg4, top.read(0x50), after);
-  if (after < mhz * 9 / 10 || after > mhz * 11 / 10) {
-    top.write(0x58, 1u << 18);                    // CLK_CFG_4_CLR: back to mfg_ref
-    IODelay(10);
-    note("clock: not the %u MHz asked for: back to mfg_ref (CLK_CFG_4 %#x, GPU at %u MHz measured)", mhz, top.read(0x50), measureMhz(mali));
-  }
+  if (t30gpuclock::measuredRight(mhz, after)) return true;
+  top.write(0x58, 1u << 18);                      // CLK_CFG_4_CLR: back to mfg_ref
+  IODelay(10);
+  note("clock: not the %u MHz asked for: back to mfg_ref (CLK_CFG_4 %#x, GPU at %u MHz measured)", mhz, top.read(0x50), measureMhz(mali));
+  return false;
 }
 
 bool T30Gpu::bringUp(Area &mali)

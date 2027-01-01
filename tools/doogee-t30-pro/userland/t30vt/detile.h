@@ -7,10 +7,19 @@
 #include <arm_neon.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef T30VT_FOUR
+#define T30VT_FOUR 1
+#endif
 struct Plane { const uint8_t *from; uint32_t stored, rows; bool deep, across; };      // stored: samples in a row of tiles
 struct Window { uint32_t x, y, width, height; };                              // the part that is shown, in samples of this plane (x and width even for CbCr)
 
 static inline void tileRows8(const uint8_t *t, uint32_t rows, uint8_t *to, size_t stride) { for (uint32_t r = 0; r < rows; r++, to += stride) vst1q_u8(to, vld1q_u8(t + 16 * r)); }
+// Four tiles beside each other at once: each row's 64 bytes go out together, so that a line of the cache is written whole and only once in the hand
+static inline void fourTiles8(const uint8_t *t, uint32_t rows, uint8_t *to, size_t stride)
+{
+  const uint8_t *a = t, *b = t + 16 * rows, *c = b + 16 * rows, *d = c + 16 * rows;
+  for (uint32_t r = 0; r < rows; r++, to += stride, a += 16, b += 16, c += 16, d += 16) vst1q_u8_x4(to, (uint8x16x4_t{ { vld1q_u8(a), vld1q_u8(b), vld1q_u8(c), vld1q_u8(d) } }));
+}
 static inline void tileRows10(const uint8_t *t, uint32_t rows, uint8_t *to, size_t stride)
 {
   const uint8x16_t top = vdupq_n_u8(0xc0);
@@ -37,6 +46,9 @@ static void detile(const Plane &p, const Window &w, uint8_t *to, size_t stride)
   if (!w.width || !w.height) return;
   const uint32_t wide = p.deep ? 2 : 1, tileBytes = p.rows * (p.deep ? 20 : 16), across = p.stored / 16; alignas(16) uint8_t part[32 * 32];
   for (uint32_t ty = w.y / p.rows; ty * p.rows < w.y + w.height; ty++) for (uint32_t tx = w.x / 16; tx * 16 < w.x + w.width; tx++) {
+    if (T30VT_FOUR && !p.deep && tx * 16 >= w.x && tx * 16 + 64 <= w.x + w.width && ty * p.rows >= w.y && (ty + 1) * p.rows <= w.y + w.height) {
+      fourTiles8(p.from + (size_t(ty) * across + tx) * tileBytes, p.rows, to + size_t(ty * p.rows - w.y) * stride + (tx * 16 - w.x), stride); tx += 3; continue;
+    }
     const uint8_t *t = p.from + (size_t(ty) * across + tx) * tileBytes; const uint32_t x = tx * 16, y = ty * p.rows;
     if (x >= w.x && x + 16 <= w.x + w.width && y >= w.y && y + p.rows <= w.y + w.height) {
       uint8_t *o = to + size_t(y - w.y) * stride + size_t(x - w.x) * wide;
